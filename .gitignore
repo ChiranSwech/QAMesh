@@ -1,0 +1,23 @@
+# Python & uv
+.venv/
+.clean-venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# QAMesh local runtime artifacts & SQLite DB
+.qamesh/
+
+# Node / Dashboard (Phase 3+)
+node_modules/
+dashboard/dist/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
