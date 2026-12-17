@@ -2,7 +2,7 @@
 
 # QAMesh
 
-**One Unified Execution & Evidence Control Plane for Web, API, Mobile, Accessibility, Performance, and AI Evaluations.**
+**One Unified Execution & Evidence Control Plane for Web, Mobile, API, Accessibility, Performance, and AI Evaluations.**
 
 *AI-first, not AI-dependent.* Core execution, event normalization, SQLite persistence, and standalone HTML reporting run deterministically with zero AI API keys or dashboard build steps required.
 
@@ -11,7 +11,7 @@
 ![Version](https://img.shields.io/badge/version-0.7.0-6366f1.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-[What is QAMesh](#what-is-qamesh) · [How It Works](#how-it-works) · [Setup](#setup) · [Writing Tests](#writing-tests) · [Running Tests](#running-tests) · [Generating Reports](#generating-reports) · [Understanding Reports](#understanding-reports) · [MCP & Integrations](#mcp-and-enterprise-integrations)
+[What is QAMesh](#what-is-qamesh) · [How It Works](#how-it-works) · [Setup](#setup) · [Writing Tests](#writing-tests) · [Mobilewright Guide](#option-c-mobilewright-mobile-testing) · [Running Tests](#running-tests) · [Generating Reports](#generating-reports) · [Understanding Reports](#understanding-reports) · [MCP & Integrations](#mcp-and-enterprise-integrations)
 
 </div>
 
@@ -19,23 +19,24 @@
 
 ## What is QAMesh
 
-Modern engineering teams already rely on specialized tools—Playwright for browsers, `httpx`/`pytest` for APIs, Mobilewright for native mobile, `axe-core` for WCAG accessibility, Grafana `k6` for load testing, and DeepEval/Ragas/Promptfoo for LLM evaluations. What is broken is fragmentation: test summaries, screenshots, HTTP logs, traces, load metrics, and eval scores sit in disconnected silos that cannot be correlated to the same request or release.
+Modern engineering teams already rely on specialized tools—Playwright for browsers, **Mobilewright (`mobilecli` / TypeScript)** for Android and iOS mobile apps, `httpx`/`pytest` for APIs, `axe-core` for WCAG accessibility, Grafana `k6` for load testing, and DeepEval/Ragas/Promptfoo for LLM evaluations. What is broken is fragmentation: test summaries, screenshots, device UI trees, HTTP logs, traces, load metrics, and eval scores sit in disconnected silos that cannot be correlated to the same request or release.
 
 **QAMesh solves this by designing around a stable execution and evidence model rather than any single testing framework:**
 
 - **Engine-agnostic core microkernel:** Every framework plugs in behind a strict `EngineAdapter` protocol and `pluggy` entry point (`qamesh.engines`), emitting immutable `EventSchemaV1` records (`schema_version = "1.0.0"`).
-- **Up-front W3C distributed correlation:** Every run generates a shared 32-hex `trace_id` and per-test `span_id`, automatically propagating W3C `traceparent` headers across browser `fetch()` requests, HTTPX/pytest API calls, Mobilewright actions, and `k6` load traffic.
+- **First-class Mobilewright integration (`mobile`):** Connects natively to `mobilecli` over a pure-Python async RFC-6455 WebSocket JSON-RPC 2.0 client (zero Node.js required) or bridges existing TypeScript Mobilewright test suites, complete with multi-device profiles and per-device `SessionLock` concurrency guards.
+- **Up-front W3C distributed correlation:** Every run generates a shared 32-hex `trace_id` and per-test `span_id`, automatically propagating W3C `traceparent` headers across browser `fetch()` requests, Mobilewright sessions, HTTPX/`pytest` API calls, and `k6` load traffic.
 - **Deterministic zero-API-key runtime:** Core `qamesh` runs on pure Python (`pydantic`, `pluggy`, `typer`, `pyyaml`, stdlib `sqlite3`) with automatic secret redaction (`***REDACTED***`) and zero Node/LLM SDK bloat.
 - **Self-contained standalone HTML reporting:** Generates portable single-file HTML5 reports directly readable via `file://` alongside an optional React + TypeScript + Vite + ECharts live dashboard (`qamesh report serve`).
-- **Native IDE AI control plane (`qamesh[mcp]`):** Exposes deterministic discovery, execution, failure investigation, cross-layer correlation, and approval-gated test drafting over MCP (`stdio` and `streamable-http`).
+- **Native IDE AI control plane (`qamesh[mcp]`):** Exposes deterministic discovery, execution (`run_suite`, `run_mobile_suite`, `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`), failure investigation, cross-layer correlation, and approval-gated test drafting over MCP (`stdio` and `streamable-http`).
 
 ### Built-in Engine & Notifier Ecosystem
 
 | Component | Entry Point | Layer | Capabilities |
 | :--- | :--- | :--- | :--- |
 | **`playwright`** | `qamesh.engines` | `web` | Native YAML scenarios, `pytest` fixtures, TS bridge (`npx playwright test --reporter=json`), screenshots, traces, console/network logs, `traceparent` |
+| **`mobile`** | `qamesh.engines` | `mobile` | Mobilewright dual-mode engine: pure-Python `mobilecli` WebSocket JSON-RPC client (17 native actions), TS bridge (`npx mobilewright test`), Android/iOS device matrix, UI trees, screenshots, `SessionLock` |
 | **`api`** | `qamesh.engines` | `api` | Declarative HTTPX runner (variable extraction & `{var}` assertions), `pytest` fixture (`qamesh_httpx_client`), automatic W3C headers, secret redaction |
-| **`mobile`** | `qamesh.engines` | `mobile` | Async RFC-6455 WebSocket JSON-RPC client for `mobilecli`, TS bridge, multi-device profiles, UI trees, screenshots, `SessionLock` guards |
 | **`accessibility`** | `qamesh.engines` | `accessibility` | In-session `axe-core` / built-in WCAG 2.1 AA evaluator, DOM bounding-box geometry checks (`overlap`, `clipping`, `touch_target`, `rtl`), optional `Pa11y` bridge |
 | **`k6`** | `qamesh.engines` | `performance` | Grafana `k6` orchestrator supporting `--summary-export`, NDJSON time-series aggregation, `TRACEPARENT` propagation, and deterministic SLA threshold gates |
 | **`evals`** | `qamesh.engines` | `ai_eval` | Unified normalizers for DeepEval, Ragas, Promptfoo CLI, plus zero-API-key deterministic scoring (`token_f1`, `context_groundedness`, exact match) |
@@ -51,94 +52,83 @@ Modern engineering teams already rely on specialized tools—Playwright for brow
 
 ```mermaid
 flowchart TB
-    User["QA Engineer / CI Pipeline (CLI)"]
-    IDE["IDE AI Assistant (Claude Code / Cursor / VS Code / Antigravity)"]
-
-    subgraph Entry["Control Interfaces"]
-        CLI["qamesh CLI (Zero-AI Core)"]
-        MCP["qamesh MCP Server (stdio & streamable-http)"]
+    subgraph Entry["1. Control Interfaces"]
+        direction LR
+        User["QA Engineer / CI"] --> CLI["qamesh CLI"]
+        IDE["IDE AI Assistant"] --> MCP["qamesh MCP Server"]
     end
 
-    subgraph Kernel["QAMesh Core Microkernel (Strict Pyright)"]
-        Config["Pydantic v2 Config & Secret Redactor"]
-        Registry["pluggy Plugin Registry (qamesh.engines / notifiers)"]
-        Runner["ExecutionRunner & SessionLock"]
-        Schema["EventSchemaV1 & error_fingerprint"]
-        Store["RunStore -> SQLite WAL (qamesh.db)"]
-        ReportEngine["Reporting, Analytics & Standalone HTML Renderer"]
+    subgraph Kernel["2. Core Execution Microkernel"]
+        direction LR
+        Config["YAML Config & Redactor"] --> Runner["ExecutionRunner & SessionLock"]
+        Registry["pluggy Plugin Registry"] --> Runner
     end
 
-    subgraph Engines["Pluggable Engine Adapters"]
-        Web["Playwright (Web)"]
-        API["HTTPX / pytest (API)"]
-        Mob["Mobilewright (Mobile)"]
-        A11y["axe-core / Geometry / Pa11y"]
-        Perf["Grafana k6 (Load)"]
-        Eval["Evals (DeepEval / Ragas / Promptfoo)"]
-        Exp["Explore & Visual QA"]
+    subgraph Adapters["3. Pluggable Engine Adapters"]
+        direction LR
+        AppStack["Functional: Playwright · Mobilewright · HTTPX / pytest"]
+        QualStack["Quality & Load: axe-core · Grafana k6 · AI Evals · Explore"]
     end
 
-    subgraph Outputs["Reports, UI & Enterprise Notifiers"]
-        HTML["Standalone Single-File HTML Report (file:// ready)"]
-        Dash["Unified React + Vite + ECharts Dashboard"]
-        Notify["Slack / MS Teams / Jira / GitHub PR"]
+    subgraph Outputs["4. Evidence Pipeline, Reports & Notifiers"]
+        direction LR
+        Schema["EventSchemaV1 & Fingerprint"] --> Store["SQLite WAL Store"]
+        Store --> Reports["Single-File HTML & Live Dashboard"]
+        Store --> Notify["Slack · MS Teams · Jira · GitHub PR"]
     end
 
-    User --> CLI
-    IDE --> MCP
     CLI --> Runner
     MCP --> Runner
-    Config --> Runner
-    Registry --> Runner
-    Runner --> Engines
-    Engines --> Schema
-    Schema --> Store
-    Store --> ReportEngine
-    ReportEngine --> HTML
-    Store --> Dash
-    Runner --> Notify
+    Runner --> AppStack
+    Runner --> QualStack
+    AppStack --> Schema
+    QualStack --> Schema
 ```
 
 ### Cross-Layer W3C Trace Correlation
 
-Instead of guessing which browser click caused an API failure by timestamp alone, QAMesh generates one 32-hex `trace_id` per run and unique 16-hex `span_id` values per test event, propagating W3C `traceparent` headers everywhere:
+Instead of guessing which mobile tap or browser click triggered a backend error by timestamp alone, QAMesh allocates one 32-hex `trace_id` per run and unique 16-hex `span_id` values per test event, propagating W3C `traceparent` headers across every layer:
 
 ```mermaid
 sequenceDiagram
     participant Runner as ExecutionRunner
-    participant Browser as Playwright (Web)
-    participant API as HTTPX / pytest (API)
-    participant Load as Grafana k6 (Perf)
-    participant Backend as Target App Server
-    participant DB as SQLite (qamesh.db)
+    participant WebMob as Web & Mobilewright
+    participant APIPerf as API & k6 Load
+    participant App as Target App
+    participant DB as SQLite Store
 
-    Runner->>Runner: Allocate run_id + trace_id (00-trace_id-span_id-01)
-    Runner->>Browser: Execute web scenario with route header injection
-    Browser->>Backend: GET /api/products (traceparent: 00-abc...111-01)
-    Backend-->>Browser: Echo traceparent + JSON response
-    Runner->>API: Execute chained HTTP checks with qamesh_httpx_client
-    API->>Backend: POST /api/orders (traceparent: 00-abc...222-01)
-    Runner->>Load: Execute k6 run with TRACEPARENT env & headers
-    Load->>Backend: Load traffic (traceparent: 00-abc...333-01)
-    Browser-->>DB: Persist EventSchemaV1 + screenshot + network JSON
-    API-->>DB: Persist EventSchemaV1 + correlated_traceparents
-    Load-->>DB: Persist EventSchemaV1 + percentiles + timeseries summary
-    DB-->>Runner: Unified TraceReport linking Web + API + k6
+    Runner->>Runner: Allocate trace_id & span_id
+    Runner->>WebMob: Run Playwright & Mobilewright actions
+    WebMob->>App: Forward traceparent header
+    App-->>WebMob: Echo traceparent + response
+    Runner->>APIPerf: Run HTTPX / pytest & k6 traffic
+    APIPerf->>App: Send same trace_id
+    WebMob-->>DB: Save EventSchemaV1 + UI tree + PNG
+    APIPerf-->>DB: Save EventSchemaV1 + HTTP & k6 data
+    DB-->>Runner: Unified cross-layer TraceReport
 ```
 
 ### Adapter Execution Lifecycle
 
-Every engine executes inside an isolated lifecycle guarded by `finally` cleanup so artifacts and run summaries are preserved even when tests crash:
+Every engine executes inside an isolated lifecycle guarded by `finally` cleanup so screenshots, UI trees, logs, and run summaries are preserved even when tests crash:
 
 ```mermaid
 flowchart LR
-    A["1. Load qamesh.yaml & Redact Secrets"] --> B["2. validate_config() (Pydantic v2 strict)"]
-    B --> C["3. Acquire SessionLock (Browser / Device)"]
-    C --> D["4. adapter.setup(context)"]
-    D --> E["5. adapter.execute(request, context)"]
-    E --> F["6. SHA-256 Hash Evidence & Fingerprint Errors"]
-    F --> G["7. adapter.teardown() in finally block"]
-    G --> H["8. Persist SQLite & Dispatch Notifiers"]
+    subgraph Prep["Prepare & Isolate"]
+        direction TB
+        S1["1. Load & Redact YAML"] --> S2["2. Validate Schema"]
+        S2 --> S3["3. Hold SessionLock"]
+        S3 --> S4["4. adapter.setup"]
+    end
+
+    subgraph Exec["Execute & Persist"]
+        direction TB
+        S5["5. adapter.execute"] --> S6["6. SHA-256 Hash & Fingerprint"]
+        S6 --> S7["7. finally teardown"]
+        S7 --> S8["8. Store SQLite & Notify"]
+    end
+
+    Prep --> Exec
 ```
 
 ---
@@ -149,10 +139,13 @@ flowchart LR
 
 - **Python `>=3.11` (`3.11`–`3.14`)**
 - **[`uv`](https://docs.astral.sh/uv/)** (recommended for environment management)
-- Optional external binaries only if you enable those layers:
-  - **Chromium headless shell:** installed via `uv run playwright install --only-shell chromium` (required for `playwright`, `accessibility` in `playwright_axe` mode, and `explore`)
-  - **Grafana `k6`:** required only when running real `k6` load tests without `k6_command` stubs
-  - **Node.js `20+` & `pnpm`:** required only if developing or rebuilding the optional `dashboard/` React UI
+- Optional external runtimes only for the layers you enable:
+  - **Playwright Web & Accessibility:** Chromium headless shell via `uv run playwright install --only-shell chromium` (required for `playwright`, `accessibility` in `playwright_axe` mode, and `explore`).
+  - **Mobilewright (`mobile`):**
+    - *Native RPC mode:* **`mobilecli`** daemon running (default `ws://127.0.0.1:9321`) connected to Android emulators/devices (`adb`) or iOS simulators (`xcrun simctl`), or set `auto_start_daemon: true`. No extra Python packages are required (`mobile` extra is pure stdlib Python).
+    - *TypeScript bridge mode:* Node.js `20+` and an existing TypeScript Mobilewright project (`mobilewright.config.ts`).
+  - **Performance (`k6`):** Grafana `k6` CLI on `PATH`.
+  - **Optional React UI (`dashboard/`):** Node.js `20+` and `pnpm`.
 
 ### 1. Install QAMesh
 
@@ -169,13 +162,13 @@ uv sync --all-extras --group dev
 uv run playwright install --only-shell chromium
 ```
 
-**Lightweight core-only installation (zero browser/MCP/Node dependencies):**
+**Lightweight core-only installation (zero browser/MCP/Node dependencies; already includes native `mobile` WebSocket RPC support):**
 
 ```bash
 uv pip install .
 ```
 
-**Verify your installation:**
+**Verify your environment & installed runtimes (`playwright`, `httpx`, `pytest`, `mcp`, `mobilecli`, `k6`, `axe_core`, `pa11y`, `npx`):**
 
 ```bash
 uv run qamesh doctor
@@ -228,7 +221,7 @@ Open `examples/storefront-qa/.qamesh/report-bundle/report.html` directly in any 
 
 ## Writing Tests
 
-QAMesh supports **three authoring styles**—declarative YAML, Python `pytest` tests with first-class QAMesh fixtures, and adapters wrapping existing external suites—so teams can keep existing tests while unifying reporting.
+QAMesh supports **four authoring workflows**—declarative YAML across all layers, Python `pytest` tests with trace fixtures, native or TypeScript **Mobilewright** mobile suites, and bridges for existing external test frameworks—so teams keep existing suites while unifying reporting.
 
 ### Option A: Declarative Multi-Layer Tests in `qamesh.yaml`
 
@@ -284,6 +277,46 @@ engines:
               selector: "#cart-status"
               text: "confirmed ($119.2)"
             - action: "assert_no_console_errors"
+
+  mobile:
+    enabled: true
+    options:
+      mode: "native"
+      ws_url: "ws://127.0.0.1:9321"
+      capture_screenshot: "always"
+      capture_ui_tree: true
+      device_profiles:
+        - name: "pixel_android"
+          platform: "android"
+          device_id: "emu-5554"
+          os_version: "15"
+          viewport_width: 412
+          viewport_height: 915
+          app_id: "com.example.storefront"
+        - name: "iphone_ios"
+          platform: "ios"
+          device_id: "sim-iphone15"
+          os_version: "18.2"
+          viewport_width: 393
+          viewport_height: 852
+          app_id: "com.example.storefront"
+      scenarios:
+        - name: "mobile_checkout"
+          actions:
+            - action: "launch_app"
+              app_id: "com.example.storefront"
+            - action: "fill"
+              selector: "coupon_input"
+              selector_type: "id"
+              value: "SAVE20"
+            - action: "tap"
+              selector: "Add to Cart"
+              selector_type: "text"
+            - action: "assert_visible"
+              selector: "cart_confirmed"
+              selector_type: "accessibility_id"
+            - action: "screenshot"
+              name: "checkout_mobile"
 
   accessibility:
     enabled: true
@@ -396,10 +429,60 @@ engines:
       pytest_paths: ["tests_web"]
 ```
 
-### Option C: Existing TypeScript, Mobile, `k6`, and Eval Suites
+### Option C: Mobilewright Mobile Testing
+
+QAMesh's `mobile` engine (`MobilewrightEngineAdapter`) supports two seamless modes (`mode: "auto"` selects `ts_bridge` if a `mobilewright.config.*` file or TS options exist, otherwise `native`):
+
+#### 1. Native `mobilecli` WebSocket JSON-RPC Mode (`mode: "native"`)
+
+Communicates directly with `mobilecli` over RFC-6455 WebSocket JSON-RPC 2.0 (`device.list`, `session.start`, `action.execute`, `device.screenshot`, `device.ui_tree`, `session.end`) without requiring Node.js:
+
+- **Device matrix & locking:** Define multiple `device_profiles` (`platform: android | ios | auto`, `device_id`, `os_version`, `model`, `viewport_width`, `viewport_height`, `locale`, `timezone`, `app_id`, `capabilities`). QAMesh acquires an exclusive `SessionLock` (`mobile:<platform>:<device_id_or_name>`) per profile and runs every matching scenario cleanly with `finally` session teardown.
+- **Supported native actions (17 total):**
+  - *App & deep links:* `launch_app`, `terminate_app`, `open_url`
+  - *Gestures & input:* `tap`, `double_tap`, `long_press`, `fill`, `type_text`, `swipe`, `scroll`, `back`, `press_key` (`selector_type`: `auto`, `id`, `text`, `accessibility_id`, `xpath`, `bounds`; or `(x, y)` coordinates)
+  - *Assertions & inspection:* `wait_for_element`, `assert_visible`, `assert_text`, `get_ui_tree`, `screenshot`
+- **Automatic evidence & correlation:** Propagates `traceparent` / `tracestate` in `session.start` and `action.execute`, captures PNG screenshots and redacted accessibility hierarchy trees (`ui-tree.json`), and saves redacted `mobile-steps.json` logs.
+- **Device discovery check:** Running `--engine mobile` with an empty `scenarios: []` runs `mobilecli_device_discovery`, querying `device.list` and persisting a redacted `device-inventory.json` artifact.
+
+```yaml
+engines:
+  mobile:
+    enabled: true
+    options:
+      mode: "native"
+      ws_url: "ws://127.0.0.1:9321"
+      auto_start_daemon: false          # Set true to spawn `mobilecli_binary` automatically
+      mobilecli_binary: "mobilecli"
+      capture_screenshot: "always"      # always | on_failure | never
+      capture_ui_tree: true
+      propagate_traceparent: true
+      device_profiles:
+        - name: "pixel_android"
+          platform: "android"
+          device_id: "emu-5554"
+          os_version: "15"
+          app_id: "com.example.app"
+```
+
+#### 2. Existing TypeScript Mobilewright Bridge (`mode: "ts_bridge"`)
+
+If you already maintain Mobilewright TypeScript suites (`mobilewright.config.ts|js|mts|mjs`), QAMesh wraps `npx mobilewright test --reporter=json` (or custom `ts_command`), passes `MOBILEWRIGHT_JSON_OUTPUT_NAME`, `QAMESH_RUN_ID`, `QAMESH_TRACE_ID`, `TRACEPARENT`, and `QAMESH_TRACESTATE`, and normalizes test results, screenshots, `ACCESSIBILITY_TREE` JSON, logs, and traces into `EventSchemaV1`:
+
+```yaml
+engines:
+  mobile:
+    enabled: true
+    options:
+      mode: "ts_bridge"
+      ts_project_dir: "./mobile-e2e"
+      mobilewright_config: "mobilewright.config.ts"
+      ts_args: ["--workers=1"]
+```
+
+### Option D: Existing TypeScript Web, `k6`, and AI Eval Suites
 
 - **Existing Playwright TypeScript suites:** Set `playwright.options.mode: "ts_bridge"` and `ts_project_dir: "."` (runs `npx playwright test --reporter=json` and normalizes attachments and retries).
-- **Mobilewright (`mobilecli`):** Set `mobile.options.mode: "native"` with `ws_url` pointing to `mobilecli` JSON-RPC (`tap`, `fill`, `swipe`, `open_url`, `assert_visible`), or `mode: "ts_bridge"` for existing TypeScript Mobilewright suites.
 - **Grafana `k6` scripts:** Point `k6.options.profiles[].script_path` to any existing `.js` load script; QAMesh injects `TRACEPARENT` and `QAMESH_TARGET_URL`, collects `--summary-export` + NDJSON time-series data, and checks SLA gates.
 - **AI Evals:** Point `evals.options.deepeval_report_path`, `ragas_report_path`, `promptfoo_config`, or `promptfoo_report_path` to existing outputs alongside deterministic cases.
 
@@ -414,14 +497,17 @@ engines:
 uv run qamesh run
 
 # Run specific engines with a custom suite label
-uv run qamesh run --engine api --engine playwright --suite release-gate
+uv run qamesh run --engine api --engine playwright --engine mobile --suite release-gate
 
-# Filter tests by substring and override engine options inline
+# Run Mobilewright targeting a specific device profile and daemon URL
+uv run qamesh run --engine mobile --option mobile.ws_url=ws://127.0.0.1:9321 --option 'mobile.target_profiles=["pixel_android"]'
+
+# Filter tests by substring and override browser options inline
 uv run qamesh run --engine playwright --filter checkout --option playwright.headless=false
 
 # Correlate runs across separate executions or processes using a shared W3C trace ID
 uv run qamesh run --engine api --trace-id 11111111222222223333333344444444
-uv run qamesh run --engine playwright --trace-id 11111111222222223333333344444444
+uv run qamesh run --engine mobile --trace-id 11111111222222223333333344444444
 
 # Inspect recent runs, failure details, and cross-layer traces
 uv run qamesh runs list
@@ -449,10 +535,10 @@ All runs persist automatically to SQLite (`.qamesh/qamesh.db` by default) and wr
 
 ```mermaid
 flowchart LR
-    Store["SQLite (qamesh.db) + Artifacts"] --> SingleHTML["Single-File HTML Report (--report-format html / --single-file)"]
-    Store --> LiveDash["Live Web Observatory (qamesh report serve --port 8780)"]
-    Store --> Bundle["Static Directory Bundle (qamesh report export --out dir)"]
-    Store --> TextCLI["CLI / CI Output (text | markdown | json)"]
+    Store["SQLite DB and Hashed Artifacts"] --> HTML["Single-File HTML · file:// ready"]
+    Store --> Live["Live Dashboard · qamesh report serve"]
+    Store --> Bundle["Static Bundle · qamesh report export"]
+    Store --> CLI["Terminal & CI · text, markdown, json"]
 ```
 
 ### 1. Standalone Single-File HTML Report (`file://` Ready)
@@ -461,7 +547,7 @@ Produces one portable, zero-CDN `.html` file with embedded JSON telemetry, secre
 
 ```bash
 # Generate immediately at the end of a test run
-uv run qamesh run --engine api --engine playwright --report-format html --report-out .qamesh/report.html
+uv run qamesh run --engine api --engine playwright --engine mobile --report-format html --report-out .qamesh/report.html
 
 # Generate from any previously stored run (includes historical trends & run diffs)
 uv run qamesh runs report <run_id> --format html --output .qamesh/report.html
@@ -501,7 +587,7 @@ Both the standalone HTML report (`report.html`) and Unified Dashboard organize t
 - **Interactive SVG Charts:**
   - **Execution Breakdown Donut:** Click any status segment (`passed`, `failed`, `error`, `skipped`) to jump directly into the filtered test explorer.
   - **Historical Run Trend:** Stacked bar chart of events per run overlaid with pass-rate trendline; click any bar to switch the active run across the entire report.
-  - **Layer Reliability & Latency:** Horizontal breakdown across `web`, `api`, `mobile`, `accessibility`, `performance`, `ai_eval`, `exploratory`, and `core`.
+  - **Layer Reliability & Latency:** Horizontal breakdown across `web`, `mobile`, `api`, `accessibility`, `performance`, `ai_eval`, `exploratory`, and `core`.
   - **Slowest Tests Leaderboard:** Ranks highest-duration events so performance regressions stand out immediately.
 - **Failure Clusters (`error_fingerprint`):** Groups identical errors across tests and layers into a single deduplicated signature (matching Jira/GitHub PR deduplication keys).
 - **Stability & Transition History:** Displays chronological status dot strips (green/red/amber squares), flip count, and `flake_rate` to separate genuine code regressions from intermittent flakes.
@@ -509,18 +595,18 @@ Both the standalone HTML report (`report.html`) and Unified Dashboard organize t
 ### 2. Suites & Explorer (Tree Workbench + Evidence Inspector)
 - **Left Execution Tree:** Hierarchical **Layer -> Engine -> Suite -> Test Case** browser with live search (`/`), status pills, layer/engine/device/tag filters, sort modes (`Execution Order`, `Failures First`, `Slowest First`, `Alphabetical`), and keyboard navigation (`j` / `k`).
 - **Right Sticky Inspector:**
-  - **Metadata & Correlation:** Exact timestamps, `traceparent`, `parent_span_id`, `device_info` profile/viewport, tags, and copyable `error_fingerprint`.
+  - **Metadata & Correlation:** Exact timestamps, `traceparent`, `parent_span_id`, `device_info` profile/viewport (`android`/`ios` or browser viewport), tags, and copyable `error_fingerprint`.
   - **Structured HTTP Exchanges:** Parses network artifacts into method + HTTP status pills, latency, collapsible Request/Response headers & JSON bodies, echoed `traceparent` verification badges, and one-click **Copy cURL**.
-  - **Diagnostics & Evidence Gallery:** Formatted error stack traces, metrics pills, searchable/copyable JSON/text artifact viewers with SHA-256 checksums, Playwright trace CLI hints (`npx playwright show-trace ...`), and inline screenshot thumbnails with a full-screen **Click-to-Zoom Lightbox** (`Prev` / `Next` / `Download`).
+  - **Diagnostics & Evidence Gallery:** Formatted error stack traces, metrics pills, searchable/copyable JSON/text artifact viewers (`mobile-steps.json`, `ui-tree.json`, console logs) with SHA-256 checksums, Playwright trace CLI hints (`npx playwright show-trace ...`), and inline web/mobile screenshot thumbnails with a full-screen **Click-to-Zoom Lightbox** (`Prev` / `Next` / `Download`).
 
 ### 3. Trace & Timeline (Waterfall & W3C Swimlane)
 - **Chronological Execution Gantt:** Visualizes concurrent and sequential execution across engines over wall-clock time.
-- **W3C Cross-Layer Trace Swimlane:** Lists every span sharing the selected `trace_id`, highlighting layers traversed (`WEB -> API -> PERFORMANCE`) and **`MATCH`** badges wherever the backend server echoed QAMesh's injected `traceparent` header.
+- **W3C Cross-Layer Trace Swimlane:** Lists every span sharing the selected `trace_id`, highlighting layers traversed (`WEB -> MOBILE -> API -> PERFORMANCE`) and **`MATCH`** badges wherever the backend echoed QAMesh's injected `traceparent` header.
 
 ### 4. Domain Insights (Layer-Specific Scorecards)
 Auto-activates specialized panels whenever matching layer evidence is present:
 - **HTTP Exchanges:** Consolidated view of all API and browser network requests across the run.
-- **Cross-Device & Viewport Matrix:** Side-by-side cards per `device_info.profile_name` (`desktop_1280` vs `mobile_390` vs `android`/`ios`) showing viewport dimensions, pass/fail tallies, and inline screenshots.
+- **Cross-Device & Viewport Matrix:** Side-by-side cards per `device_info.profile_name` (`desktop_1280` vs `mobile_390` vs `pixel_android` / `iphone_ios`) showing platform, OS version, viewport dimensions, pass/fail tallies, and inline screenshots.
 - **Accessibility & DOM Geometry:** Displays WCAG scanner output (`axe-core`, `qamesh-builtin-wcag`, or `pa11y`), violation severity badges (`critical`, `serious`, `moderate`, `minor`), offending CSS selector targets (`Targets`), and DOM geometry issues (`overlap`, `clipping`, `touch_target`, `rtl`).
 - **Performance & SLA Gates (`k6`):** Surfaces `avg`, `p90`, `p95`, throughput (`RPS`), error rate, check pass %, NDJSON time-series sample count, and explicit SLA threshold gate pass/fail indicators.
 - **AI Evaluations (`evals`):** Framework tags, overall score progress bars against `min_score`, per-metric badges, and prompt / actual / expected output comparisons.
@@ -559,9 +645,9 @@ Example `.mcp.json` / client entry:
 }
 ```
 
-Permission governance is enforced via `mcp.permission_profile`:
+MCP tools expose deterministic execution and triage across all layers—including `run_suite`, `run_test`, `run_mobile_suite` (Mobilewright native RPC or TS bridge), `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`, `explore_device`, `compare_devices`, `inspect_failure`, and `correlate_evidence`—governed by `mcp.permission_profile`:
 - **`read_only`:** Inspection, trends, flakiness, route discovery, and failure clustering only.
-- **`execute`:** Permits deterministic test/suite/a11y/k6/evals/exploration execution.
+- **`execute`:** Permits deterministic test/suite/mobile/a11y/k6/evals/exploration execution.
 - **`author`:** Enables writing compiled test drafts to disk via `generate_test_draft` when `approved=True` is explicitly passed.
 
 ### Enterprise Notifiers (`qamesh.notifiers`)
@@ -591,11 +677,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the `EngineAdapter` and `NotifierPlug
 │   ├── cli/                   # Typer CLI entrypoints (`qamesh ...`)
 │   ├── core/                  # Strict-typed microkernel (config, contracts, events, execution, storage, reporting)
 │   ├── dashboard/             # Local HTTP server & static/single-file bundle exporter
-│   ├── engines/               # Built-in adapters (playwright, api, mobilewright, accessibility, k6, evals, explore, dummy)
+│   ├── engines/               # Built-in adapters (playwright, mobilewright, api, accessibility, k6, evals, explore, dummy)
 │   ├── mcp/                   # Official MCP server (tools, resources, prompts)
 │   ├── notifiers/             # Jira, Slack, MS Teams, GitHub PR plugins
 │   └── sdk/                   # Contract test harnesses & `plugin scaffold` generator
-└── tests/                     # Contract, integration (incl. Playwright & file:// HTML), and unit suites
+└── tests/                     # Contract, integration (incl. Playwright, Mobilewright & file:// HTML), and unit suites
 ```
 
 Run all repository quality gates:
