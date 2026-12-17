@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import http.client
 import json
+import re
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,7 @@ from qamesh.core.storage import SQLiteStore
 from qamesh.dashboard import create_dashboard_server
 
 cli_runner = CliRunner()
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
 
 
 def _seed_cross_layer_run(
@@ -352,8 +354,11 @@ def test_static_bundle_export_and_offline_ui_rendering(
 def test_report_cli_help() -> None:
     serve_help = cli_runner.invoke(app, ["report", "serve", "--help"])
     assert serve_help.exit_code == 0
-    assert "--port" in serve_help.stdout
+    serve_text = _ANSI_ESCAPE_RE.sub("", serve_help.stdout)
+    assert "--host" in serve_text
+    assert "--port" in serve_text
 
     export_help = cli_runner.invoke(app, ["report", "export", "--help"])
     assert export_help.exit_code == 0
-    assert "--out" in export_help.stdout
+    export_text = _ANSI_ESCAPE_RE.sub("", export_help.stdout)
+    assert "--out" in export_text
