@@ -36,7 +36,10 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    format_traceparent,
+    format_tracestate,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.execution.subprocess_utils import terminate_process_tree
 from qamesh.core.plugins.hookspecs import hookimpl
@@ -423,7 +426,7 @@ class MobilewrightEngineAdapter:
         traceparent = (
             format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
         )
-        tracestate = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
+        tracestate = format_tracestate(request.run_id)
 
         case_slug = _safe_slug(f"{scenario.name}_{profile.name}")
         artifacts_root = context.artifacts_dir / case_slug

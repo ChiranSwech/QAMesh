@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import struct
 import zlib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -85,36 +86,279 @@ def read_png_dimensions(png_bytes: bytes) -> tuple[int, int] | None:
     return int(width), int(height)
 
 
-def _extract_png_idat_bytes(png_bytes: bytes) -> bytes:
-    if len(png_bytes) < 8 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-        return b""
-    chunks: list[bytes] = []
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
+
+
+def encode_rgba_png(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    """Encode tight RGBA bytes into an uncompressed-filter PNG byte buffer."""
+    if width <= 0 or height <= 0:
+        raise ValueError("PNG width and height must be positive")
+    stride = width * 4
+    if len(rgba) != stride * height:
+        raise ValueError(f"Expected {stride * height} RGBA bytes, got {len(rgba)}")
+
+    raw = bytearray((stride + 1) * height)
+    mv = memoryview(rgba)
+    for y in range(height):
+        row_out = y * (stride + 1)
+        row_in = y * stride
+        raw[row_out] = 0
+        raw[row_out + 1 : row_out + 1 + stride] = mv[row_in : row_in + stride]
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    compressed = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _unfilter_scanlines(
+    raw: bytes,
+    width: int,
+    height: int,
+    bpp: int,
+) -> bytearray | None:
+    stride = width * bpp
+    expected_len = (stride + 1) * height
+    if len(raw) < expected_len:
+        return None
+
+    out = bytearray(stride * height)
+    prev = bytearray(stride)
+    for y in range(height):
+        in_start = y * (stride + 1)
+        ftype = raw[in_start]
+        scan = raw[in_start + 1 : in_start + 1 + stride]
+        recon = bytearray(stride)
+
+        if ftype == 0:
+            recon[:] = scan
+        elif ftype == 1:
+            for i in range(stride):
+                a = recon[i - bpp] if i >= bpp else 0
+                recon[i] = (scan[i] + a) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                recon[i] = (scan[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = recon[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                recon[i] = (scan[i] + ((a + b) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = recon[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa = abs(p - a)
+                pb = abs(p - b)
+                pc = abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                recon[i] = (scan[i] + pr) & 0xFF
+        else:
+            return None
+
+        out_start = y * stride
+        out[out_start : out_start + stride] = recon
+        prev = recon
+    return out
+
+
+def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
+    """Decode non-interlaced 8-bit PNG (RGB/RGBA/Gray/GrayAlpha/Indexed) into RGBA bytes."""
+    if len(png_bytes) < 33 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = 0
+    interlace = 0
+    has_ihdr = False
+    plte = b""
+    trns = b""
+    idat_chunks: list[bytes] = []
+
     pos = 8
-    while pos + 8 <= len(png_bytes):
+    while pos + 12 <= len(png_bytes):
         length = struct.unpack("!I", png_bytes[pos : pos + 4])[0]
         ctype = png_bytes[pos + 4 : pos + 8]
         data_start = pos + 8
         data_end = data_start + length
-        if data_end > len(png_bytes):
+        if data_end + 4 > len(png_bytes):
             break
-        if ctype == b"IDAT":
-            chunks.append(png_bytes[data_start:data_end])
+        cdata = png_bytes[data_start:data_end]
+        if ctype == b"IHDR" and len(cdata) == 13:
+            width, height, bit_depth, color_type, compression, filter_m, interlace = struct.unpack(
+                "!IIBBBBB", cdata
+            )
+            if compression != 0 or filter_m != 0:
+                return None
+            has_ihdr = True
+        elif ctype == b"PLTE":
+            plte = cdata
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IDAT":
+            idat_chunks.append(cdata)
+        elif ctype == b"IEND":
+            break
         pos = data_end + 4
-        if ctype == b"IEND":
-            break
-    if not chunks:
-        return b""
+
+    if not has_ihdr or width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+        return None
+    if not idat_chunks:
+        return None
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map.get(color_type)
+    if bpp is None:
+        return None
+
     try:
-        return zlib.decompress(b"".join(chunks))
+        raw = zlib.decompress(b"".join(idat_chunks))
     except zlib.error:
-        return b""
+        return None
+
+    unfiltered = _unfilter_scanlines(raw, width, height, bpp)
+    if unfiltered is None:
+        return None
+
+    if color_type == 6:
+        return width, height, unfiltered
+
+    pixel_count = width * height
+    rgba = bytearray(pixel_count * 4)
+    if color_type == 2:
+        for i in range(pixel_count):
+            s = i * 3
+            d = i * 4
+            rgba[d] = unfiltered[s]
+            rgba[d + 1] = unfiltered[s + 1]
+            rgba[d + 2] = unfiltered[s + 2]
+            rgba[d + 3] = 255
+    elif color_type == 0:
+        for i in range(pixel_count):
+            v = unfiltered[i]
+            d = i * 4
+            rgba[d] = v
+            rgba[d + 1] = v
+            rgba[d + 2] = v
+            rgba[d + 3] = 255
+    elif color_type == 4:
+        for i in range(pixel_count):
+            s = i * 2
+            d = i * 4
+            v = unfiltered[s]
+            rgba[d] = v
+            rgba[d + 1] = v
+            rgba[d + 2] = v
+            rgba[d + 3] = unfiltered[s + 1]
+    elif color_type == 3:
+        plte_entries = len(plte) // 3
+        for i in range(pixel_count):
+            idx = unfiltered[i]
+            d = i * 4
+            if idx < plte_entries:
+                rgba[d] = plte[idx * 3]
+                rgba[d + 1] = plte[idx * 3 + 1]
+                rgba[d + 2] = plte[idx * 3 + 2]
+                rgba[d + 3] = trns[idx] if idx < len(trns) else 255
+            else:
+                rgba[d + 3] = 255
+    return width, height, rgba
+
+
+def _build_ignore_mask(
+    width: int,
+    height: int,
+    ignore_regions: Sequence[Mapping[str, float | int]] | None,
+) -> tuple[bytearray | None, int]:
+    if not ignore_regions:
+        return None, 0
+    mask = bytearray(width * height)
+    for region in ignore_regions:
+        raw_x = region.get("x", region.get("left", 0))
+        raw_y = region.get("y", region.get("top", 0))
+        raw_w = region.get("width", 0)
+        raw_h = region.get("height", 0)
+        x0 = max(0, min(width, int(float(raw_x))))
+        y0 = max(0, min(height, int(float(raw_y))))
+        x1 = max(0, min(width, round(float(raw_x) + float(raw_w))))
+        y1 = max(0, min(height, round(float(raw_y) + float(raw_h))))
+        span = x1 - x0
+        if span <= 0 or y1 <= y0:
+            continue
+        ones = b"\x01" * span
+        for y in range(y0, y1):
+            start = y * width + x0
+            mask[start : start + span] = ones
+    return mask, sum(mask)
+
+
+def _collect_selector_regions(page: Any, selectors: Sequence[str]) -> list[dict[str, float]]:
+    if not selectors:
+        return []
+    try:
+        raw = page.evaluate(
+            """(selectors) => {
+                const dpr = window.devicePixelRatio || 1;
+                const sx = window.scrollX || 0;
+                const sy = window.scrollY || 0;
+                const regions = [];
+                for (const sel of selectors) {
+                    try {
+                        for (const el of document.querySelectorAll(sel)) {
+                            const r = el.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0) {
+                                regions.push({
+                                    x: (r.left + sx) * dpr,
+                                    y: (r.top + sy) * dpr,
+                                    width: r.width * dpr,
+                                    height: r.height * dpr,
+                                });
+                            }
+                        }
+                    } catch (_e) {}
+                }
+                return regions;
+            }""",
+            list(selectors),
+        )
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, float]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            out.append(
+                {
+                    "x": float(item.get("x", 0.0)),
+                    "y": float(item.get("y", 0.0)),
+                    "width": float(item.get("width", 0.0)),
+                    "height": float(item.get("height", 0.0)),
+                }
+            )
+    return out
 
 
 def compare_png_screenshots(
     current_png: bytes,
     baseline_path: Path,
+    *,
+    pixel_threshold: int = 8,
+    max_diff_ratio: float = 0.01,
+    ignore_regions: Sequence[Mapping[str, float | int]] | None = None,
+    diff_output_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare current PNG screenshot against a baseline PNG without external image deps."""
+    """Compare PNG screenshots using decoded RGBA pixels, tolerance, and masked regions."""
     if not baseline_path.is_file():
         return {"compared": False, "reason": f"Baseline screenshot not found: {baseline_path}"}
 
@@ -128,37 +372,113 @@ def compare_png_screenshots(
         return {
             "compared": True,
             "identical": True,
+            "dimension_mismatch": False,
             "diff_ratio": 0.0,
+            "exceeds_threshold": False,
+            "pixel_threshold": pixel_threshold,
+            "max_diff_ratio": max_diff_ratio,
+            "masked_pixels": 0,
+            "changed_pixels": 0,
             "current_dimensions": cur_dims,
             "baseline_dimensions": base_dims,
         }
 
-    if cur_dims != base_dims:
+    if cur_dims != base_dims or cur_dims is None:
         return {
             "compared": True,
             "identical": False,
             "dimension_mismatch": True,
             "diff_ratio": 1.0,
+            "exceeds_threshold": True,
+            "pixel_threshold": pixel_threshold,
+            "max_diff_ratio": max_diff_ratio,
             "current_dimensions": cur_dims,
             "baseline_dimensions": base_dims,
         }
 
-    cur_raw = _extract_png_idat_bytes(current_png)
-    base_raw = _extract_png_idat_bytes(baseline_png)
-    if cur_raw and base_raw and len(cur_raw) == len(base_raw):
-        changed = sum(1 for a, b in zip(cur_raw, base_raw, strict=False) if a != b)
-        ratio = round(changed / len(cur_raw), 4)
-    else:
-        ratio = 1.0
+    cur_decoded = decode_png_rgba(current_png)
+    base_decoded = decode_png_rgba(baseline_png)
+    if cur_decoded is None or base_decoded is None:
+        return {
+            "compared": True,
+            "identical": False,
+            "dimension_mismatch": False,
+            "decode_fallback": True,
+            "diff_ratio": 1.0,
+            "exceeds_threshold": True,
+            "pixel_threshold": pixel_threshold,
+            "max_diff_ratio": max_diff_ratio,
+            "current_dimensions": cur_dims,
+            "baseline_dimensions": base_dims,
+        }
 
-    return {
+    width, height, cur_rgba = cur_decoded
+    _, _, base_rgba = base_decoded
+    total_pixels = width * height
+    mask, masked_pixels = _build_ignore_mask(width, height, ignore_regions)
+    active_pixels = max(1, total_pixels - masked_pixels)
+
+    changed_pixels = 0
+    diff_rgba = bytearray(len(cur_rgba)) if diff_output_path is not None else None
+    cur_mv = memoryview(cur_rgba)
+    base_mv = memoryview(base_rgba)
+
+    for idx in range(total_pixels):
+        off = idx * 4
+        if mask is not None and mask[idx]:
+            if diff_rgba is not None:
+                # Tint masked dynamic regions cyan
+                diff_rgba[off] = cur_mv[off] // 3
+                diff_rgba[off + 1] = min(255, cur_mv[off + 1] // 2 + 90)
+                diff_rgba[off + 2] = min(255, cur_mv[off + 2] // 2 + 120)
+                diff_rgba[off + 3] = 255
+            continue
+
+        dr = abs(cur_mv[off] - base_mv[off])
+        dg = abs(cur_mv[off + 1] - base_mv[off + 1])
+        db = abs(cur_mv[off + 2] - base_mv[off + 2])
+        da = abs(cur_mv[off + 3] - base_mv[off + 3])
+        delta = max(dr, dg, db, da)
+        if delta > pixel_threshold:
+            changed_pixels += 1
+            if diff_rgba is not None:
+                diff_rgba[off] = 255
+                diff_rgba[off + 1] = 40
+                diff_rgba[off + 2] = 120
+                diff_rgba[off + 3] = 255
+        elif diff_rgba is not None:
+            # Dim unchanged regions so regressions stand out visually
+            diff_rgba[off] = cur_mv[off] // 3
+            diff_rgba[off + 1] = cur_mv[off + 1] // 3
+            diff_rgba[off + 2] = cur_mv[off + 2] // 3
+            diff_rgba[off + 3] = 255
+
+    ratio = round(changed_pixels / active_pixels, 6)
+    identical = changed_pixels == 0
+    exceeds = ratio > max_diff_ratio
+    diff_path_str: str | None = None
+    if diff_rgba is not None and diff_output_path is not None and not identical:
+        diff_output_path.parent.mkdir(parents=True, exist_ok=True)
+        diff_output_path.write_bytes(encode_rgba_png(width, height, diff_rgba))
+        diff_path_str = str(diff_output_path)
+
+    result: dict[str, Any] = {
         "compared": True,
-        "identical": False,
+        "identical": identical,
         "dimension_mismatch": False,
-        "diff_ratio": ratio,
+        "diff_ratio": 0.0 if identical else ratio,
+        "exceeds_threshold": exceeds,
+        "pixel_threshold": pixel_threshold,
+        "max_diff_ratio": max_diff_ratio,
+        "masked_pixels": masked_pixels,
+        "changed_pixels": changed_pixels,
+        "active_pixels": active_pixels,
         "current_dimensions": cur_dims,
         "baseline_dimensions": base_dims,
     }
+    if diff_path_str is not None:
+        result["diff_path"] = diff_path_str
+    return result
 
 
 def analyze_page_visual_qa(
@@ -168,6 +488,11 @@ def analyze_page_visual_qa(
     baseline_screenshot_path: Path | None = None,
     rtl: bool = False,
     min_touch_target_px: int = 24,
+    ignore_selectors: Sequence[str] | None = None,
+    ignore_regions: Sequence[Mapping[str, float | int]] | None = None,
+    pixel_threshold: int = 8,
+    max_diff_ratio: float = 0.01,
+    diff_output_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run integrated bounding-box geometry + DOM visual QA + optional PNG comparison."""
     thresholds = A11yRuleThresholds(
@@ -192,7 +517,35 @@ def analyze_page_visual_qa(
     if screenshot_bytes is not None:
         dims = read_png_dimensions(screenshot_bytes)
         if baseline_screenshot_path is not None:
-            shot_comparison = compare_png_screenshots(screenshot_bytes, baseline_screenshot_path)
+            combined_regions: list[Mapping[str, float | int]] = list(ignore_regions or [])
+            if ignore_selectors:
+                combined_regions.extend(_collect_selector_regions(page, ignore_selectors))
+            shot_comparison = compare_png_screenshots(
+                screenshot_bytes,
+                baseline_screenshot_path,
+                pixel_threshold=pixel_threshold,
+                max_diff_ratio=max_diff_ratio,
+                ignore_regions=combined_regions,
+                diff_output_path=diff_output_path,
+            )
+            if shot_comparison.get("compared") and (
+                shot_comparison.get("exceeds_threshold")
+                or shot_comparison.get("dimension_mismatch")
+            ):
+                regression_issue: dict[str, Any] = {
+                    "check": "visual_regression",
+                    "severity": "serious",
+                    "element": "viewport",
+                    "message": (
+                        f"Screenshot differs from baseline '{baseline_screenshot_path.name}' "
+                        f"(diff_ratio={shot_comparison.get('diff_ratio')}, "
+                        f"max_diff_ratio={max_diff_ratio})"
+                    ),
+                    "diff_ratio": shot_comparison.get("diff_ratio"),
+                }
+                if shot_comparison.get("diff_path"):
+                    regression_issue["diff_path"] = shot_comparison["diff_path"]
+                combined_issues.append(regression_issue)
         else:
             shot_comparison = {"compared": False, "dimensions": dims}
 

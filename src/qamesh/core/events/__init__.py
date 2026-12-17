@@ -24,12 +24,15 @@ from qamesh.core.events.trace import (
     TRACEPARENT_HEADER,
     TRACESTATE_HEADER,
     TraceContext,
+    extract_origin,
     extract_traceparent,
     format_traceparent,
+    format_tracestate,
     inject_traceparent_headers,
     is_valid_span_id,
     is_valid_trace_id,
     parse_traceparent,
+    should_propagate_trace,
 )
 
 __all__ = [
@@ -46,8 +49,10 @@ __all__ = [
     "RunStatus",
     "TraceContext",
     "compute_error_fingerprint",
+    "extract_origin",
     "extract_traceparent",
     "format_traceparent",
+    "format_tracestate",
     "inject_traceparent_headers",
     "is_valid_span_id",
     "is_valid_trace_id",
@@ -58,4 +63,5 @@ __all__ = [
     "redact_evidence_ref",
     "redact_execution_error",
     "redact_run",
+    "should_propagate_trace",
 ]

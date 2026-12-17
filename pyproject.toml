@@ -134,8 +134,9 @@ reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -m 'not real_tools'"
 markers = [
     "contract: reusable EngineAdapter contract verification tests",
     "integration: SQLite and CLI end-to-end integration tests",
+    "real_tools: non-stubbed tests invoking real external binaries (k6, pa11y, axe-core, promptfoo, playwright/test)",
 ]

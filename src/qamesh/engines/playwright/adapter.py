@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
-import urllib.parse
 from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +29,15 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import TRACEPARENT_HEADER, TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+    extract_origin,
+    extract_traceparent,
+    format_traceparent,
+    format_tracestate,
+    should_propagate_trace,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines._pytest_bridge import run_pytest_suite
@@ -55,26 +62,19 @@ def _safe_slug(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_")[:80] or "scenario"
 
 
-def _extract_origin(url: str | None) -> str | None:
-    if not url:
-        return None
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme in ("http", "https") and parsed.netloc:
-        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-    return None
-
-
-def _should_propagate_trace(
-    url: str,
-    allowed_origins: set[str],
-    propagate_all: bool,
-) -> bool:
-    origin = _extract_origin(url)
-    if origin is None:
-        return False
-    if propagate_all:
-        return True
-    return origin in allowed_origins
+def _read_playwright_headers(obj: Any) -> dict[str, str]:
+    all_headers_fn = getattr(obj, "all_headers", None)
+    if callable(all_headers_fn):
+        try:
+            raw = all_headers_fn()
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items()}
+        except Exception:
+            pass
+    raw_headers = getattr(obj, "headers", None)
+    if isinstance(raw_headers, dict):
+        return {str(k): str(v) for k, v in raw_headers.items()}
+    return {}
 
 
 class PlaywrightEngineAdapter:
@@ -320,21 +320,21 @@ class PlaywrightEngineAdapter:
     ) -> EventSchemaV1:
         span_id = new_span_id()
         traceparent = format_traceparent(request.trace_id, span_id)
-        tracestate = f"qamesh=run:{request.run_id}"
+        tracestate = format_tracestate(request.run_id)
         slug = _safe_slug(scenario.name)
         started_at = datetime.now(UTC)
 
         allowed_origins: set[str] = {
             origin
             for item in opts.trace_propagate_origins
-            if (origin := _extract_origin(item)) is not None
+            if (origin := extract_origin(item)) is not None
         }
         for candidate_url in [
             opts.base_url,
             scenario.url,
             *(act.url for act in scenario.actions if act.url),
         ]:
-            if (origin := _extract_origin(candidate_url)) is not None:
+            if (origin := extract_origin(candidate_url)) is not None:
                 allowed_origins.add(origin)
 
         ctx_kwargs: dict[str, Any] = {}
@@ -365,7 +365,7 @@ class PlaywrightEngineAdapter:
         if opts.propagate_traceparent:
 
             def _route_handler(route: Any, pw_request: Any) -> None:
-                if _should_propagate_trace(
+                if should_propagate_trace(
                     pw_request.url,
                     allowed_origins,
                     opts.trace_propagate_all,
@@ -384,26 +384,31 @@ class PlaywrightEngineAdapter:
 
         def _on_response(resp: Any) -> None:
             req = resp.request
-            resp_headers = resp.headers
+            req_headers = _read_playwright_headers(req)
+            resp_headers = _read_playwright_headers(resp)
+            req_tp = extract_traceparent(req_headers)
+            resp_tp = extract_traceparent(resp_headers)
             network_records.append(
                 {
                     "method": req.method,
                     "url": redact_text(str(req.url)),
                     "resource_type": req.resource_type,
                     "status": resp.status,
-                    "request_traceparent": req.headers.get(TRACEPARENT_HEADER),
-                    "response_traceparent": resp_headers.get(TRACEPARENT_HEADER),
+                    "request_traceparent": req_tp.traceparent if req_tp is not None else None,
+                    "response_traceparent": resp_tp.traceparent if resp_tp is not None else None,
                 }
             )
 
         def _on_request_failed(req: Any) -> None:
+            req_headers = _read_playwright_headers(req)
+            req_tp = extract_traceparent(req_headers)
             network_records.append(
                 {
                     "method": req.method,
-                    "url": req.url,
+                    "url": redact_text(str(req.url)),
                     "resource_type": req.resource_type,
                     "failure": req.failure,
-                    "request_traceparent": req.headers.get(TRACEPARENT_HEADER),
+                    "request_traceparent": req_tp.traceparent if req_tp is not None else None,
                 }
             )
 

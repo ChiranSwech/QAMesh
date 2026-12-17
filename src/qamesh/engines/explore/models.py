@@ -137,8 +137,15 @@ class ExploreEngineOptions(BaseModel):
     capture_screenshots: bool = True
     run_visual_qa: bool = True
     fail_on_visual_issues: bool = False
+    propagate_traceparent: bool = True
+    trace_propagate_origins: list[str] = Field(default_factory=list)
+    trace_propagate_all: bool = False
     replay_trace_path: str | None = None
     baseline_screenshot_path: str | None = None
+    ignore_selectors: list[str] = Field(default_factory=list)
+    ignore_regions: list[dict[str, float]] = Field(default_factory=list)
+    visual_pixel_threshold: int = Field(default=8, ge=0, le=255)
+    visual_max_diff_ratio: float = Field(default=0.01, ge=0.0, le=1.0)
     compile_draft: bool = False
     draft_format: Literal["pytest", "yaml"] = "pytest"
     session_id: str | None = None

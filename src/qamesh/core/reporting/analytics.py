@@ -64,6 +64,7 @@ class FlakyTestInsight(StrictSchemaModel):
     last_status: EventStatus
     last_run_id: str
     fingerprints: list[str] = Field(default_factory=list[str])
+    history: list[str] = Field(default_factory=list[str])
 
 
 class FlakinessReport(StrictSchemaModel):
@@ -103,34 +104,31 @@ class RiskSelectionPlan(StrictSchemaModel):
     recommended_steps: list[PlannedStep] = Field(default_factory=list[PlannedStep])
 
 
-def analyze_flakiness(
-    store: RunStore,
+def compute_flakiness_from_events(
+    events: Sequence[EventSchemaV1],
     *,
-    limit: int = 30,
+    runs_analyzed: int = 1,
     engine: str | None = None,
 ) -> FlakinessReport:
-    """Compute chronological pass/fail transition scores across recent SQLite runs."""
-    store.initialize()
-    runs = list(reversed(store.list_runs(limit=limit)))
+    """Compute canonical chronological flakiness metrics from EventSchemaV1 records."""
     grouped: dict[str, list[EventSchemaV1]] = defaultdict(list)
 
-    for run in runs:
-        for ev in store.list_events(run.run_id):
-            if engine is not None and ev.engine_name != engine:
-                continue
-            key = f"{ev.engine_name}::{ev.suite_name}::{ev.test_case}"
-            grouped[key].append(ev)
+    for ev in events:
+        if engine is not None and ev.engine_name != engine:
+            continue
+        key = f"{ev.engine_name}::{ev.layer.value}::{ev.suite_name}::{ev.test_case}"
+        grouped[key].append(ev)
 
     insights: list[FlakyTestInsight] = []
-    for key, events in grouped.items():
-        passed = sum(1 for e in events if e.status == EventStatus.PASSED)
-        failed = sum(1 for e in events if e.status == EventStatus.FAILED)
-        errored = sum(1 for e in events if e.status == EventStatus.ERROR)
+    for key, evs in grouped.items():
+        passed = sum(1 for e in evs if e.status == EventStatus.PASSED)
+        failed = sum(1 for e in evs if e.status == EventStatus.FAILED)
+        errored = sum(1 for e in evs if e.status == EventStatus.ERROR)
 
         # Count flips between passing and non-passing (failed/error) outcomes chronologically.
         binary_seq = [
             1 if e.status == EventStatus.PASSED else 0
-            for e in events
+            for e in evs
             if e.status != EventStatus.SKIPPED
         ]
         transitions = sum(
@@ -147,8 +145,8 @@ def analyze_flakiness(
             classification = "stable"
             flake_rate = 0.0
 
-        fps = sorted({e.error_fingerprint for e in events if e.error_fingerprint})
-        latest = events[-1]
+        fps = sorted({e.error_fingerprint for e in evs if e.error_fingerprint})
+        latest = evs[-1]
         insights.append(
             FlakyTestInsight(
                 test_key=key,
@@ -156,7 +154,7 @@ def analyze_flakiness(
                 layer=latest.layer,
                 suite_name=latest.suite_name,
                 test_case=latest.test_case,
-                total_executions=len(events),
+                total_executions=len(evs),
                 passed_count=passed,
                 failed_count=failed,
                 error_count=errored,
@@ -166,6 +164,7 @@ def analyze_flakiness(
                 last_status=latest.status,
                 last_run_id=latest.run_id,
                 fingerprints=fps,
+                history=[e.status.value for e in evs[-20:]],
             )
         )
 
@@ -181,7 +180,7 @@ def analyze_flakiness(
     )
 
     return FlakinessReport(
-        runs_analyzed=len(runs),
+        runs_analyzed=runs_analyzed,
         total_unique_tests=len(insights),
         flaky_tests=sum(1 for i in insights if i.classification == "flaky"),
         consistently_failing_tests=sum(
@@ -189,6 +188,26 @@ def analyze_flakiness(
         ),
         stable_tests=sum(1 for i in insights if i.classification == "stable"),
         insights=insights,
+    )
+
+
+def analyze_flakiness(
+    store: RunStore,
+    *,
+    limit: int = 30,
+    engine: str | None = None,
+) -> FlakinessReport:
+    """Compute chronological pass/fail transition scores across recent SQLite runs."""
+    store.initialize()
+    runs = list(reversed(store.list_runs(limit=limit)))
+    chronological_events: list[EventSchemaV1] = []
+    for run in runs:
+        chronological_events.extend(store.list_events(run.run_id))
+
+    return compute_flakiness_from_events(
+        chronological_events,
+        runs_analyzed=len(runs),
+        engine=engine,
     )
 
 

@@ -13,7 +13,14 @@ from typing import Any, Literal
 from qamesh.core.config import redact_secrets
 from qamesh.core.contracts.engine import EngineContext
 from qamesh.core.events.schema_v1 import EvidenceKind, EvidenceRef
-from qamesh.core.events.trace import TRACEPARENT_HEADER, TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+    extract_origin,
+    format_traceparent,
+    format_tracestate,
+    should_propagate_trace,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.engines.explore.healing import extract_dom_candidates, propose_non_silent_healing
 from qamesh.engines.explore.models import (
@@ -115,12 +122,36 @@ def run_web_persona_exploration(
             )
             browser_context.set_default_timeout(effective_timeout_ms)
             traceparent = format_traceparent(trace_id, span_id)
-            browser_context.set_extra_http_headers(
-                {
-                    TRACEPARENT_HEADER: traceparent,
-                    TRACESTATE_HEADER: f"{TRACESTATE_HEADER}=qamesh={run_id}",
+            tracestate = format_tracestate(run_id)
+            if opts.propagate_traceparent:
+                allowed_origins: set[str] = {
+                    origin
+                    for item in [
+                        opts.base_url,
+                        start_url,
+                        *opts.start_urls,
+                        *opts.trace_propagate_origins,
+                    ]
+                    if (origin := extract_origin(item)) is not None
                 }
-            )
+
+                def _route_handler(route: Any, pw_req: Any) -> None:
+                    if should_propagate_trace(
+                        pw_req.url,
+                        allowed_origins,
+                        opts.trace_propagate_all,
+                    ):
+                        headers = dict(pw_req.headers)
+                        lower_keys = {k.lower() for k in headers}
+                        if TRACEPARENT_HEADER not in lower_keys:
+                            headers[TRACEPARENT_HEADER] = traceparent
+                        if TRACESTATE_HEADER not in lower_keys:
+                            headers[TRACESTATE_HEADER] = tracestate
+                        route.continue_(headers=headers)
+                    else:
+                        route.continue_()
+
+                browser_context.route("**/*", _route_handler)
             page = browser_context.new_page()
 
             console_errors: list[str] = []
@@ -137,18 +168,28 @@ def run_web_persona_exploration(
             filled: set[str] = set()
 
             if opts.run_visual_qa:
-                init_bytes = page.screenshot(full_page=True) if opts.capture_screenshots else None
+                init_bytes = (
+                    page.screenshot(full_page=True)
+                    if opts.capture_screenshots or opts.baseline_screenshot_path
+                    else None
+                )
                 baseline = (
                     Path(opts.baseline_screenshot_path) if opts.baseline_screenshot_path else None
                 )
+                diff_out = persona_dir / "visual-diff.png" if baseline is not None else None
                 qa0 = analyze_page_visual_qa(
                     page,
                     screenshot_bytes=init_bytes,
                     baseline_screenshot_path=baseline,
                     rtl=persona.rtl,
                     min_touch_target_px=44 if persona.is_mobile else 24,
+                    ignore_selectors=opts.ignore_selectors,
+                    ignore_regions=opts.ignore_regions,
+                    pixel_threshold=opts.visual_pixel_threshold,
+                    max_diff_ratio=opts.visual_max_diff_ratio,
+                    diff_output_path=diff_out,
                 )
-                if init_bytes is not None:
+                if init_bytes is not None and opts.capture_screenshots:
                     shot0 = persona_dir / "step_00_initial.png"
                     shot0.write_bytes(init_bytes)
                     evidence_refs.append(
@@ -160,6 +201,19 @@ def run_web_persona_exploration(
                             description=f"Initial state ({persona.name})",
                         )
                     )
+                shot_meta = qa0.get("screenshot_analysis")
+                if isinstance(shot_meta, dict) and shot_meta.get("diff_path"):
+                    diff_path = Path(str(shot_meta["diff_path"]))
+                    if diff_path.is_file():
+                        evidence_refs.append(
+                            EvidenceRef(
+                                kind=EvidenceKind.SCREENSHOT,
+                                path=str(diff_path),
+                                media_type="image/png",
+                                sha256=compute_file_sha256(diff_path),
+                                description=f"Visual diff mask ({persona.name})",
+                            )
+                        )
                 all_visual_issues.extend(qa0["issues"])
 
             for step_num in range(1, persona.max_steps + 1):
@@ -513,6 +567,36 @@ def replay_exploration_trace(
             )
             browser_context = browser.new_context(viewport={"width": vp_w, "height": vp_h})
             browser_context.set_default_timeout(min(replay_timeout_ms, 2500))
+            if opts.propagate_traceparent:
+                replay_traceparent = format_traceparent(trace_id, span_id)
+                replay_tracestate = format_tracestate(run_id)
+                replay_origins: set[str] = {
+                    origin
+                    for item in [
+                        opts.base_url,
+                        trace.target_url,
+                        *opts.trace_propagate_origins,
+                    ]
+                    if (origin := extract_origin(item)) is not None
+                }
+
+                def _replay_route(route: Any, pw_req: Any) -> None:
+                    if should_propagate_trace(
+                        pw_req.url,
+                        replay_origins,
+                        opts.trace_propagate_all,
+                    ):
+                        headers = dict(pw_req.headers)
+                        lower_keys = {k.lower() for k in headers}
+                        if TRACEPARENT_HEADER not in lower_keys:
+                            headers[TRACEPARENT_HEADER] = replay_traceparent
+                        if TRACESTATE_HEADER not in lower_keys:
+                            headers[TRACESTATE_HEADER] = replay_tracestate
+                        route.continue_(headers=headers)
+                    else:
+                        route.continue_()
+
+                browser_context.route("**/*", _replay_route)
             page = browser_context.new_page()
             page.goto(trace.target_url, wait_until="load", timeout=replay_timeout_ms)
 

@@ -11,6 +11,7 @@ from qamesh.core.events.trace import (
     TRACESTATE_HEADER,
     extract_traceparent,
     format_traceparent,
+    format_tracestate,
 )
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ def build_httpx_trace_headers(
         TRACEPARENT_HEADER: format_traceparent(trace_id, span_id, sampled=sampled),
     }
     if run_id:
-        headers[TRACESTATE_HEADER] = f"qamesh=run:{run_id}"
+        headers[TRACESTATE_HEADER] = format_tracestate(run_id)
     return headers
 
 

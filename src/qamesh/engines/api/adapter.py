@@ -28,7 +28,11 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import format_traceparent, inject_traceparent_headers
+from qamesh.core.events.trace import (
+    format_traceparent,
+    format_tracestate,
+    inject_traceparent_headers,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines._pytest_bridge import run_pytest_suite
@@ -267,7 +271,7 @@ class ApiEngineAdapter:
     ) -> EventSchemaV1:
         span_id = new_span_id()
         traceparent = format_traceparent(request.trace_id, span_id)
-        tracestate = f"qamesh=run:{request.run_id}"
+        tracestate = format_tracestate(request.run_id)
         started_at = datetime.now(UTC)
 
         resolved_url = str(_interpolate_value(spec.url, variables))

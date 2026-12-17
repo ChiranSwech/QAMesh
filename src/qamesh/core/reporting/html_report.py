@@ -14,14 +14,15 @@ from qamesh import __version__
 from qamesh.core.config.loader import redact_secrets
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
-    EventStatus,
     EvidenceKind,
     EvidenceRef,
     LayerType,
-    RunRecord,
 )
 from qamesh.core.execution.context import compute_file_sha256
-from qamesh.core.reporting.analytics import analyze_flakiness
+from qamesh.core.reporting.analytics import (
+    analyze_flakiness,
+    compute_flakiness_from_events,
+)
 from qamesh.core.reporting.reports import (
     QualityTrends,
     RunReport,
@@ -210,68 +211,6 @@ def _synthesise_trends_from_runs(
     return trends.model_dump(mode="json")
 
 
-def _synthesise_flakiness(
-    runs: Sequence[RunRecord],
-    events_by_run: dict[str, list[EventSchemaV1]],
-) -> dict[str, Any]:
-    by_key: dict[tuple[str, str, str, str], list[tuple[RunRecord, EventSchemaV1]]] = {}
-    for run in reversed(list(runs)):
-        for ev in events_by_run.get(run.run_id, []):
-            k = (ev.engine_name, ev.layer.value, ev.suite_name, ev.test_case)
-            by_key.setdefault(k, []).append((run, ev))
-
-    insights: list[dict[str, Any]] = []
-    for (eng, layer_val, suite, case), records in sorted(by_key.items()):
-        statuses = [ev.status for _, ev in records]
-        transitions = sum(
-            1 for idx in range(1, len(statuses)) if statuses[idx] != statuses[idx - 1]
-        )
-        passed = sum(1 for st in statuses if st == EventStatus.PASSED)
-        failed = sum(1 for st in statuses if st == EventStatus.FAILED)
-        errored = sum(1 for st in statuses if st == EventStatus.ERROR)
-        total = len(statuses)
-        classification = "stable"
-        if transitions > 0 and passed > 0 and (failed + errored) > 0:
-            classification = "flaky"
-        elif (failed + errored) > 0 and passed == 0:
-            classification = "consistently_failing"
-
-        fps = sorted({ev.error_fingerprint for _, ev in records if ev.error_fingerprint})
-        latest_run, latest_ev = records[-1]
-        flake_rate = round(transitions / max(1, total - 1), 4) if total > 1 else 0.0
-        insights.append(
-            {
-                "test_key": f"{eng}::{suite}::{case}",
-                "engine_name": eng,
-                "layer": layer_val,
-                "suite_name": suite,
-                "test_case": case,
-                "total_executions": total,
-                "passed_count": passed,
-                "failed_count": failed,
-                "error_count": errored,
-                "transitions": transitions,
-                "flake_rate": flake_rate,
-                "classification": classification,
-                "last_status": latest_ev.status.value,
-                "last_run_id": latest_run.run_id,
-                "fingerprints": fps,
-                "history": [st.value for st in statuses[-20:]],
-            }
-        )
-
-    return {
-        "runs_analyzed": len(runs),
-        "total_unique_tests": len(insights),
-        "flaky_tests": sum(1 for i in insights if i["classification"] == "flaky"),
-        "consistently_failing_tests": sum(
-            1 for i in insights if i["classification"] == "consistently_failing"
-        ),
-        "stable_tests": sum(1 for i in insights if i["classification"] == "stable"),
-        "insights": insights,
-    }
-
-
 def _safe_json_for_script_tag(payload: dict[str, Any]) -> str:
     raw = json.dumps(payload, separators=(",", ":"), default=str)
     return raw.replace("</", "<\\/")
@@ -359,7 +298,9 @@ def format_run_report_html(
         },
     }
 
-    flakiness = _synthesise_flakiness([report.run], {report.run.run_id: resolved_events})
+    flakiness = compute_flakiness_from_events(resolved_events, runs_analyzed=1).model_dump(
+        mode="json"
+    )
     trends = _synthesise_trends_from_runs([report])
 
     payload: dict[str, Any] = {
@@ -404,23 +345,24 @@ def build_standalone_html_from_store(
         if target is None:
             raise ValueError(f"Run '{run_id}' not found")
         recent_runs = store.list_runs(limit=limit)
-        if all(r.run_id != target.run_id for r in recent_runs):
+        target_outside_recent = all(r.run_id != target.run_id for r in recent_runs)
+        if target_outside_recent:
             target_runs = [target, *recent_runs]
         else:
             target_runs = [target, *[r for r in recent_runs if r.run_id != target.run_id]]
     else:
-        target_runs = store.list_runs(limit=limit)
+        recent_runs = store.list_runs(limit=limit)
+        target_outside_recent = False
+        target_runs = recent_runs
 
     allowed_dirs = tuple(p.resolve() for p in (artifacts_dir, root_dir) if p is not None)
     run_details: dict[str, dict[str, Any]] = {}
     traces: dict[str, dict[str, Any]] = {}
-    all_events: list[EventSchemaV1] = []
     events_by_run: dict[str, list[EventSchemaV1]] = {}
 
     for run in target_runs:
         evs = store.list_events(run.run_id)
         events_by_run[run.run_id] = evs
-        all_events.extend(evs)
         rep = build_run_report(run, evs)
         excerpts, media_urls = _collect_evidence_bundle(evs, allowed_dirs=allowed_dirs)
         run_details[run.run_id] = {
@@ -440,21 +382,16 @@ def build_standalone_html_from_store(
             }
 
     trends = compute_quality_trends(store, limit=max(1, len(target_runs) or limit))
-    flakiness = analyze_flakiness(store, limit=max(1, len(target_runs) or limit))
+    if target_outside_recent:
+        ordered_runs = sorted(target_runs, key=lambda r: (r.started_at, r.run_id))
+        ordered_events = [ev for r in ordered_runs for ev in events_by_run.get(r.run_id, [])]
+        flakiness = compute_flakiness_from_events(
+            ordered_events,
+            runs_analyzed=len(ordered_runs),
+        )
+    else:
+        flakiness = analyze_flakiness(store, limit=limit)
     flakiness_dump: dict[str, Any] = flakiness.model_dump(mode="json")
-
-    # Attach compact chronological status strips per test key for stability spark-strips
-    history_map: dict[str, list[str]] = {}
-    for r in reversed(target_runs):
-        for ev in events_by_run.get(r.run_id, []):
-            key = f"{ev.engine_name}::{ev.suite_name}::{ev.test_case}"
-            history_map.setdefault(key, []).append(ev.status.value)
-    insights_with_history: list[dict[str, Any]] = []
-    for ins in flakiness.insights:
-        item = ins.model_dump(mode="json")
-        item["history"] = history_map.get(ins.test_key, [])[-20:]
-        insights_with_history.append(item)
-    flakiness_dump["insights"] = insights_with_history
 
     payload: dict[str, Any] = {
         "schema_version": "1.0.0",

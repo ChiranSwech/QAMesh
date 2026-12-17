@@ -23,7 +23,10 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    format_traceparent,
+    format_tracestate,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.engines.mobilewright.models import MobilewrightEngineOptions
@@ -303,7 +306,7 @@ def run_mobilewright_ts_bridge(
     env["QAMESH_RUN_ID"] = request.run_id
     env["QAMESH_TRACE_ID"] = request.trace_id
     env["TRACEPARENT"] = traceparent
-    env["QAMESH_TRACESTATE"] = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
+    env["QAMESH_TRACESTATE"] = format_tracestate(request.run_id)
 
     started_at = datetime.now(UTC)
     rem_timeout = context.remaining_timeout(request.timeout_seconds)

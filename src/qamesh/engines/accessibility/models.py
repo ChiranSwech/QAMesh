@@ -85,6 +85,8 @@ class AccessibilityEngineOptions(BaseModel):
     extra_http_headers: dict[str, str] = Field(default_factory=dict)
     storage_state_path: str | None = None
     propagate_traceparent: bool = True
+    trace_propagate_origins: list[str] = Field(default_factory=list)
+    trace_propagate_all: bool = False
     session_id: str | None = None
     capture_screenshot: Literal["always", "on_failure", "never"] = "always"
 

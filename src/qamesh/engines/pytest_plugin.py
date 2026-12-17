@@ -27,6 +27,7 @@ from qamesh.core.events.trace import (
     TRACESTATE_HEADER,
     extract_traceparent,
     format_traceparent,
+    format_tracestate,
 )
 
 if TYPE_CHECKING:
@@ -260,7 +261,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     recorder = _get_recorder(item.session)
     span_id = new_span_id()
     traceparent = format_traceparent(recorder.trace_id, span_id)
-    tracestate = f"qamesh=run:{recorder.run_id}"
+    tracestate = format_tracestate(recorder.run_id)
     tags = sorted({mark.name for mark in item.iter_markers()})
     state = _ActiveTestState(
         nodeid=item.nodeid,
@@ -470,7 +471,7 @@ def qamesh_trace_headers(
     """Return W3C trace headers (`traceparent` and `tracestate`) for the active test."""
     return {
         TRACEPARENT_HEADER: qamesh_traceparent,
-        TRACESTATE_HEADER: f"qamesh=run:{qamesh_run_id}",
+        TRACESTATE_HEADER: format_tracestate(qamesh_run_id),
     }
 
 
@@ -530,7 +531,7 @@ def qamesh_browser_context(
     channel = os.environ.get("QAMESH_PLAYWRIGHT_CHANNEL") or None
 
     traceparent = format_traceparent(qamesh_trace_id, qamesh_span_id)
-    tracestate = f"qamesh=run:{qamesh_run_id}"
+    tracestate = format_tracestate(qamesh_run_id)
     state = _ACTIVE_STATE.get()
     slug = _safe_slug(request.node.nodeid)
 

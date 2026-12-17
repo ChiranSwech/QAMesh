@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 from typing import Any
 
@@ -232,11 +233,22 @@ BUILTIN_WCAG_EVAL_JS = r"""
 """
 
 
-def resolve_axe_script_path(explicit_path: str | None = None) -> Path | None:
+def resolve_axe_script_path(
+    explicit_path: str | None = None,
+    *,
+    root_dir: Path | None = None,
+) -> Path | None:
     """Locate an installed axe.min.js file if present locally (no network fetch)."""
     candidates: list[Path] = []
     if explicit_path:
         candidates.append(Path(explicit_path))
+
+    env_axe = os.environ.get("QAMESH_AXE_SCRIPT_PATH")
+    if env_axe:
+        candidates.append(Path(env_axe))
+
+    if root_dir is not None:
+        candidates.append(root_dir.resolve() / "node_modules" / "axe-core" / "axe.min.js")
 
     for parent in (Path.cwd().resolve(), *Path(__file__).resolve().parents):
         candidates.append(parent / "node_modules" / "axe-core" / "axe.min.js")

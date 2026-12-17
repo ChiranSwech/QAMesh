@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from collections.abc import Mapping
 from typing import Literal
 
@@ -66,6 +67,39 @@ class TraceContext(StrictSchemaModel):
         if self.tracestate:
             headers[TRACESTATE_HEADER] = self.tracestate
         return headers
+
+
+def format_tracestate(run_id: str, *, vendor: str = "qamesh") -> str:
+    """Format a valid W3C `tracestate` list-member entry (`<vendor>=run:<run_id>`)."""
+    cleaned_vendor = re.sub(r"[^a-z0-9_*/-]", "", vendor.lower()) or "qamesh"
+    if not cleaned_vendor[0].isalpha():
+        cleaned_vendor = f"q{cleaned_vendor}"
+    cleaned_val = re.sub(r"[,=\s]+", "_", run_id.strip()) or "unknown"
+    return f"{cleaned_vendor}=run:{cleaned_val}"
+
+
+def extract_origin(url: str | None) -> str | None:
+    """Extract normalized `scheme://host[:port]` origin for HTTP(S) URLs."""
+    if not url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return None
+
+
+def should_propagate_trace(
+    url: str,
+    allowed_origins: set[str],
+    propagate_all: bool,
+) -> bool:
+    """Return True if outgoing HTTP(S) request URL should receive trace headers."""
+    origin = extract_origin(url)
+    if origin is None:
+        return False
+    if propagate_all:
+        return True
+    return origin in allowed_origins
 
 
 def format_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> str:

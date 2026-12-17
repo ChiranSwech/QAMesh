@@ -30,7 +30,14 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import TRACEPARENT_HEADER, TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+    extract_origin,
+    format_traceparent,
+    format_tracestate,
+    should_propagate_trace,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.accessibility.models import (
@@ -68,7 +75,7 @@ def _resolve_target_url(raw_url: str, base_url: str | None) -> str:
 
 
 class AccessibilityEngineAdapter:
-    """In-session Playwright + axe-core + DOM geometry + optional Pa11y engine adapter."""
+    """Playwright (axe-core or built-in WCAG) + DOM geometry + optional Pa11y adapter."""
 
     def __init__(self) -> None:
         self._initialized = False
@@ -80,8 +87,9 @@ class AccessibilityEngineAdapter:
             version="0.1.0",
             layer=LayerType.ACCESSIBILITY,
             description=(
-                "Accessibility engine running in-session axe-core and DOM geometry checks "
-                "(overlap, clipping, touch targets, RTL) across multi-device profiles, plus Pa11y."
+                "Accessibility engine running in-session WCAG checks (axe-core when installed, "
+                "otherwise qamesh-builtin-wcag) and DOM geometry checks across multi-device "
+                "profiles, plus optional Pa11y CLI audits."
             ),
             capabilities=frozenset(
                 {
@@ -245,19 +253,37 @@ class AccessibilityEngineAdapter:
 
         active_span_holder: list[str] = [root_span]
         if opts.propagate_traceparent:
-            tracestate = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
+            tracestate = format_tracestate(request.run_id)
+            allowed_origins: set[str] = {
+                origin
+                for item in opts.trace_propagate_origins
+                if (origin := extract_origin(item)) is not None
+            }
+            for candidate_url in [
+                opts.base_url,
+                *(_resolve_target_url(t.url, opts.base_url) for t in targets),
+            ]:
+                if (origin := extract_origin(candidate_url)) is not None:
+                    allowed_origins.add(origin)
 
             def _route_handler(route: Any, pw_req: Any) -> None:
-                headers = dict(pw_req.headers)
-                lower_keys = {k.lower() for k in headers}
-                if TRACEPARENT_HEADER not in lower_keys:
-                    headers[TRACEPARENT_HEADER] = format_traceparent(
-                        request.trace_id,
-                        active_span_holder[0],
-                    )
-                if TRACESTATE_HEADER not in lower_keys:
-                    headers[TRACESTATE_HEADER] = tracestate
-                route.continue_(headers=headers)
+                if should_propagate_trace(
+                    pw_req.url,
+                    allowed_origins,
+                    opts.trace_propagate_all,
+                ):
+                    headers = dict(pw_req.headers)
+                    lower_keys = {k.lower() for k in headers}
+                    if TRACEPARENT_HEADER not in lower_keys:
+                        headers[TRACEPARENT_HEADER] = format_traceparent(
+                            request.trace_id,
+                            active_span_holder[0],
+                        )
+                    if TRACESTATE_HEADER not in lower_keys:
+                        headers[TRACESTATE_HEADER] = tracestate
+                    route.continue_(headers=headers)
+                else:
+                    route.continue_()
 
             browser_context.route("**/*", _route_handler)
 
@@ -272,9 +298,7 @@ class AccessibilityEngineAdapter:
 
         results: list[EventSchemaV1] = []
         try:
-            prelude_dir = (
-                context.artifacts_dir / request.run_id / "accessibility" / _safe_slug(profile.name)
-            )
+            prelude_dir = context.artifacts_dir / _safe_slug(profile.name)
             prelude_dir.mkdir(parents=True, exist_ok=True)
             setup_evidence: list[EvidenceRef] = []
 

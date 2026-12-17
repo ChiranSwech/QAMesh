@@ -23,7 +23,11 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_span_id,
 )
-from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
+from qamesh.core.events.trace import (
+    TRACESTATE_HEADER,
+    format_traceparent,
+    format_tracestate,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.engines.playwright.models import PlaywrightEngineOptions
@@ -312,7 +316,7 @@ def run_playwright_ts_bridge(
             "QAMESH_TRACE_ID": request.trace_id,
             "QAMESH_PARENT_SPAN_ID": root_span,
             "TRACEPARENT": traceparent,
-            TRACESTATE_HEADER.upper(): f"qamesh=run:{request.run_id}",
+            TRACESTATE_HEADER.upper(): format_tracestate(request.run_id),
             "CI": env.get("CI", "1"),
         }
     )

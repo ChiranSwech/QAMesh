@@ -199,8 +199,11 @@ class QAMeshMCPService:
             store.close()
 
     def list_engines(self) -> dict[str, Any]:
+        from qamesh.engines.accessibility.scanner import resolve_axe_script_path
+
         cfg, policy, _, registry, store = self._open_runtime()
         try:
+            has_axe = resolve_axe_script_path(root_dir=self._root_dir) is not None
             deps = {
                 "httpx": importlib.util.find_spec("httpx") is not None,
                 "pytest": importlib.util.find_spec("pytest") is not None,
@@ -212,22 +215,22 @@ class QAMeshMCPService:
                 "promptfoo": shutil.which("promptfoo") is not None,
                 "deepeval": importlib.util.find_spec("deepeval") is not None,
                 "ragas": importlib.util.find_spec("ragas") is not None,
-                "axe_core": (
-                    importlib.util.find_spec("axe_playwright_python") is not None
-                    or (self._root_dir / "node_modules" / "axe-core" / "axe.min.js").is_file()
-                ),
+                "axe_core": has_axe,
                 "npx": shutil.which("npx") is not None,
             }
-            engines_out: list[dict[str, Any]] = []
-            for meta in registry.list_engines():
-                cfg_entry = cfg.engines.get(meta.name)
-                entry = meta.model_dump(mode="json")
-                entry["configured"] = cfg_entry is not None
-                entry["enabled"] = cfg_entry.enabled if cfg_entry is not None else False
-                engines_out.append(entry)
             return {
                 "permission_profile": policy.permission_profile.value,
-                "engines": engines_out,
+                "accessibility_scanner": "axe-core" if has_axe else "qamesh-builtin-wcag",
+                "engines": [
+                    {
+                        **meta.model_dump(mode="json"),
+                        "configured": cfg.engines.get(meta.name) is not None,
+                        "enabled": (
+                            cfg.engines[meta.name].enabled if meta.name in cfg.engines else False
+                        ),
+                    }
+                    for meta in registry.list_engines()
+                ],
                 "optional_dependencies": deps,
             }
         finally:

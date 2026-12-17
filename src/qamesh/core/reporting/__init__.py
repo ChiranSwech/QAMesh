@@ -7,6 +7,7 @@ from qamesh.core.reporting.analytics import (
     RiskScoredCandidate,
     RiskSelectionPlan,
     analyze_flakiness,
+    compute_flakiness_from_events,
     select_risk_based_tests,
 )
 from qamesh.core.reporting.html_report import (
@@ -55,6 +56,7 @@ __all__ = [
     "build_run_report",
     "build_standalone_html_from_store",
     "build_trace_report",
+    "compute_flakiness_from_events",
     "compute_quality_trends",
     "correlate_trace_evidence",
     "format_run_report_html",

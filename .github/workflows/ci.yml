@@ -67,7 +67,7 @@ jobs:
       - name: Run unit, integration, and contract tests
         run: uv run pytest
 
-      - name: Verify clean core-only installation and CLI smoke flow
+      - name: Verify clean core-only installation, external plugin wheel discovery, and CLI smoke flow
         run: |
           uv venv .clean-venv --python ${{ matrix.python-version }}
           uv pip install --python .clean-venv .
@@ -75,3 +75,54 @@ jobs:
           uv run --no-project --python .clean-venv qamesh engines list --json
           uv run --no-project --python .clean-venv qamesh run --engine dummy --json
           uv run --no-project --python .clean-venv qamesh report export --out .clean-report --json
+          uv run --no-project --python .clean-venv qamesh plugin scaffold clean_ext --kind engine --out .clean-plugin --json
+          uv pip install --python .clean-venv ./.clean-plugin/qamesh-clean-ext
+          uv run --no-project --python .clean-venv qamesh engines list --json > .clean-engines.json
+          uv run --no-project --python .clean-venv python -c "import json, pathlib; names={e['name'] for e in json.loads(pathlib.Path('.clean-engines.json').read_text(encoding='utf-8'))}; assert 'clean_ext' in names, names"
+
+  real-tools:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Sync dependencies (all extras + dev)
+        run: uv sync --locked --python 3.11 --all-extras --group dev
+
+      - name: Install Playwright headless Chromium
+        run: uv run playwright install --with-deps --only-shell chromium
+
+      - name: Install Grafana k6 binary
+        run: |
+          K6_VER="v0.55.0"
+          curl -fsSL "https://github.com/grafana/k6/releases/download/${K6_VER}/k6-${K6_VER}-linux-amd64.tar.gz" -o /tmp/k6.tar.gz
+          tar -xzf /tmp/k6.tar.gz -C /tmp
+          sudo mv "/tmp/k6-${K6_VER}-linux-amd64/k6" /usr/local/bin/k6
+          k6 version
+
+      - name: Install Node real tools (@playwright/test, axe-core, pa11y, promptfoo)
+        run: |
+          mkdir -p /tmp/qamesh-node-tools
+          NPM_CONFIG_PREFIX=/tmp/qamesh-node-tools npm install -g playwright @playwright/test axe-core pa11y promptfoo
+          /tmp/qamesh-node-tools/bin/playwright install chromium
+          echo "/tmp/qamesh-node-tools/bin" >> "$GITHUB_PATH"
+          echo "NPM_CONFIG_PREFIX=/tmp/qamesh-node-tools" >> "$GITHUB_ENV"
+          echo "NODE_PATH=/tmp/qamesh-node-tools/lib/node_modules" >> "$GITHUB_ENV"
+          echo "QAMESH_AXE_SCRIPT_PATH=/tmp/qamesh-node-tools/lib/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
+
+      - name: Run non-stubbed real-tools integration suite
+        run: uv run pytest -o addopts="-ra --strict-markers" -m real_tools -v

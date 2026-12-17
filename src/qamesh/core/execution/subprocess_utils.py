@@ -131,35 +131,59 @@ def run_managed_subprocess(
     t_out.start()
     t_err.start()
 
-    unregister = (
-        context.register_cancel_hook(lambda: terminate_process_tree(proc))
-        if context is not None
-        else None
-    )
+    cancel_triggered_by_hook = threading.Event()
+    terminate_guard = threading.Lock()
+
+    def _safe_terminate() -> None:
+        with terminate_guard:
+            terminate_process_tree(proc)
+
+    def _on_cancel() -> None:
+        cancel_triggered_by_hook.set()
+        _safe_terminate()
+
+    unregister = context.register_cancel_hook(_on_cancel) if context is not None else None
 
     deadline: float | None = None
-    if context is not None:
-        remaining = context.remaining_timeout(timeout_seconds)
-        if remaining is not None:
-            deadline = time.monotonic() + remaining
+    if context is not None and context.deadline_monotonic is not None:
+        deadline = (
+            min(context.deadline_monotonic, time.monotonic() + timeout_seconds)
+            if timeout_seconds is not None
+            else context.deadline_monotonic
+        )
     elif timeout_seconds is not None:
         deadline = time.monotonic() + timeout_seconds
 
+    def _is_deadline_expired() -> bool:
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return True
+        return (
+            context is not None
+            and context.deadline_monotonic is not None
+            and now >= context.deadline_monotonic
+        )
+
     try:
         while True:
-            rc = proc.poll()
-            if rc is not None:
-                t_out.join(timeout=2.0)
-                t_err.join(timeout=2.0)
-                return subprocess.CompletedProcess(
-                    args=list(cmd),
-                    returncode=rc,
-                    stdout="".join(stdout_chunks),
-                    stderr="".join(stderr_chunks),
-                )
+            if cancel_triggered_by_hook.is_set() or (
+                context is not None and context.cancel_event.is_set()
+            ):
+                _safe_terminate()
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                if _is_deadline_expired():
+                    effective = timeout_seconds if timeout_seconds is not None else 0.0
+                    raise subprocess.TimeoutExpired(
+                        cmd=list(cmd),
+                        timeout=effective,
+                        output="".join(stdout_chunks),
+                        stderr="".join(stderr_chunks),
+                    )
+                raise InterruptedError(f"Subprocess '{cmd[0]}' cancelled")
 
-            if deadline is not None and time.monotonic() >= deadline:
-                terminate_process_tree(proc)
+            if deadline is not None and time.monotonic() >= deadline and proc.poll() is None:
+                _safe_terminate()
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
                 effective = timeout_seconds if timeout_seconds is not None else 0.0
@@ -170,17 +194,26 @@ def run_managed_subprocess(
                     stderr="".join(stderr_chunks),
                 )
 
-            if context is not None and context.cancel_event.is_set():
-                terminate_process_tree(proc)
-                t_out.join(timeout=1.0)
-                t_err.join(timeout=1.0)
-                raise InterruptedError(f"Subprocess '{cmd[0]}' cancelled")
+            rc = proc.poll()
+            if (
+                rc is not None
+                and not cancel_triggered_by_hook.is_set()
+                and not (context is not None and context.cancel_event.is_set())
+            ):
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                return subprocess.CompletedProcess(
+                    args=list(cmd),
+                    returncode=rc,
+                    stdout="".join(stdout_chunks),
+                    stderr="".join(stderr_chunks),
+                )
 
             time.sleep(0.05)
     finally:
         if unregister is not None:
             unregister()
         if proc.poll() is None:
-            terminate_process_tree(proc)
+            _safe_terminate()
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)

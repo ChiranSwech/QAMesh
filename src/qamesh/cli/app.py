@@ -92,11 +92,30 @@ def _load_runtime(
     return cfg, registry, store
 
 
-def _optional_dependency_status() -> dict[str, bool]:
-    has_axe = (
-        importlib.util.find_spec("axe_playwright_python") is not None
-        or (Path.cwd() / "node_modules" / "axe-core" / "axe.min.js").is_file()
-    )
+_OPTIONAL_REMEDIATION: dict[str, str] = {
+    "httpx": "pip install 'qamesh[api]'",
+    "pytest": "pip install 'qamesh[api]'",
+    "playwright": "pip install 'qamesh[web]' && playwright install chromium",
+    "mcp": "pip install 'qamesh[mcp]'",
+    "mobilecli": "Install mobilecli binary and ensure 'mobilecli' is on PATH",
+    "pa11y": "npm install -g pa11y (optional alternative to Playwright accessibility mode)",
+    "k6": "Install Grafana k6 binary and ensure 'k6' is on PATH",
+    "promptfoo": "npm install -g promptfoo (optional Promptfoo subprocess bridge)",
+    "deepeval": (
+        "pip install deepeval (optional, or feed deepeval_report_path / deterministic cases)"
+    ),
+    "ragas": "pip install ragas (optional, or feed ragas_report_path / deterministic cases)",
+    "axe_core": (
+        "npm install axe-core (or set QAMESH_AXE_SCRIPT_PATH; otherwise uses qamesh-builtin-wcag)"
+    ),
+    "npx": "Install Node.js/npm to invoke TypeScript Playwright, Mobilewright, or Promptfoo CLIs",
+}
+
+
+def _optional_dependency_status(root_dir: Path | None = None) -> dict[str, bool]:
+    from qamesh.engines.accessibility.scanner import resolve_axe_script_path
+
+    has_axe = resolve_axe_script_path(root_dir=root_dir) is not None
     return {
         "httpx": importlib.util.find_spec("httpx") is not None,
         "pytest": importlib.util.find_spec("pytest") is not None,
@@ -110,6 +129,14 @@ def _optional_dependency_status() -> dict[str, bool]:
         "ragas": importlib.util.find_spec("ragas") is not None,
         "axe_core": has_axe,
         "npx": shutil.which("npx") is not None,
+    }
+
+
+def _build_remediation_hints(optional_deps: dict[str, bool]) -> dict[str, str]:
+    return {
+        name: _OPTIONAL_REMEDIATION[name]
+        for name, available in optional_deps.items()
+        if not available and name in _OPTIONAL_REMEDIATION
     }
 
 
@@ -197,13 +224,19 @@ def doctor(
     ] = False,
 ) -> None:
     """Check Python environment, configuration validity, SQLite store, and engines."""
-    optional_deps = _optional_dependency_status()
+    optional_deps = _optional_dependency_status(
+        root_dir=config.resolve().parent if config is not None else Path.cwd()
+    )
+    remediation = _build_remediation_hints(optional_deps)
+    a11y_scanner = "axe-core" if optional_deps["axe_core"] else "qamesh-builtin-wcag"
     checks: dict[str, Any] = {
         "qamesh_version": __version__,
         "python_version": platform.python_version(),
         "platform": platform.platform(),
         "config_file": str(find_config_file()) if config is None else str(config),
         "optional_dependencies": optional_deps,
+        "accessibility_scanner": a11y_scanner,
+        "remediation": remediation,
     }
 
     healthy = True
@@ -233,6 +266,11 @@ def doctor(
             f"{name}={'ok' if avail else 'missing'}" for name, avail in optional_deps.items()
         )
         typer.echo(f"  extras:  {deps_str}")
+        typer.echo(f"  a11y:    active scanner = {a11y_scanner}")
+        if remediation:
+            typer.echo("  hints:")
+            for dep_name, hint in remediation.items():
+                typer.echo(f"    - {dep_name}: {hint}")
         if healthy:
             typer.echo(f"  sqlite:  {checks['sqlite_path']}")
             engines = ", ".join(checks["registered_engines"]) or "(none)"
