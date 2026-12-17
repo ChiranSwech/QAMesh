@@ -153,6 +153,15 @@ def _infer_python_layer(rel_path: str, source: str) -> LayerType:
     lower_path = rel_path.lower()
     lower_src = source.lower()
     if (
+        "qamesh_audit_accessibility" in lower_src
+        or "axe_playwright" in lower_src
+        or "/accessibility/" in f"/{lower_path}"
+        or "/a11y/" in f"/{lower_path}"
+    ):
+        return LayerType.ACCESSIBILITY
+    if "mobilewright" in lower_src or "mobilecli" in lower_src or "/mobile/" in f"/{lower_path}":
+        return LayerType.MOBILE
+    if (
         "playwright" in lower_src
         or "qamesh_page" in lower_src
         or "qamesh_browser_context" in lower_src
@@ -299,6 +308,62 @@ def _routes_from_config(config: QAMeshConfig) -> list[DiscoveredRoute]:
                             test_case=str(req.get("name") or url_val),
                         )
                     )
+
+    a11y_cfg = config.engines.get("accessibility")
+    if a11y_cfg is not None:
+        raw_targets = a11y_cfg.options.get("targets")
+        if isinstance(raw_targets, list):
+            for raw_target in cast(list[object], raw_targets):
+                if not isinstance(raw_target, dict):
+                    continue
+                target = cast(dict[str, Any], raw_target)
+                t_url = target.get("url")
+                if isinstance(t_url, str) and t_url:
+                    routes.append(
+                        DiscoveredRoute(
+                            route=t_url,
+                            method="GET",
+                            layer=LayerType.ACCESSIBILITY,
+                            source="qamesh.yaml:engines.accessibility",
+                            test_case=str(target.get("name") or t_url),
+                        )
+                    )
+        elif isinstance(a11y_cfg.options.get("base_url"), str):
+            routes.append(
+                DiscoveredRoute(
+                    route=str(a11y_cfg.options["base_url"]),
+                    method="GET",
+                    layer=LayerType.ACCESSIBILITY,
+                    source="qamesh.yaml:engines.accessibility",
+                    test_case="home",
+                )
+            )
+
+    mobile_cfg = config.engines.get("mobile")
+    if mobile_cfg is not None:
+        raw_scenarios = mobile_cfg.options.get("scenarios")
+        if isinstance(raw_scenarios, list):
+            for raw_sc in cast(list[object], raw_scenarios):
+                if not isinstance(raw_sc, dict):
+                    continue
+                sc = cast(dict[str, Any], raw_sc)
+                sc_name = str(sc.get("name") or "mobile_scenario")
+                raw_actions = sc.get("actions")
+                if isinstance(raw_actions, list):
+                    for raw_act in cast(list[object], raw_actions):
+                        if not isinstance(raw_act, dict):
+                            continue
+                        act = cast(dict[str, Any], raw_act)
+                        if act.get("action") == "open_url" and isinstance(act.get("url"), str):
+                            routes.append(
+                                DiscoveredRoute(
+                                    route=str(act["url"]),
+                                    method="DEEP_LINK",
+                                    layer=LayerType.MOBILE,
+                                    source="qamesh.yaml:engines.mobile",
+                                    test_case=sc_name,
+                                )
+                            )
     return routes
 
 

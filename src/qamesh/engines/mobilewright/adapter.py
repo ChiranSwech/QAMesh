@@ -1,0 +1,454 @@
+"""Mobilewright engine adapter (native async mobilecli WebSocket RPC + TS bridge)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import subprocess
+from contextlib import nullcontext, suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from qamesh.core.config import redact_secrets
+from qamesh.core.contracts.engine import (
+    EngineAdapter,
+    EngineCapability,
+    EngineContext,
+    EngineMetadata,
+    EngineResult,
+    ExecutionRequest,
+)
+from qamesh.core.events.schema_v1 import (
+    EventSchemaV1,
+    EventStatus,
+    EvidenceKind,
+    EvidenceRef,
+    ExecutionError,
+    LayerType,
+    RunStatus,
+    new_span_id,
+)
+from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
+from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.plugins.hookspecs import hookimpl
+from qamesh.engines.mobilewright.models import (
+    MobileDeviceProfile,
+    MobileScenarioSpec,
+    MobilewrightEngineOptions,
+)
+from qamesh.engines.mobilewright.ts_bridge import run_mobilewright_ts_bridge
+from qamesh.engines.mobilewright.ws_rpc import MobileCLIRPCClient
+
+_MOBILE_TS_CONFIGS: tuple[str, ...] = (
+    "mobilewright.config.ts",
+    "mobilewright.config.js",
+    "mobilewright.config.mts",
+    "mobilewright.config.mjs",
+)
+
+
+def _safe_slug(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_")[:80] or "mobile_case"
+
+
+def _resolve_device_profiles(opts: MobilewrightEngineOptions) -> list[MobileDeviceProfile]:
+    if not opts.device_profiles:
+        return [MobileDeviceProfile(name="default", platform="auto")]
+    if not opts.target_profiles:
+        return list(opts.device_profiles)
+    by_name = {p.name: p for p in opts.device_profiles}
+    selected: list[MobileDeviceProfile] = []
+    for target in opts.target_profiles:
+        if target not in by_name:
+            raise ValueError(f"Unknown mobile target_profile '{target}'")
+        selected.append(by_name[target])
+    return selected
+
+
+def _resolve_scenarios_for_profile(
+    scenarios: list[MobileScenarioSpec],
+    profile: MobileDeviceProfile,
+    filters: tuple[str, ...],
+) -> list[MobileScenarioSpec]:
+    matched: list[MobileScenarioSpec] = []
+    for scenario in scenarios:
+        if scenario.device_profile is not None and scenario.device_profile != profile.name:
+            continue
+        if filters and not any(f.lower() in scenario.name.lower() for f in filters):
+            continue
+        matched.append(scenario)
+    return matched
+
+
+class MobilewrightEngineAdapter:
+    """Dual-mode Mobilewright adapter for native mobilecli RPC and TS suites."""
+
+    def __init__(self) -> None:
+        self._initialized = False
+
+    @property
+    def metadata(self) -> EngineMetadata:
+        return EngineMetadata(
+            name="mobile",
+            version="0.1.0",
+            layer=LayerType.MOBILE,
+            description=(
+                "Mobilewright engine adapter with native async WebSocket JSON-RPC client for "
+                "mobilecli, optional TypeScript bridge, multi-device profiles, and SessionLock."
+            ),
+            capabilities=frozenset(
+                {
+                    EngineCapability.EXECUTE,
+                    EngineCapability.DISCOVER,
+                    EngineCapability.TRACING,
+                    EngineCapability.SCREENSHOTS,
+                }
+            ),
+        )
+
+    def validate_config(self, config: dict[str, Any]) -> None:
+        MobilewrightEngineOptions.model_validate(config)
+
+    def setup(self, context: EngineContext) -> None:
+        self._initialized = True
+        context.shared_state["mobilewright_setup_ran"] = True
+
+    def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
+        if not self._initialized:
+            raise RuntimeError("MobilewrightEngineAdapter.execute called before setup()")
+
+        opts = MobilewrightEngineOptions.model_validate(request.options)
+        mode = self._resolve_mode(opts)
+        if mode == "ts_bridge":
+            return run_mobilewright_ts_bridge(opts, request, context)
+
+        daemon_proc: subprocess.Popen[bytes] | None = None
+        if opts.auto_start_daemon:
+            daemon_proc = subprocess.Popen(
+                [opts.mobilecli_binary, *opts.daemon_args],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        try:
+            events = asyncio.run(self._execute_native_matrix(opts, request, context))
+        finally:
+            if daemon_proc is not None and daemon_proc.poll() is None:
+                daemon_proc.terminate()
+                with suppress(Exception):
+                    daemon_proc.wait(timeout=3.0)
+
+        for ev in events:
+            context.emit(ev)
+
+        if any(e.status == EventStatus.ERROR for e in events):
+            run_status = RunStatus.ERROR
+            exit_code = 2
+        elif any(e.status == EventStatus.FAILED for e in events):
+            run_status = RunStatus.FAILED
+            exit_code = 1
+        else:
+            run_status = RunStatus.PASSED
+            exit_code = 0
+
+        return EngineResult(
+            engine_name="mobile",
+            status=run_status,
+            events=events,
+            exit_code=exit_code,
+            summary={
+                "mode": "native",
+                "ws_url": opts.ws_url,
+                "events": len(events),
+            },
+        )
+
+    def _resolve_mode(self, opts: MobilewrightEngineOptions) -> str:
+        if opts.mode != "auto":
+            return opts.mode
+        if opts.ts_command or opts.mobilewright_config or opts.ts_project_dir:
+            return "ts_bridge"
+        if not opts.scenarios:
+            for name in _MOBILE_TS_CONFIGS:
+                if (Path.cwd() / name).is_file():
+                    return "ts_bridge"
+        return "native"
+
+    async def _execute_native_matrix(
+        self,
+        opts: MobilewrightEngineOptions,
+        request: ExecutionRequest,
+        context: EngineContext,
+    ) -> list[EventSchemaV1]:
+        profiles = _resolve_device_profiles(opts)
+        events: list[EventSchemaV1] = []
+
+        async with MobileCLIRPCClient(
+            opts.ws_url,
+            headers=opts.ws_headers,
+            timeout_seconds=opts.rpc_timeout_seconds,
+        ) as client:
+            if not opts.scenarios:
+                events.append(
+                    await self._run_device_inventory_check(client, opts, profiles, request, context)
+                )
+                return events
+
+            for profile in profiles:
+                matched = _resolve_scenarios_for_profile(
+                    opts.scenarios,
+                    profile,
+                    request.test_filters,
+                )
+                if not matched:
+                    continue
+
+                lock_resource = f"mobile:{profile.platform}:{profile.device_id or profile.name}"
+                lock_ctx = (
+                    context.session_locks.hold(lock_resource, context.run_id)
+                    if context.session_locks is not None
+                    else nullcontext()
+                )
+                with lock_ctx:
+                    for scenario in matched:
+                        events.append(
+                            await self._run_single_scenario(
+                                client=client,
+                                opts=opts,
+                                profile=profile,
+                                scenario=scenario,
+                                request=request,
+                                context=context,
+                            )
+                        )
+
+        return events
+
+    async def _run_device_inventory_check(
+        self,
+        client: MobileCLIRPCClient,
+        opts: MobilewrightEngineOptions,
+        profiles: list[MobileDeviceProfile],
+        request: ExecutionRequest,
+        context: EngineContext,
+    ) -> EventSchemaV1:
+        started_at = datetime.now(UTC)
+        span_id = new_span_id()
+        traceparent = (
+            format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
+        )
+        devices = await client.list_devices()
+        ended_at = datetime.now(UTC)
+
+        artifacts_root = context.artifacts_dir / request.run_id / "mobile"
+        artifacts_root.mkdir(parents=True, exist_ok=True)
+        inventory_path = artifacts_root / "device-inventory.json"
+        inventory_path.write_text(
+            json.dumps(redact_secrets({"devices": devices}), indent=2, default=str),
+            encoding="utf-8",
+        )
+        return EventSchemaV1(
+            run_id=request.run_id,
+            trace_id=request.trace_id,
+            span_id=span_id,
+            engine_name="mobile",
+            layer=LayerType.MOBILE,
+            suite_name=request.suite_name,
+            test_case="mobilecli_device_discovery",
+            status=EventStatus.PASSED,
+            started_at=started_at,
+            ended_at=ended_at,
+            environment=request.environment,
+            device_info=profiles[0].to_device_info() if profiles else {},
+            metrics={"devices_discovered": float(len(devices))},
+            evidence=[
+                EvidenceRef(
+                    kind=EvidenceKind.LOG,
+                    path=str(inventory_path),
+                    media_type="application/json",
+                    sha256=compute_file_sha256(inventory_path),
+                    description="Discovered mobilecli devices",
+                )
+            ],
+            tags=["mobilewright", "discovery"],
+            metadata={
+                "mode": "native",
+                "traceparent": traceparent,
+                "devices_discovered": len(devices),
+            },
+        )
+
+    async def _run_single_scenario(
+        self,
+        *,
+        client: MobileCLIRPCClient,
+        opts: MobilewrightEngineOptions,
+        profile: MobileDeviceProfile,
+        scenario: MobileScenarioSpec,
+        request: ExecutionRequest,
+        context: EngineContext,
+    ) -> EventSchemaV1:
+        started_at = datetime.now(UTC)
+        span_id = new_span_id()
+        traceparent = (
+            format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
+        )
+        tracestate = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
+
+        case_slug = _safe_slug(f"{scenario.name}_{profile.name}")
+        artifacts_root = context.artifacts_dir / request.run_id / "mobile" / case_slug
+        artifacts_root.mkdir(parents=True, exist_ok=True)
+
+        step_records: list[dict[str, Any]] = []
+        correlated_traceparents: list[str] = []
+        evidence_refs: list[EvidenceRef] = []
+        status = EventStatus.PASSED
+        error: ExecutionError | None = None
+        session_id: str | None = None
+        device_info = profile.to_device_info()
+
+        try:
+            session_info = await client.start_session(
+                profile,
+                app_id=scenario.app_id,
+                traceparent=traceparent,
+                tracestate=tracestate,
+            )
+            session_id = str(session_info.get("session_id") or "default")
+            if isinstance(session_info.get("device_info"), dict):
+                device_info = {**device_info, **session_info["device_info"]}
+
+            for idx, action in enumerate(scenario.actions):
+                if action.action == "screenshot":
+                    shot_bytes = await client.capture_screenshot(session_id)
+                    if shot_bytes is not None:
+                        shot_name = _safe_slug(action.name or f"step_{idx + 1}")
+                        shot_path = artifacts_root / f"{shot_name}.png"
+                        shot_path.write_bytes(shot_bytes)
+                        evidence_refs.append(
+                            EvidenceRef(
+                                kind=EvidenceKind.SCREENSHOT,
+                                path=str(shot_path),
+                                media_type="image/png",
+                                sha256=compute_file_sha256(shot_path),
+                                description=f"Mobile screenshot ({action.name or shot_name})",
+                            )
+                        )
+                    step_records.append({"step": idx + 1, "action": "screenshot", "ok": True})
+                    continue
+
+                res = await client.execute_action(
+                    session_id,
+                    action,
+                    traceparent=traceparent,
+                    tracestate=tracestate,
+                )
+                step_records.append({"step": idx + 1, "action": action.action, "response": res})
+                echoed_tp = res.get("traceparent")
+                if isinstance(echoed_tp, str) and echoed_tp:
+                    correlated_traceparents.append(echoed_tp)
+        except Exception as exc:
+            status = EventStatus.FAILED
+            error = ExecutionError(
+                error_type=type(exc).__name__,
+                message=str(exc) or "Mobile scenario step failed",
+            )
+        finally:
+            if session_id is not None:
+                need_shot = opts.capture_screenshot == "always" or (
+                    opts.capture_screenshot == "on_failure" and status != EventStatus.PASSED
+                )
+                if need_shot:
+                    with suppress(Exception):
+                        shot_bytes = await client.capture_screenshot(session_id)
+                        if shot_bytes is not None:
+                            final_shot = artifacts_root / "final.png"
+                            final_shot.write_bytes(shot_bytes)
+                            evidence_refs.append(
+                                EvidenceRef(
+                                    kind=EvidenceKind.SCREENSHOT,
+                                    path=str(final_shot),
+                                    media_type="image/png",
+                                    sha256=compute_file_sha256(final_shot),
+                                    description="Final mobile screen state",
+                                )
+                            )
+                if opts.capture_ui_tree:
+                    with suppress(Exception):
+                        ui_tree = await client.get_ui_tree(session_id)
+                        if ui_tree is not None:
+                            tree_path = artifacts_root / "ui-tree.json"
+                            tree_path.write_text(
+                                json.dumps(redact_secrets(ui_tree), indent=2, default=str),
+                                encoding="utf-8",
+                            )
+                            evidence_refs.append(
+                                EvidenceRef(
+                                    kind=EvidenceKind.ACCESSIBILITY_TREE,
+                                    path=str(tree_path),
+                                    media_type="application/json",
+                                    sha256=compute_file_sha256(tree_path),
+                                    description="Mobile UI hierarchy tree",
+                                )
+                            )
+                await client.end_session(session_id)
+
+        ended_at = datetime.now(UTC)
+        log_path = artifacts_root / "mobile-steps.json"
+        log_path.write_text(
+            json.dumps(redact_secrets({"steps": step_records}), indent=2, default=str),
+            encoding="utf-8",
+        )
+        evidence_refs.append(
+            EvidenceRef(
+                kind=EvidenceKind.LOG,
+                path=str(log_path),
+                media_type="application/json",
+                sha256=compute_file_sha256(log_path),
+                description="Redacted Mobilewright JSON-RPC step log",
+            )
+        )
+
+        test_case = (
+            f"{scenario.name} [{profile.name}]"
+            if len(opts.device_profiles) > 1 or profile.name != "default"
+            else scenario.name
+        )
+        return EventSchemaV1(
+            run_id=request.run_id,
+            trace_id=request.trace_id,
+            span_id=span_id,
+            engine_name="mobile",
+            layer=LayerType.MOBILE,
+            suite_name=request.suite_name,
+            test_case=test_case,
+            status=status,
+            started_at=started_at,
+            ended_at=ended_at,
+            environment=request.environment,
+            device_info=device_info,
+            metrics={"step_count": float(len(step_records))},
+            evidence=evidence_refs,
+            error=error,
+            tags=scenario.tags or ["mobilewright", profile.platform],
+            metadata={
+                "mode": "native",
+                "profile_name": profile.name,
+                "traceparent": traceparent,
+                "correlated_traceparents": correlated_traceparents,
+            },
+        )
+
+    def teardown(self, context: EngineContext) -> None:
+        self._initialized = False
+        context.shared_state["mobilewright_teardown_ran"] = True
+
+
+class MobilewrightEnginePlugin:
+    """Built-in pluggy plugin exposing MobilewrightEngineAdapter."""
+
+    @hookimpl
+    def qamesh_register_engines(self) -> list[EngineAdapter]:
+        return [MobilewrightEngineAdapter()]

@@ -27,8 +27,10 @@ from qamesh.core.events import (
 from qamesh.core.execution import ExecutionRunner
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.storage import SQLiteStore
+from qamesh.engines.accessibility import AccessibilityEngineAdapter
 from qamesh.engines.api import ApiEngineAdapter
 from qamesh.engines.dummy import DummyEngineAdapter
+from qamesh.engines.mobilewright import MobilewrightEngineAdapter
 from qamesh.engines.playwright import PlaywrightEngineAdapter
 
 
@@ -147,6 +149,84 @@ out.write_text(json.dumps(report), encoding="utf-8")
     )
 
 
+def _mobile_ts_bridge_case(
+    tmp_path: Path,
+    _base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    shot = tmp_path / "mobile-shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+    stub = tmp_path / "stub_mobile_runner.py"
+    stub.write_text(
+        f"""
+import json, os, pathlib
+report = {{
+  "tests": [{{
+    "name": "login on android",
+    "suite": "mobile_smoke",
+    "status": "passed",
+    "duration_ms": 55,
+    "device_info": {{"profile_name": "pixel_8", "platform": "android"}},
+    "attachments": [{{
+      "name": "screenshot",
+      "contentType": "image/png",
+      "path": {json.dumps(str(shot))}
+    }}]
+  }}]
+}}
+out = pathlib.Path(os.environ["MOBILEWRIGHT_JSON_OUTPUT_NAME"])
+out.write_text(json.dumps(report), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    return (
+        MobilewrightEngineAdapter(),
+        {
+            "mode": "ts_bridge",
+            "ts_project_dir": str(tmp_path),
+            "ts_command": [sys.executable, str(stub)],
+        },
+    )
+
+
+def _accessibility_axe_case(
+    _tmp_path: Path,
+    base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    return (
+        AccessibilityEngineAdapter(),
+        {
+            "mode": "playwright_axe",
+            "browser": "chromium",
+            "headless": True,
+            "base_url": base_url,
+            "targets": [{"name": "clean_page", "url": "/a11y-clean"}],
+        },
+    )
+
+
+def _accessibility_pa11y_case(
+    tmp_path: Path,
+    base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    stub = tmp_path / "stub_pa11y.py"
+    stub.write_text(
+        """
+import json
+print(json.dumps([]))
+""",
+        encoding="utf-8",
+    )
+    return (
+        AccessibilityEngineAdapter(),
+        {
+            "mode": "pa11y",
+            "base_url": base_url,
+            "targets": [{"name": "pa11y_clean", "url": "/a11y-clean"}],
+            "pa11y_command": [sys.executable, str(stub), "{url}"],
+        },
+    )
+
+
 CaseFactory = Callable[[Path, str], tuple[EngineAdapter, dict[str, Any]]]
 
 
@@ -159,6 +239,9 @@ CaseFactory = Callable[[Path, str], tuple[EngineAdapter, dict[str, Any]]]
         pytest.param(_api_pytest_case, id="api-pytest"),
         pytest.param(_playwright_native_case, id="playwright-native"),
         pytest.param(_playwright_ts_bridge_case, id="playwright-ts-bridge"),
+        pytest.param(_mobile_ts_bridge_case, id="mobile-ts-bridge"),
+        pytest.param(_accessibility_axe_case, id="accessibility-axe"),
+        pytest.param(_accessibility_pa11y_case, id="accessibility-pa11y"),
     ],
 )
 def test_engine_adapter_protocol_and_lifecycle_contract(
@@ -221,23 +304,31 @@ def test_engine_adapter_protocol_and_lifecycle_contract(
 def test_engine_invalid_config_and_crash_teardown(
     tmp_config: QAMeshConfig,
     sqlite_store: SQLiteStore,
-    phase1_registry: PluginRegistry,
+    phase4_registry: PluginRegistry,
 ) -> None:
-    dummy = phase1_registry.get_engine("dummy")
+    dummy = phase4_registry.get_engine("dummy")
     with pytest.raises(ValueError):
         dummy.validate_config({"scenario": "nonexistent"})
     with pytest.raises(ValueError):
         dummy.validate_config({"count": 0})
 
-    api = phase1_registry.get_engine("api")
+    api = phase4_registry.get_engine("api")
     with pytest.raises(ValueError):
         api.validate_config({"mode": "invalid"})
 
-    playwright = phase1_registry.get_engine("playwright")
+    playwright = phase4_registry.get_engine("playwright")
     with pytest.raises(ValueError):
         playwright.validate_config({"browser": "invalid_browser"})
 
-    runner = ExecutionRunner(config=tmp_config, registry=phase1_registry, store=sqlite_store)
+    mobile = phase4_registry.get_engine("mobile")
+    with pytest.raises(ValueError):
+        mobile.validate_config({"mode": "invalid_mode"})
+
+    accessibility = phase4_registry.get_engine("accessibility")
+    with pytest.raises(ValueError):
+        accessibility.validate_config({"mode": "invalid_mode"})
+
+    runner = ExecutionRunner(config=tmp_config, registry=phase4_registry, store=sqlite_store)
     run_record, events = runner.run(
         engines=["dummy"],
         engine_options_override={"dummy": {"scenario": "error"}},

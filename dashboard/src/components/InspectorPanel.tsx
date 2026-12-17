@@ -60,6 +60,18 @@ export function InspectorPanel({
             <dd className="mono">{event.suite_name}</dd>
             <dt>Duration</dt>
             <dd className="mono">{formatDuration(event.duration_ms)}</dd>
+            {Object.keys(event.device_info).length > 0 && (
+              <>
+                <dt>Device / Profile</dt>
+                <dd className="mono wrap-break">
+                  {String(event.device_info.profile_name ?? event.device_info.browser ?? "device")}
+                  {event.device_info.platform ? ` · ${String(event.device_info.platform)}` : ""}
+                  {event.device_info.viewport_width && event.device_info.viewport_height
+                    ? ` · ${String(event.device_info.viewport_width)}x${String(event.device_info.viewport_height)}`
+                    : ""}
+                </dd>
+              </>
+            )}
             <dt>traceparent</dt>
             <dd className="mono wrap-break">{traceparent}</dd>
             {event.parent_span_id && (

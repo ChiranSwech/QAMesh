@@ -168,6 +168,12 @@ class QAMeshMCPService:
                 "pytest": importlib.util.find_spec("pytest") is not None,
                 "playwright": importlib.util.find_spec("playwright") is not None,
                 "mcp": importlib.util.find_spec("mcp") is not None,
+                "mobilecli": shutil.which("mobilecli") is not None,
+                "pa11y": shutil.which("pa11y") is not None,
+                "axe_core": (
+                    importlib.util.find_spec("axe_playwright_python") is not None
+                    or (self._root_dir / "node_modules" / "axe-core" / "axe.min.js").is_file()
+                ),
                 "npx": shutil.which("npx") is not None,
             }
             engines_out: list[dict[str, Any]] = []
@@ -357,6 +363,113 @@ class QAMeshMCPService:
         finally:
             store.close()
 
+    def run_mobile_suite(
+        self,
+        *,
+        scenarios: list[dict[str, Any]] | None = None,
+        device_profiles: list[dict[str, Any]] | None = None,
+        target_profiles: list[str] | None = None,
+        ws_url: str | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "mobile",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_mobile_suite")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            mobile_opts: dict[str, object] = {}
+            if scenarios is not None:
+                mobile_opts["mode"] = "native"
+                mobile_opts["scenarios"] = scenarios
+            if device_profiles is not None:
+                mobile_opts["device_profiles"] = device_profiles
+            if target_profiles is not None:
+                mobile_opts["target_profiles"] = target_profiles
+            if ws_url is not None:
+                mobile_opts["ws_url"] = ws_url
+
+            overrides = {"mobile": mobile_opts} if mobile_opts else None
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["mobile"],
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def scan_accessibility(
+        self,
+        *,
+        targets: list[dict[str, Any]] | None = None,
+        device_profiles: list[dict[str, Any]] | None = None,
+        target_profiles: list[str] | None = None,
+        base_url: str | None = None,
+        mode: str | None = None,
+        fail_on_impacts: list[str] | None = None,
+        fail_on_geometry_issues: bool | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "accessibility",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("scan_accessibility")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            a11y_opts: dict[str, object] = {}
+            if mode is not None:
+                a11y_opts["mode"] = mode
+            if targets is not None:
+                a11y_opts["targets"] = targets
+            if device_profiles is not None:
+                a11y_opts["device_profiles"] = device_profiles
+            if target_profiles is not None:
+                a11y_opts["target_profiles"] = target_profiles
+            if base_url is not None:
+                a11y_opts["base_url"] = base_url
+            thresholds: dict[str, object] = {}
+            if fail_on_impacts is not None:
+                thresholds["fail_on_impacts"] = fail_on_impacts
+            if fail_on_geometry_issues is not None:
+                thresholds["fail_on_geometry_issues"] = fail_on_geometry_issues
+            if thresholds:
+                a11y_opts["thresholds"] = thresholds
+
+            overrides = {"accessibility": a11y_opts} if a11y_opts else None
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["accessibility"],
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
     @staticmethod
     def _format_execution_fact_response(
         run_record: RunRecord,
@@ -508,6 +621,79 @@ class QAMeshMCPService:
         finally:
             store.close()
 
+    def compare_devices(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            events: list[EventSchemaV1] = []
+            if run_id is not None:
+                run = store.get_run(run_id)
+                if run is None:
+                    raise ValueError(f"Run '{run_id}' not found")
+                events = store.list_events(run_id)
+                scope = f"run:{run_id}"
+            else:
+                runs = store.list_runs(limit=limit)
+                for r in runs:
+                    events.extend(store.list_events(r.run_id))
+                scope = f"recent_runs:{len(runs)}"
+
+            grouped: dict[str, list[EventSchemaV1]] = defaultdict(list)
+            for ev in events:
+                if not ev.device_info:
+                    continue
+                profile_key = str(
+                    ev.device_info.get("profile_name")
+                    or ev.device_info.get("model")
+                    or ev.device_info.get("browser")
+                    or ev.device_info.get("platform")
+                    or "default"
+                )
+                grouped[profile_key].append(ev)
+
+            devices: list[dict[str, Any]] = []
+            for key in sorted(grouped):
+                items = grouped[key]
+                passed = sum(1 for ev in items if ev.status == EventStatus.PASSED)
+                failed = sum(1 for ev in items if ev.status == EventStatus.FAILED)
+                errors = sum(1 for ev in items if ev.status == EventStatus.ERROR)
+                total = len(items)
+                pass_rate = round((passed / total) * 100.0, 2) if total else 0.0
+                avg_dur = (
+                    round(sum(float(ev.duration_ms or 0.0) for ev in items) / total, 2)
+                    if total
+                    else 0.0
+                )
+                a11y_sum = sum(float(ev.metrics.get("a11y_violations", 0.0)) for ev in items)
+                geom_sum = sum(float(ev.metrics.get("geometry_issues", 0.0)) for ev in items)
+                devices.append(
+                    {
+                        "device_profile": key,
+                        "sample_device_info": dict(items[-1].device_info),
+                        "total_events": total,
+                        "passed": passed,
+                        "failed": failed,
+                        "errors": errors,
+                        "pass_rate_percent": pass_rate,
+                        "avg_duration_ms": avg_dur,
+                        "total_a11y_violations": int(a11y_sum),
+                        "total_geometry_issues": int(geom_sum),
+                        "engines": sorted({ev.engine_name for ev in items}),
+                    }
+                )
+
+            return {
+                "scope": scope,
+                "device_count": len(devices),
+                "devices": devices,
+            }
+        finally:
+            store.close()
+
     def open_report(
         self,
         *,
@@ -596,3 +782,37 @@ class QAMeshMCPService:
 
     def read_run_resource(self, run_id: str) -> str:
         return json.dumps(self.get_run_summary(run_id=run_id), indent=2, default=str)
+
+    def read_devices_resource(self) -> str:
+        cfg, _, _, _, store = self._open_runtime()
+        try:
+            configured: dict[str, Any] = {}
+            for eng_name in ("mobile", "accessibility"):
+                eng_cfg = cfg.engines.get(eng_name)
+                if eng_cfg is not None:
+                    profiles = eng_cfg.options.get("device_profiles")
+                    if isinstance(profiles, list):
+                        configured[eng_name] = redact_secrets(profiles)
+
+            observed: dict[str, dict[str, Any]] = {}
+            for run in store.list_runs(limit=20):
+                for ev in store.list_events(run.run_id):
+                    if ev.device_info:
+                        key = str(
+                            ev.device_info.get("profile_name")
+                            or ev.device_info.get("model")
+                            or ev.device_info.get("browser")
+                            or "default"
+                        )
+                        observed[key] = dict(ev.device_info)
+
+            return json.dumps(
+                {
+                    "configured_profiles": configured,
+                    "observed_devices": observed,
+                },
+                indent=2,
+                default=str,
+            )
+        finally:
+            store.close()

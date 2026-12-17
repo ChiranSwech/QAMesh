@@ -93,6 +93,7 @@ class WebScenarioSpec(BaseModel):
     actions: list[WebActionSpec] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     viewport: WebViewportSpec | None = None
+    audit_accessibility: bool = False
 
 
 class PlaywrightEngineOptions(BaseModel):

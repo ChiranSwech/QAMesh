@@ -420,6 +420,7 @@ class PlaywrightEngineAdapter:
         actions_executed = 0
         status = EventStatus.PASSED
         error_obj: ExecutionError | None = None
+        extra_metrics: dict[str, float] = {}
 
         try:
             actions_to_run = list(scenario.actions)
@@ -429,7 +430,7 @@ class PlaywrightEngineAdapter:
                 actions_to_run.append(WebActionSpec(action="goto", url=opts.base_url))
 
             for step_idx, step in enumerate(actions_to_run, start=1):
-                self._execute_action(
+                execute_web_action(
                     page=page,
                     step=step,
                     default_timeout_ms=opts.timeout_ms,
@@ -442,6 +443,36 @@ class PlaywrightEngineAdapter:
                     evidence_out=explicit_evidence,
                 )
                 actions_executed += 1
+
+            if scenario.audit_accessibility:
+                from qamesh.engines.accessibility.models import A11yRuleThresholds
+                from qamesh.engines.accessibility.scanner import (
+                    audit_playwright_page,
+                    filter_blocking_findings,
+                )
+
+                thresholds = A11yRuleThresholds()
+                audit = audit_playwright_page(page, thresholds=thresholds)
+                a11y_path = context.artifacts_dir / f"{slug}_{span_id}_accessibility.json"
+                a11y_path.write_text(json.dumps(audit, indent=2, default=str), encoding="utf-8")
+                explicit_evidence.append(
+                    EvidenceRef(
+                        kind=EvidenceKind.ACCESSIBILITY_TREE,
+                        path=str(a11y_path),
+                        media_type="application/json",
+                        sha256=compute_file_sha256(a11y_path),
+                        description=f"In-session accessibility audit for {scenario.name}",
+                    )
+                )
+                blocking_axe, blocking_geom = filter_blocking_findings(audit, thresholds)
+                geom_issues = list((audit.get("geometry") or {}).get("issues") or [])
+                extra_metrics["a11y_violations"] = float(len(audit.get("violations") or []))
+                extra_metrics["geometry_issues"] = float(len(geom_issues))
+                if blocking_axe or blocking_geom:
+                    raise AssertionError(
+                        f"In-session accessibility check failed ({len(blocking_axe)} WCAG, "
+                        f"{len(blocking_geom)} geometry)"
+                    )
         except Exception as exc:
             status = EventStatus.FAILED
             error_obj = ExecutionError(
@@ -572,6 +603,7 @@ class PlaywrightEngineAdapter:
                 "failed_requests": float(failed_requests),
                 "console_errors": float(len(console_errors)),
                 "page_errors": float(len(page_errors)),
+                **extra_metrics,
             },
             evidence=explicit_evidence,
             error=error_obj,
@@ -593,74 +625,102 @@ class PlaywrightEngineAdapter:
         page_errors: list[str],
         evidence_out: list[EvidenceRef],
     ) -> None:
-        from playwright.sync_api import expect
+        execute_web_action(
+            page=page,
+            step=step,
+            default_timeout_ms=default_timeout_ms,
+            artifacts_dir=artifacts_dir,
+            slug=slug,
+            span_id=span_id,
+            step_idx=step_idx,
+            console_errors=console_errors,
+            page_errors=page_errors,
+            evidence_out=evidence_out,
+        )
 
-        timeout = step.timeout_ms if step.timeout_ms is not None else default_timeout_ms
 
-        if step.action == "goto":
-            assert step.url is not None
-            page.goto(step.url, wait_until=step.wait_until, timeout=timeout)
-        elif step.action == "click":
-            assert step.selector is not None
-            page.locator(step.selector).click(timeout=timeout)
-        elif step.action == "fill":
-            assert step.selector is not None and step.value is not None
-            page.locator(step.selector).fill(step.value, timeout=timeout)
-        elif step.action == "press":
-            assert step.selector is not None and step.key is not None
-            page.locator(step.selector).press(step.key, timeout=timeout)
-        elif step.action == "select":
-            assert step.selector is not None and step.value is not None
-            page.locator(step.selector).select_option(step.value, timeout=timeout)
-        elif step.action == "check":
-            assert step.selector is not None
-            page.locator(step.selector).check(timeout=timeout)
-        elif step.action == "uncheck":
-            assert step.selector is not None
-            page.locator(step.selector).uncheck(timeout=timeout)
-        elif step.action == "wait_for_selector":
-            assert step.selector is not None
-            page.locator(step.selector).wait_for(state=step.state, timeout=timeout)
-        elif step.action == "wait_for_url":
-            target = step.pattern or step.url
-            assert target is not None
-            page.wait_for_url(target, timeout=timeout)
-        elif step.action == "assert_visible":
-            assert step.selector is not None
-            expect(page.locator(step.selector)).to_be_visible(timeout=timeout)
-        elif step.action == "assert_hidden":
-            assert step.selector is not None
-            expect(page.locator(step.selector)).to_be_hidden(timeout=timeout)
-        elif step.action == "assert_text":
-            assert step.selector is not None and step.text is not None
-            locator = page.locator(step.selector)
-            if step.exact:
-                expect(locator).to_have_text(step.text, timeout=timeout)
-            else:
-                expect(locator).to_contain_text(step.text, timeout=timeout)
-        elif step.action == "assert_title_contains":
-            assert step.text is not None
-            expect(page).to_have_title(re.compile(re.escape(step.text)), timeout=timeout)
-        elif step.action == "assert_url_contains":
-            assert step.text is not None
-            expect(page).to_have_url(re.compile(re.escape(step.text)), timeout=timeout)
-        elif step.action == "assert_no_console_errors":
-            if console_errors or page_errors:
-                combined = [*console_errors, *page_errors]
-                raise AssertionError(f"Browser console/page errors detected: {combined}")
-        elif step.action == "screenshot":
-            shot_label = _safe_slug(step.name or f"step_{step_idx}")
-            shot_path = artifacts_dir / f"{slug}_{span_id}_{shot_label}.png"
-            page.screenshot(path=str(shot_path), full_page=step.full_page)
-            evidence_out.append(
-                EvidenceRef(
-                    kind=EvidenceKind.SCREENSHOT,
-                    path=str(shot_path),
-                    media_type="image/png",
-                    sha256=compute_file_sha256(shot_path),
-                    description=f"Step screenshot '{shot_label}'",
-                )
+def execute_web_action(
+    *,
+    page: Any,
+    step: WebActionSpec,
+    default_timeout_ms: int,
+    artifacts_dir: Path,
+    slug: str,
+    span_id: str,
+    step_idx: int,
+    console_errors: list[str],
+    page_errors: list[str],
+    evidence_out: list[EvidenceRef],
+) -> None:
+    """Execute one declarative WebActionSpec step on a live Playwright Page."""
+    from playwright.sync_api import expect
+
+    timeout = step.timeout_ms if step.timeout_ms is not None else default_timeout_ms
+
+    if step.action == "goto":
+        assert step.url is not None
+        page.goto(step.url, wait_until=step.wait_until, timeout=timeout)
+    elif step.action == "click":
+        assert step.selector is not None
+        page.locator(step.selector).click(timeout=timeout)
+    elif step.action == "fill":
+        assert step.selector is not None and step.value is not None
+        page.locator(step.selector).fill(step.value, timeout=timeout)
+    elif step.action == "press":
+        assert step.selector is not None and step.key is not None
+        page.locator(step.selector).press(step.key, timeout=timeout)
+    elif step.action == "select":
+        assert step.selector is not None and step.value is not None
+        page.locator(step.selector).select_option(step.value, timeout=timeout)
+    elif step.action == "check":
+        assert step.selector is not None
+        page.locator(step.selector).check(timeout=timeout)
+    elif step.action == "uncheck":
+        assert step.selector is not None
+        page.locator(step.selector).uncheck(timeout=timeout)
+    elif step.action == "wait_for_selector":
+        assert step.selector is not None
+        page.locator(step.selector).wait_for(state=step.state, timeout=timeout)
+    elif step.action == "wait_for_url":
+        target = step.pattern or step.url
+        assert target is not None
+        page.wait_for_url(target, timeout=timeout)
+    elif step.action == "assert_visible":
+        assert step.selector is not None
+        expect(page.locator(step.selector)).to_be_visible(timeout=timeout)
+    elif step.action == "assert_hidden":
+        assert step.selector is not None
+        expect(page.locator(step.selector)).to_be_hidden(timeout=timeout)
+    elif step.action == "assert_text":
+        assert step.selector is not None and step.text is not None
+        locator = page.locator(step.selector)
+        if step.exact:
+            expect(locator).to_have_text(step.text, timeout=timeout)
+        else:
+            expect(locator).to_contain_text(step.text, timeout=timeout)
+    elif step.action == "assert_title_contains":
+        assert step.text is not None
+        expect(page).to_have_title(re.compile(re.escape(step.text)), timeout=timeout)
+    elif step.action == "assert_url_contains":
+        assert step.text is not None
+        expect(page).to_have_url(re.compile(re.escape(step.text)), timeout=timeout)
+    elif step.action == "assert_no_console_errors":
+        if console_errors or page_errors:
+            combined = [*console_errors, *page_errors]
+            raise AssertionError(f"Browser console/page errors detected: {combined}")
+    elif step.action == "screenshot":
+        shot_label = _safe_slug(step.name or f"step_{step_idx}")
+        shot_path = artifacts_dir / f"{slug}_{span_id}_{shot_label}.png"
+        page.screenshot(path=str(shot_path), full_page=step.full_page)
+        evidence_out.append(
+            EvidenceRef(
+                kind=EvidenceKind.SCREENSHOT,
+                path=str(shot_path),
+                media_type="image/png",
+                sha256=compute_file_sha256(shot_path),
+                description=f"Step screenshot '{shot_label}'",
             )
+        )
 
 
 class PlaywrightEnginePlugin:

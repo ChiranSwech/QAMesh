@@ -6,14 +6,16 @@
 
 ---
 
-## Current Status: Phase 3 (Unified Dashboard & Static Reporting, `v0.3.0`)
+## Current Status: Phase 4 (Mobile + Accessibility, `v0.4.0`)
 
 - Versioned `EventSchemaV1` (`schema_version = "1.0.0"`) with W3C `traceparent` / `tracestate` correlation and deterministic `error_fingerprint`
 - Strict `EngineAdapter`, `SessionLock`, and `NotifierPlugin` Python protocols
 - `pluggy`-based plugin discovery (`qamesh.engines`, `qamesh.notifiers`) with optional-dependency isolation
-- **Playwright Web Engine (`playwright`):** native Python scenarios, `pytest` fixtures (`qamesh_page`, `qamesh_browser_context`), and TypeScript suite bridge (`npx playwright test --reporter=json`) with screenshots, Playwright trace archives, console logs, and network correlation
+- **Playwright Web Engine (`playwright`):** native Python scenarios (with optional `audit_accessibility`), `pytest` fixtures (`qamesh_page`, `qamesh_browser_context`, `qamesh_audit_accessibility`), and TypeScript suite bridge (`npx playwright test --reporter=json`) with screenshots, Playwright trace archives, console logs, and network correlation
 - **HTTPX + pytest API Engine (`api`):** declarative HTTPX checks (with dot-path assertions, variable extraction, and secret redaction) plus `pytest` runner bridge with automatic W3C `traceparent` injection
-- **QAMesh MCP Server (`qamesh[mcp]`):** official `mcp` Python SDK server (`stdio` and `streamable-http` transports) exposing deterministic discovery, execution, failure investigation, cross-layer correlation, trend tools, MCP resources (`qamesh://...`), MCP prompts, and `read_only` / `execute` / `author` permission gates
+- **Mobilewright Mobile Engine (`mobile`):** pure-Python async RFC-6455 WebSocket JSON-RPC client for `mobilecli` plus TypeScript Mobilewright runner bridge, multi-device profiles (`device_info`), UI tree & screenshot capture, `traceparent` correlation, and `SessionLock` device ownership
+- **Accessibility Engine (`accessibility`):** in-session `axe-core` / deterministic WCAG evaluation and live DOM bounding-box geometry checks (overlap, clipping, touch target minimum size, RTL direction) across multi-device profiles, authenticated setup actions, plus optional `Pa11y` CLI bridge
+- **QAMesh MCP Server (`qamesh[mcp]`):** official `mcp` Python SDK server (`stdio` and `streamable-http` transports) exposing deterministic discovery, execution (`run_suite`, `run_mobile_suite`, `scan_accessibility`), failure investigation, device comparison (`compare_devices`), cross-layer correlation, trend tools, MCP resources (`qamesh://...`, `qamesh://devices`), MCP prompts, and `read_only` / `execute` / `author` permission gates
 - **Reporting & Storage:** SQLite `RunStore` with WAL mode, `qamesh runs report` (text/Markdown/JSON), failure clustering, and `qamesh runs trace <trace_id>` cross-layer correlation
 - **Unified Dashboard (`qamesh report serve` / `qamesh report export`):** Optional React + TypeScript + Vite + ECharts web UI (`dashboard/`) with run timeline/waterfall, failure clusters, historical pass/flake/error trends, W3C trace inspector, redacted artifact viewer, and offline static HTML/JSON bundle export (core CLI remains Node-free)
 - Deterministic `qamesh` CLI and `dummy` reference engine with reusable `EngineAdapter` contract tests

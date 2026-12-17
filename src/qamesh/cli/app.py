@@ -75,11 +75,18 @@ def _load_runtime(
 
 
 def _optional_dependency_status() -> dict[str, bool]:
+    has_axe = (
+        importlib.util.find_spec("axe_playwright_python") is not None
+        or (Path.cwd() / "node_modules" / "axe-core" / "axe.min.js").is_file()
+    )
     return {
         "httpx": importlib.util.find_spec("httpx") is not None,
         "pytest": importlib.util.find_spec("pytest") is not None,
         "playwright": importlib.util.find_spec("playwright") is not None,
         "mcp": importlib.util.find_spec("mcp") is not None,
+        "mobilecli": shutil.which("mobilecli") is not None,
+        "pa11y": shutil.which("pa11y") is not None,
+        "axe_core": has_axe,
         "npx": shutil.which("npx") is not None,
     }
 

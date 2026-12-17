@@ -247,6 +247,74 @@ def create_mcp_server(
             timeout_seconds=timeout_seconds,
         )
 
+    @server.tool(
+        name="run_mobile_suite",
+        title="Run Mobilewright Suite",
+        description=(
+            "Execute mobile scenarios via Mobilewright native mobilecli JSON-RPC or TS bridge "
+            "with multi-device profile matrix and SessionLock device ownership."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_mobile_suite_tool(
+        scenarios: list[dict[str, Any]] | None = None,
+        device_profiles: list[dict[str, Any]] | None = None,
+        target_profiles: list[str] | None = None,
+        ws_url: str | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "mobile",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_mobile_suite,
+            scenarios=scenarios,
+            device_profiles=device_profiles,
+            target_profiles=target_profiles,
+            ws_url=ws_url,
+            test_filters=test_filters,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @server.tool(
+        name="scan_accessibility",
+        title="Scan Accessibility & Geometry",
+        description=(
+            "Run in-session axe-core/WCAG + DOM geometry checks (overlap, clipping, touch "
+            "targets, RTL) across device profiles, or invoke optional Pa11y audits."
+        ),
+        annotations=execute_ann,
+    )
+    async def scan_accessibility_tool(
+        targets: list[dict[str, Any]] | None = None,
+        device_profiles: list[dict[str, Any]] | None = None,
+        target_profiles: list[str] | None = None,
+        base_url: str | None = None,
+        mode: str | None = None,
+        fail_on_impacts: list[str] | None = None,
+        fail_on_geometry_issues: bool | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "accessibility",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.scan_accessibility,
+            targets=targets,
+            device_profiles=device_profiles,
+            target_profiles=target_profiles,
+            base_url=base_url,
+            mode=mode,
+            fail_on_impacts=fail_on_impacts,
+            fail_on_geometry_issues=fail_on_geometry_issues,
+            test_filters=test_filters,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
     # ------------------------------------------------------------------
     # Investigation & Reporting Tools
     # ------------------------------------------------------------------
@@ -318,6 +386,21 @@ def create_mcp_server(
     )
     async def get_quality_trends_tool(limit: int = 20) -> dict[str, Any]:
         return await _run_sync(service.get_quality_trends, limit=limit)
+
+    @server.tool(
+        name="compare_devices",
+        title="Compare Device Profiles",
+        description=(
+            "Compare pass rates, durations, and accessibility/geometry issue counts across "
+            "persisted mobile and viewport device profiles."
+        ),
+        annotations=read_only_ann,
+    )
+    async def compare_devices_tool(
+        run_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return await _run_sync(service.compare_devices, run_id=run_id, limit=limit)
 
     @server.tool(
         name="open_report",
@@ -392,6 +475,16 @@ def create_mcp_server(
         except _EXPECTED_ERRORS as exc:
             raise ResourceNotFoundError(str(exc)) from exc
 
+    @server.resource(
+        "qamesh://devices",
+        name="qamesh_devices",
+        title="Configured & Observed Device Profiles",
+        description="Configured mobile/accessibility profiles and recently observed device_info.",
+        mime_type="application/json",
+    )
+    async def devices_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_devices_resource)
+
     # ------------------------------------------------------------------
     # MCP Prompts
     # ------------------------------------------------------------------
@@ -461,6 +554,26 @@ def create_mcp_server(
             "2. Call `cluster_failures` to inspect unresolved error fingerprints.\n"
             "3. Report pass rate, per-layer stability, blocking failures with confirmed evidence "
             "paths, and an explicit GO / NO-GO recommendation grounded strictly in stored facts."
+        )
+
+    @server.prompt(
+        name="accessibility-audit",
+        title="Accessibility & Geometry Audit",
+        description=(
+            "Structured workflow to audit routes across device profiles and inspect evidence."
+        ),
+    )
+    def accessibility_audit_prompt(
+        target_url: str = "",
+    ) -> str:
+        scope = f"'{target_url}'" if target_url else "configured accessibility targets"
+        return (
+            f"Run a deterministic accessibility and DOM geometry audit for {scope}:\n"
+            "1. Call `scan_accessibility` across desktop and mobile device profiles.\n"
+            "2. Call `inspect_failure` and `compare_devices` to separate confirmed WCAG/axe "
+            "violations, overlap/clipping/touch-target/RTL issues, and device regressions.\n"
+            "3. Cite exact rule IDs, element selectors, and `accessibility-audit.json` evidence "
+            "paths; never claim full WCAG compliance from screenshot inspection alone."
         )
 
     return server

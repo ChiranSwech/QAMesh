@@ -1,6 +1,6 @@
 # QAMesh — AI-First Hybrid Quality Engineering Platform
 
-**Project status:** Active Implementation (Phase 3: Unified Dashboard & Static Reporting)  
+**Project status:** Active Implementation (Phase 4: Mobilewright + Accessibility & Geometry)  
 **Project name:** QAMesh (`qamesh`)  
 **Core design axiom:** *Design around a stable execution and evidence model, not around individual testing frameworks.*
 

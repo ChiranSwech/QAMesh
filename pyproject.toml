@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qamesh"
-version = "0.3.0"
+version = "0.4.0"
 description = "AI-first hybrid quality engineering platform with a unified execution and evidence model."
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -17,6 +17,8 @@ keywords = [
     "qa",
     "quality-engineering",
     "playwright",
+    "mobilewright",
+    "accessibility",
     "mcp",
     "observability",
 ]
@@ -51,8 +53,12 @@ api = [
 mcp = [
     "mcp>=2.0.0,<3.0.0",
 ]
+mobile = []
+accessibility = [
+    "qamesh[web]",
+]
 all = [
-    "qamesh[web,api,mcp]",
+    "qamesh[web,api,mcp,mobile,accessibility]",
 ]
 
 [project.scripts]
@@ -64,8 +70,10 @@ Repository = "https://github.com/ChiranSwech/QAMesh"
 Issues = "https://github.com/ChiranSwech/QAMesh/issues"
 
 [project.entry-points."qamesh.engines"]
+accessibility = "qamesh.engines.accessibility.adapter:AccessibilityEnginePlugin"
 api = "qamesh.engines.api.adapter:ApiEnginePlugin"
 dummy = "qamesh.engines.dummy.adapter:DummyEnginePlugin"
+mobile = "qamesh.engines.mobilewright.adapter:MobilewrightEnginePlugin"
 playwright = "qamesh.engines.playwright.adapter:PlaywrightEnginePlugin"
 
 [dependency-groups]

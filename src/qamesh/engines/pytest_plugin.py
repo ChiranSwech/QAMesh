@@ -9,7 +9,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -659,3 +659,64 @@ def qamesh_page(qamesh_browser_context: BrowserContext) -> Iterator[Page]:
     finally:
         if not page.is_closed():
             page.close()
+
+
+@pytest.fixture()
+def qamesh_audit_accessibility(
+    request: pytest.FixtureRequest,
+    qamesh_span_id: str,
+    qamesh_artifacts_dir: Path,
+) -> Callable[..., dict[str, Any]]:
+    """Run in-session axe-core/WCAG + geometry checks on an active Playwright Page."""
+    state = _ACTIVE_STATE.get()
+    slug = _safe_slug(request.node.nodeid)
+    counter = 0
+
+    def _audit(
+        page: Page,
+        *,
+        assert_clean: bool = True,
+        rtl: bool = False,
+        min_touch_target_px: int = 24,
+        axe_script_path: str | None = None,
+    ) -> dict[str, Any]:
+        nonlocal counter
+        counter += 1
+        from qamesh.engines.accessibility.models import A11yRuleThresholds
+        from qamesh.engines.accessibility.scanner import (
+            audit_playwright_page,
+            filter_blocking_findings,
+        )
+
+        thresholds = A11yRuleThresholds(min_touch_target_px=min_touch_target_px)
+        report = audit_playwright_page(
+            page,
+            axe_script_path=axe_script_path,
+            thresholds=thresholds,
+            rtl=rtl,
+            min_touch_target_px=min_touch_target_px,
+        )
+        out_path = qamesh_artifacts_dir / f"{slug}_{qamesh_span_id}_a11y_{counter}.json"
+        out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        if state is not None:
+            state.evidence.append(
+                {
+                    "kind": EvidenceKind.ACCESSIBILITY_TREE.value,
+                    "path": str(out_path),
+                    "media_type": "application/json",
+                    "sha256": _sha256_file(out_path),
+                    "description": (
+                        f"In-session accessibility audit #{counter} for {request.node.nodeid}"
+                    ),
+                }
+            )
+        if assert_clean:
+            blocking_axe, blocking_geom = filter_blocking_findings(report, thresholds)
+            if blocking_axe or blocking_geom:
+                raise AssertionError(
+                    f"Accessibility audit found {len(blocking_axe)} blocking WCAG violation(s) "
+                    f"and {len(blocking_geom)} geometry issue(s)"
+                )
+        return report
+
+    return _audit

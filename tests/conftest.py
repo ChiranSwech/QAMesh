@@ -15,8 +15,10 @@ import pytest
 from qamesh.core.config import ExecutionConfig, QAMeshConfig, StorageConfig
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.storage import SQLiteStore
+from qamesh.engines.accessibility import AccessibilityEnginePlugin
 from qamesh.engines.api import ApiEnginePlugin
 from qamesh.engines.dummy import DummyEnginePlugin
+from qamesh.engines.mobilewright import MobilewrightEnginePlugin
 from qamesh.engines.playwright import PlaywrightEnginePlugin
 
 
@@ -57,6 +59,18 @@ def phase1_registry() -> PluginRegistry:
     registry.register_plugin(DummyEnginePlugin(), name="dummy")
     registry.register_plugin(ApiEnginePlugin(), name="api")
     registry.register_plugin(PlaywrightEnginePlugin(), name="playwright")
+    return registry
+
+
+@pytest.fixture()
+def phase4_registry() -> PluginRegistry:
+    """Provide an isolated PluginRegistry with Phase 0-4 built-in engine plugins."""
+    registry = PluginRegistry()
+    registry.register_plugin(DummyEnginePlugin(), name="dummy")
+    registry.register_plugin(ApiEnginePlugin(), name="api")
+    registry.register_plugin(PlaywrightEnginePlugin(), name="playwright")
+    registry.register_plugin(MobilewrightEnginePlugin(), name="mobile")
+    registry.register_plugin(AccessibilityEnginePlugin(), name="accessibility")
     return registry
 
 
@@ -125,6 +139,105 @@ def local_test_server() -> Iterator[LocalTestServer]:
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 if incoming_tp:
                     self.send_header("traceparent", incoming_tp)
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/a11y-clean":
+                html = b"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Clean Accessible Page</title>
+  <style>
+    body { margin: 0; padding: 16px; background: #ffffff; color: #111827; font-family: sans-serif; }
+    input { min-height: 36px; padding: 6px 10px; box-sizing: border-box; font-size: 16px; }
+    .btn { min-width: 48px; min-height: 44px; padding: 10px 16px; margin-right: 12px;
+           background: #1d4ed8; color: #ffffff; border: none; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Accessible Overview</h1>
+    <p>All controls have clear labels and contrast.</p>
+    <label for="email-input">Email</label>
+    <input id="email-input" type="email" value="qa@example.com" />
+    <div style="margin-top: 12px;">
+      <button id="save-btn" class="btn" type="button">Save Changes</button>
+      <a href="/a11y-clean" style="display:inline-block;padding:12px;">Reload Page</a>
+    </div>
+  </main>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                if incoming_tp:
+                    self.send_header("traceparent", incoming_tp)
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/a11y-issues":
+                html = b"""<!doctype html>
+<html>
+<head><meta charset="utf-8" /></head>
+<body style="background:#ffffff;margin:0;">
+  <p style="color:#d1d5db;background:#ffffff;font-size:14px;">Low contrast copy</p>
+  <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" />
+  <input id="unlabeled-field" type="text" />
+  <button id="empty-btn" type="button" style="width:14px;height:14px;"></button>
+  <div style="display:flex;">
+    <button id="ov-a" type="button" style="width:90px;height:36px;">First</button>
+    <button id="ov-b" type="button"
+      style="width:90px;height:36px;margin-left:-40px;">Second</button>
+  </div>
+  <div id="wide-box" style="width:1800px;height:20px;">Overflow</div>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                if incoming_tp:
+                    self.send_header("traceparent", incoming_tp)
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/a11y-rtl":
+                html = b"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head><meta charset="utf-8" /><title>RTL Page</title></head>
+<body style="background:#ffffff;color:#111827;margin:16px;">
+  <h1>RTL Dashboard</h1>
+  <button type="button" style="min-width:48px;min-height:44px;">Submit RTL</button>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/a11y-auth":
+                html = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Auth Login</title></head>
+<body style="background:#ffffff;color:#111827;margin:16px;">
+  <label for="user-field">Username</label>
+  <input id="user-field" type="text"
+    style="min-height:36px;padding:6px 10px;box-sizing:border-box;" />
+  <button id="login-submit" type="button" style="min-width:48px;min-height:44px;"
+    onclick="document.getElementById('auth-status').textContent='signed-in';window.sessionAuth='ok';">
+    Sign In
+  </button>
+  <div id="auth-status">anonymous</div>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html)))
                 self.end_headers()
                 self.wfile.write(html)
