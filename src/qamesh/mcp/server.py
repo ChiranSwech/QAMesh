@@ -1,0 +1,489 @@
+"""Official MCP Python SDK server exposing QAMesh discovery, execution, and investigation."""
+
+from __future__ import annotations
+
+import functools
+from pathlib import Path
+from typing import Any, Literal
+
+from qamesh import __version__
+from qamesh.core.config import ConfigError, PermissionProfile
+from qamesh.core.execution import (
+    ExecutionPolicyError,
+    ExecutionRunnerError,
+    PermissionDeniedError,
+    SessionLockError,
+    SessionLockManager,
+)
+from qamesh.core.plugins import PluginRegistryError
+from qamesh.core.storage import StorageError
+from qamesh.mcp.service import QAMeshMCPService
+
+_SERVER_INSTRUCTIONS = (
+    "QAMesh MCP Control Plane: Always inspect deterministic project configuration, "
+    "stored runs, W3C traceparent correlation, and artifact evidence before forming "
+    "diagnoses. Never invent pass results or omit error fingerprints."
+)
+
+_EXPECTED_ERRORS = (
+    ConfigError,
+    ExecutionPolicyError,
+    ExecutionRunnerError,
+    PermissionDeniedError,
+    PluginRegistryError,
+    SessionLockError,
+    StorageError,
+    ValueError,
+)
+
+
+def create_mcp_server(
+    *,
+    config_path: Path | None = None,
+    root_dir: Path | None = None,
+    permission_profile: PermissionProfile | None = None,
+    session_locks: SessionLockManager | None = None,
+    debug: bool = False,
+) -> Any:
+    """Build and configure an official `mcp.server.MCPServer` instance for QAMesh."""
+    try:
+        import anyio
+        from mcp.server import MCPServer
+        from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
+        from mcp.types import ToolAnnotations
+    except ImportError as exc:
+        raise RuntimeError(
+            "MCP server dependencies are not installed. Install with: pip install 'qamesh[mcp]'"
+        ) from exc
+
+    service = QAMeshMCPService(
+        config_path=config_path,
+        root_dir=root_dir,
+        permission_profile=permission_profile,
+        session_locks=session_locks,
+    )
+
+    server = MCPServer(
+        name="qamesh",
+        title="QAMesh Quality Engineering Control Plane",
+        description=(
+            "Deterministic discovery, Playwright/API execution, cross-layer W3C trace "
+            "correlation, and evidence-backed failure investigation."
+        ),
+        instructions=_SERVER_INSTRUCTIONS,
+        version=__version__,
+        debug=debug,
+    )
+
+    read_only_ann = ToolAnnotations(
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+    execute_ann = ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    )
+
+    async def _run_sync(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        try:
+            call = functools.partial(func, *args, **kwargs)
+            return await anyio.to_thread.run_sync(call)
+        except _EXPECTED_ERRORS as exc:
+            raise ToolError(str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Discovery & Planning Tools
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="inspect_project",
+        title="Inspect Project",
+        description=(
+            "Inspect the QAMesh workspace: redacted config, registered/configured engines, "
+            "discovered pytest/Playwright test files, and latest stored run."
+        ),
+        annotations=read_only_ann,
+    )
+    async def inspect_project_tool() -> dict[str, Any]:
+        return await _run_sync(service.inspect_project)
+
+    @server.tool(
+        name="list_engines",
+        title="List Engines",
+        description="List registered QAMesh engine adapters, config status, and installed extras.",
+        annotations=read_only_ann,
+    )
+    async def list_engines_tool() -> dict[str, Any]:
+        return await _run_sync(service.list_engines)
+
+    @server.tool(
+        name="discover_routes",
+        title="Discover Routes",
+        description=(
+            "Statically discover web URLs and API endpoints across qamesh.yaml, pytest files, "
+            "and Playwright TypeScript specs without executing user code."
+        ),
+        annotations=read_only_ann,
+    )
+    async def discover_routes_tool(
+        layer: str | None = None,
+        contains: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(service.discover_routes, layer=layer, contains=contains)
+
+    @server.tool(
+        name="create_test_plan",
+        title="Create Test Plan",
+        description=(
+            "Generate a deterministic rule/filter execution plan across configured or "
+            "discovered engines, layers, and routes."
+        ),
+        annotations=read_only_ann,
+    )
+    async def create_test_plan_tool(
+        engines: list[str] | None = None,
+        layers: list[str] | None = None,
+        route_filter: str | None = None,
+        test_filter: str | None = None,
+        suite_name: str = "default",
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.create_test_plan,
+            engines=engines,
+            layers=layers,
+            route_filter=route_filter,
+            test_filter=test_filter,
+            suite_name=suite_name,
+        )
+
+    # ------------------------------------------------------------------
+    # Execution Tools (Permission-gated & SessionLock-guarded)
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="run_suite",
+        title="Run Suite",
+        description=(
+            "Execute one or more QAMesh engines deterministically, persist EventSchemaV1 "
+            "records to SQLite, and return verified run facts and evidence paths."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_suite_tool(
+        engines: list[str] | None = None,
+        suite_name: str = "default",
+        test_filters: list[str] | None = None,
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+        options_override: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_suite,
+            engines=engines,
+            suite_name=suite_name,
+            test_filters=test_filters,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+            options_override=options_override,
+        )
+
+    @server.tool(
+        name="run_test",
+        title="Run Single Test",
+        description=(
+            "Execute a filtered test case or scenario via QAMesh and return stored "
+            "execution facts, trace ID, and artifact paths."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_test_tool(
+        test_filter: str,
+        engine: str | None = None,
+        suite_name: str = "default",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+        options_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_test,
+            test_filter=test_filter,
+            engine=engine,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+            options_override=options_override,
+        )
+
+    @server.tool(
+        name="run_api_tests",
+        title="Run API Tests",
+        description=(
+            "Execute the HTTPX/pytest API engine with W3C traceparent injection and "
+            "secret-redacted network evidence persistence."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_api_tests_tool(
+        pytest_paths: list[str] | None = None,
+        requests: list[dict[str, Any]] | None = None,
+        base_url: str | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "api",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_api_tests,
+            pytest_paths=pytest_paths,
+            requests=requests,
+            base_url=base_url,
+            test_filters=test_filters,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    # ------------------------------------------------------------------
+    # Investigation & Reporting Tools
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="inspect_failure",
+        title="Inspect Failure",
+        description=(
+            "Retrieve confirmed failure facts, stack trace, error fingerprint, "
+            "traceparent, and redacted evidence excerpts for a failed event."
+        ),
+        annotations=read_only_ann,
+    )
+    async def inspect_failure_tool(
+        run_id: str | None = None,
+        event_id: str | None = None,
+        fingerprint: str | None = None,
+        max_excerpt_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.inspect_failure,
+            run_id=run_id,
+            event_id=event_id,
+            fingerprint=fingerprint,
+            max_excerpt_bytes=max_excerpt_bytes,
+        )
+
+    @server.tool(
+        name="correlate_evidence",
+        title="Correlate Evidence",
+        description=(
+            "Correlate browser, API, and core events sharing a W3C trace_id or run_id, "
+            "including traceparent links and evidence excerpts."
+        ),
+        annotations=read_only_ann,
+    )
+    async def correlate_evidence_tool(
+        run_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(service.correlate_evidence, run_id=run_id, trace_id=trace_id)
+
+    @server.tool(
+        name="cluster_failures",
+        title="Cluster Failures",
+        description="Group failed and errored events deterministically by error_fingerprint.",
+        annotations=read_only_ann,
+    )
+    async def cluster_failures_tool(
+        run_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return await _run_sync(service.cluster_failures, run_id=run_id, limit=limit)
+
+    @server.tool(
+        name="get_run_summary",
+        title="Get Run Summary",
+        description="Return persisted RunRecord summary, layer counts, clusters, and spans.",
+        annotations=read_only_ann,
+    )
+    async def get_run_summary_tool(run_id: str | None = None) -> dict[str, Any]:
+        return await _run_sync(service.get_run_summary, run_id=run_id)
+
+    @server.tool(
+        name="get_quality_trends",
+        title="Get Quality Trends",
+        description="Compute pass rates, durations, layer rates, and top failure fingerprints.",
+        annotations=read_only_ann,
+    )
+    async def get_quality_trends_tool(limit: int = 20) -> dict[str, Any]:
+        return await _run_sync(service.get_quality_trends, limit=limit)
+
+    @server.tool(
+        name="open_report",
+        title="Open Run Report",
+        description=(
+            "Render a deterministic Markdown, text, or JSON report for a stored run "
+            "(optionally writing within workspace when execution profile permits)."
+        ),
+        annotations=read_only_ann,
+    )
+    async def open_report_tool(
+        run_id: str | None = None,
+        report_format: str = "markdown",
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.open_report,
+            run_id=run_id,
+            report_format=report_format,
+            output_path=output_path,
+        )
+
+    # ------------------------------------------------------------------
+    # MCP Resources
+    # ------------------------------------------------------------------
+
+    @server.resource(
+        "qamesh://config",
+        name="qamesh_config",
+        title="QAMesh Configuration (Redacted)",
+        description="Validated QAMesh workspace configuration with secrets redacted.",
+        mime_type="application/json",
+    )
+    async def config_resource() -> str:
+        try:
+            return await anyio.to_thread.run_sync(service.read_config_resource)
+        except _EXPECTED_ERRORS as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
+
+    @server.resource(
+        "qamesh://engines",
+        name="qamesh_engines",
+        title="Registered QAMesh Engines",
+        description="Metadata, capabilities, and dependency readiness for QAMesh engines.",
+        mime_type="application/json",
+    )
+    async def engines_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_engines_resource)
+
+    @server.resource(
+        "qamesh://runs/latest",
+        name="qamesh_latest_run",
+        title="Latest QAMesh Run",
+        description="Most recent persisted run report from SQLite.",
+        mime_type="application/json",
+    )
+    async def latest_run_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_latest_run_resource)
+
+    @server.resource(
+        "qamesh://runs/{run_id}",
+        name="qamesh_run_by_id",
+        title="QAMesh Run Details",
+        description="Persisted RunRecord, layer breakdown, clusters, and trace spans for run_id.",
+        mime_type="application/json",
+    )
+    async def run_by_id_resource(run_id: str) -> str:
+        try:
+            return await anyio.to_thread.run_sync(
+                functools.partial(service.read_run_resource, run_id)
+            )
+        except _EXPECTED_ERRORS as exc:
+            raise ResourceNotFoundError(str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # MCP Prompts
+    # ------------------------------------------------------------------
+
+    @server.prompt(
+        name="investigate-failure",
+        title="Investigate QAMesh Failure",
+        description="Step-by-step evidence-backed root cause analysis prompt for a test failure.",
+    )
+    def investigate_failure_prompt(
+        run_id: str = "",
+        fingerprint: str = "",
+    ) -> str:
+        target_clause = []
+        if run_id:
+            target_clause.append(f"run_id='{run_id}'")
+        if fingerprint:
+            target_clause.append(f"fingerprint='{fingerprint}'")
+        scope = ", ".join(target_clause) or "the most recent failure"
+        return (
+            f"Investigate {scope} using QAMesh MCP tools:\n"
+            "1. Call `inspect_failure` and `correlate_evidence` to gather confirmed execution "
+            "facts.\n"
+            "2. Call `cluster_failures` to see if this `error_fingerprint` recurs across runs.\n"
+            "3. Present two distinct sections in your analysis:\n"
+            "   - **Confirmed Facts:** exact status, traceparent, HTTP status/console/stack "
+            "trace, and `evidence_paths` observed from stored artifacts.\n"
+            "   - **Hypotheses & Next Verification:** candidate root causes clearly labeled as "
+            "hypotheses, plus the exact deterministic `run_test` / `run_suite` command to "
+            "re-verify.\n"
+            "Never assume or report a pass without an executed SQLite run record."
+        )
+
+    @server.prompt(
+        name="plan-regression-run",
+        title="Plan Regression Run",
+        description="Structured workflow to discover routes and build a deterministic test plan.",
+    )
+    def plan_regression_run_prompt(
+        goal: str = "Verify critical Web and API user journeys",
+        layers: str = "web,api",
+    ) -> str:
+        return (
+            f"Plan a deterministic QAMesh regression run for goal: '{goal}' (layers: {layers}).\n"
+            "1. Call `inspect_project` and `list_engines` to verify configured engines and "
+            "tools.\n"
+            "2. Call `discover_routes` across target layers to enumerate static endpoints and "
+            "pages.\n"
+            "3. Call `create_test_plan` to generate the minimal deterministic execution plan.\n"
+            "4. Present the plan (engines, filters, rationale, CLI commands) and execute via "
+            "`run_suite` only if the active permission profile permits execution."
+        )
+
+    @server.prompt(
+        name="release-readiness-summary",
+        title="Release Readiness Summary",
+        description="Evidence-based quality readiness assessment from persisted runs and trends.",
+    )
+    def release_readiness_summary_prompt(
+        run_id: str = "",
+        window: int = 10,
+    ) -> str:
+        target = f"run_id='{run_id}'" if run_id else "the latest run"
+        return (
+            f"Evaluate release readiness around {target} across the last {window} runs:\n"
+            f"1. Call `get_run_summary` and `get_quality_trends` (limit={window}).\n"
+            "2. Call `cluster_failures` to inspect unresolved error fingerprints.\n"
+            "3. Report pass rate, per-layer stability, blocking failures with confirmed evidence "
+            "paths, and an explicit GO / NO-GO recommendation grounded strictly in stored facts."
+        )
+
+    return server
+
+
+def run_mcp_server(
+    *,
+    transport: Literal["stdio", "streamable-http"] = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    config_path: Path | None = None,
+    root_dir: Path | None = None,
+    permission_profile: PermissionProfile | None = None,
+    debug: bool = False,
+) -> None:
+    """Create and run the QAMesh MCP server over stdio or streamable-http."""
+    server = create_mcp_server(
+        config_path=config_path,
+        root_dir=root_dir,
+        permission_profile=permission_profile,
+        debug=debug,
+    )
+    if transport == "streamable-http":
+        server.run(transport="streamable-http", host=host, port=port)
+    else:
+        server.run(transport="stdio")

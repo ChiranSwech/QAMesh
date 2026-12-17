@@ -8,6 +8,7 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     EventCallback,
     ExecutionRequest,
+    SessionLock,
 )
 from qamesh.core.contracts.notifier import (
     NotificationPayload,
@@ -26,4 +27,5 @@ __all__ = [
     "NotificationPayload",
     "NotifierMetadata",
     "NotifierPlugin",
+    "SessionLock",
 ]

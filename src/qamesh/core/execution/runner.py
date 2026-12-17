@@ -22,7 +22,9 @@ from qamesh.core.events.schema_v1 import (
     RunStatus,
     new_trace_id,
 )
+from qamesh.core.events.trace import is_valid_trace_id
 from qamesh.core.execution.context import new_run_id, prepare_artifacts_dir
+from qamesh.core.execution.locks import SessionLockManager
 from qamesh.core.plugins.registry import PluginRegistry
 from qamesh.core.storage.base import RunStore
 
@@ -41,10 +43,12 @@ class ExecutionRunner:
         config: QAMeshConfig,
         registry: PluginRegistry,
         store: RunStore,
+        session_locks: SessionLockManager | None = None,
     ) -> None:
         self._config = config
         self._registry = registry
         self._store = store
+        self._session_locks = session_locks or SessionLockManager()
 
     def resolve_engines(
         self,
@@ -54,13 +58,15 @@ class ExecutionRunner:
         """Resolve and validate the ordered list of EngineAdapters to execute."""
         if requested:
             target_names = list(requested)
+        elif self._config.engines:
+            target_names = [name for name, cfg in self._config.engines.items() if cfg.enabled]
         else:
             registered = [meta.name for meta in self._registry.list_engines()]
-            target_names = [
-                name
-                for name in registered
-                if (cfg := self._config.engines.get(name)) is None or cfg.enabled
-            ]
+            available = ", ".join(registered) or "(none)"
+            raise ExecutionRunnerError(
+                "No engines specified and none configured in qamesh.yaml. "
+                f"Pass --engine <name> (available: {available}) or configure 'engines:'."
+            )
 
         if not target_names:
             raise ExecutionRunnerError("No enabled engines available for execution")
@@ -83,15 +89,20 @@ class ExecutionRunner:
         test_filters: Sequence[str] = (),
         timeout_seconds: float | None = None,
         engine_options_override: dict[str, dict[str, object]] | None = None,
+        trace_id: str | None = None,
     ) -> tuple[RunRecord, list[EventSchemaV1]]:
         """Execute selected engines, persist events, and notify configured plugins."""
+        if trace_id is not None and not is_valid_trace_id(trace_id):
+            raise ExecutionRunnerError(
+                f"Invalid W3C trace_id '{trace_id}': must be 32 non-zero lowercase hex chars"
+            )
         self._store.initialize()
         adapters = self.resolve_engines(
             engines,
             engine_options_override=engine_options_override,
         )
         run_id = new_run_id()
-        trace_id = new_trace_id()
+        resolved_trace_id = trace_id if trace_id is not None else new_trace_id()
         started_at = datetime.now(UTC)
         run_artifacts_dir = prepare_artifacts_dir(self._config.execution.artifacts_dir, run_id)
 
@@ -101,7 +112,7 @@ class ExecutionRunner:
             environment=self._config.environment,
             engines=[adapter.metadata.name for adapter in adapters],
             status=RunStatus.RUNNING,
-            trace_id=trace_id,
+            trace_id=resolved_trace_id,
             started_at=started_at,
         )
         self._store.create_run(initial_run)
@@ -128,15 +139,16 @@ class ExecutionRunner:
 
             context = EngineContext(
                 run_id=run_id,
-                trace_id=trace_id,
+                trace_id=resolved_trace_id,
                 project_name=self._config.project_name,
                 environment=self._config.environment,
                 artifacts_dir=engine_artifacts,
                 on_event=_on_event,
+                session_locks=self._session_locks,
             )
             request = ExecutionRequest(
                 run_id=run_id,
-                trace_id=trace_id,
+                trace_id=resolved_trace_id,
                 suite_name=suite_name,
                 test_filters=tuple(test_filters),
                 environment=self._config.environment,
@@ -160,7 +172,7 @@ class ExecutionRunner:
                 logger.exception("Engine '%s' raised an unhandled error", name)
                 crash_event = EventSchemaV1(
                     run_id=run_id,
-                    trace_id=trace_id,
+                    trace_id=resolved_trace_id,
                     engine_name=name,
                     layer=adapter.metadata.layer,
                     suite_name=suite_name,

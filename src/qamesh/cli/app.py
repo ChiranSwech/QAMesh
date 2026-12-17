@@ -2,26 +2,38 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import platform
+import shutil
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+import yaml
 
 from qamesh import __version__
 from qamesh.core.config import (
     ConfigError,
+    PermissionProfile,
     QAMeshConfig,
     find_config_file,
     load_config,
     redact_secrets,
 )
-from qamesh.core.events import RunStatus
+from qamesh.core.events import RunStatus, format_traceparent, is_valid_span_id, is_valid_trace_id
 from qamesh.core.execution import ExecutionRunner, ExecutionRunnerError
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
+from qamesh.core.reporting import (
+    build_run_report,
+    build_trace_report,
+    format_run_report_markdown,
+    format_run_report_text,
+    format_trace_report_text,
+)
 from qamesh.core.storage import SQLiteStore, StorageError
 
 app = typer.Typer(
@@ -31,9 +43,21 @@ app = typer.Typer(
     add_completion=False,
 )
 engines_app = typer.Typer(help="Discover and inspect registered QAMesh engine adapters.")
-runs_app = typer.Typer(help="Inspect persisted test runs and execution events.")
+runs_app = typer.Typer(help="Inspect persisted test runs, reports, and cross-layer traces.")
+mcp_app = typer.Typer(
+    help="Serve the QAMesh MCP control plane for IDE AI assistants.",
+    no_args_is_help=True,
+)
+report_app = typer.Typer(
+    help="Serve the interactive web dashboard or export a static report bundle.",
+    no_args_is_help=True,
+)
 app.add_typer(engines_app, name="engines")
 app.add_typer(runs_app, name="runs")
+app.add_typer(mcp_app, name="mcp")
+app.add_typer(report_app, name="report")
+
+_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json"})
 
 
 def _print_json(payload: Any) -> None:
@@ -48,6 +72,58 @@ def _load_runtime(
     registry = build_default_registry(load_entrypoints=True)
     store = SQLiteStore(cfg.storage.sqlite_path)
     return cfg, registry, store
+
+
+def _optional_dependency_status() -> dict[str, bool]:
+    return {
+        "httpx": importlib.util.find_spec("httpx") is not None,
+        "pytest": importlib.util.find_spec("pytest") is not None,
+        "playwright": importlib.util.find_spec("playwright") is not None,
+        "mcp": importlib.util.find_spec("mcp") is not None,
+        "npx": shutil.which("npx") is not None,
+    }
+
+
+def _parse_engine_options(
+    option_args: list[str] | None,
+    scenario: str | None,
+) -> dict[str, dict[str, object]] | None:
+    overrides: dict[str, dict[str, object]] = {}
+    if scenario is not None:
+        overrides.setdefault("dummy", {})["scenario"] = scenario
+
+    for expr in option_args or []:
+        if "=" not in expr:
+            raise ValueError(f"Invalid --option '{expr}'. Expected format: engine.key=value")
+        lhs, _, raw_val = expr.partition("=")
+        if "." not in lhs:
+            raise ValueError(f"Invalid --option '{expr}'. Expected format: engine.key=value")
+        engine_name, _, key = lhs.partition(".")
+        if not engine_name or not key:
+            raise ValueError(f"Invalid --option '{expr}'. Expected format: engine.key=value")
+        try:
+            parsed_val: object = yaml.safe_load(raw_val)
+        except yaml.YAMLError:
+            parsed_val = raw_val
+        overrides.setdefault(engine_name, {})[key] = parsed_val
+
+    return overrides or None
+
+
+def _render_report(
+    *,
+    report_format: str,
+    run_report: Any,
+) -> str:
+    fmt = report_format.lower()
+    if fmt not in _REPORT_FORMATS:
+        allowed = ", ".join(sorted(_REPORT_FORMATS))
+        raise ValueError(f"Unsupported report format '{report_format}'. Choose from: {allowed}")
+    if fmt == "json":
+        return json.dumps(run_report.model_dump(mode="json"), indent=2, default=str)
+    if fmt == "markdown":
+        return format_run_report_markdown(run_report)
+    return format_run_report_text(run_report)
 
 
 @app.command()
@@ -68,11 +144,13 @@ def doctor(
     ] = False,
 ) -> None:
     """Check Python environment, configuration validity, SQLite store, and engines."""
+    optional_deps = _optional_dependency_status()
     checks: dict[str, Any] = {
         "qamesh_version": __version__,
         "python_version": platform.python_version(),
         "platform": platform.platform(),
         "config_file": str(find_config_file()) if config is None else str(config),
+        "optional_dependencies": optional_deps,
     }
 
     healthy = True
@@ -97,6 +175,10 @@ def doctor(
         typer.echo(f"  qamesh:  {checks['qamesh_version']}")
         typer.echo(f"  python:  {checks['python_version']}")
         typer.echo(f"  config:  {checks['config_file']}")
+        deps_str = " ".join(
+            f"{name}={'ok' if avail else 'missing'}" for name, avail in optional_deps.items()
+        )
+        typer.echo(f"  extras:  {deps_str}")
         if healthy:
             typer.echo(f"  sqlite:  {checks['sqlite_path']}")
             engines = ", ".join(checks["registered_engines"]) or "(none)"
@@ -182,7 +264,30 @@ def run(
     ] = None,
     scenario: Annotated[
         str | None,
-        typer.Option("--scenario", help="Scenario override passed to dummy/supported engines."),
+        typer.Option("--scenario", help="Scenario override passed to dummy engine."),
+    ] = None,
+    option: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--option",
+            "-o",
+            help="Engine option override in engine.key=value form (repeatable).",
+        ),
+    ] = None,
+    trace_id: Annotated[
+        str | None,
+        typer.Option("--trace-id", help="Optional 32-hex W3C trace ID to correlate runs."),
+    ] = None,
+    report_format: Annotated[
+        str,
+        typer.Option(
+            "--report-format",
+            help="Report format when saving --report-out (text|markdown|json).",
+        ),
+    ] = "text",
+    report_out: Annotated[
+        Path | None,
+        typer.Option("--report-out", help="Write deterministic run report to file."),
     ] = None,
     config: Annotated[
         Path | None,
@@ -196,17 +301,19 @@ def run(
     """Execute one or more registered engines and persist events to SQLite."""
     store: SQLiteStore | None = None
     try:
+        overrides = _parse_engine_options(option, scenario)
+        if report_format.lower() not in _REPORT_FORMATS:
+            allowed = ", ".join(sorted(_REPORT_FORMATS))
+            raise ValueError(f"Unsupported report format '{report_format}'. Choose from: {allowed}")
         cfg, registry, store = _load_runtime(config)
         runner = ExecutionRunner(config=cfg, registry=registry, store=store)
-        overrides: dict[str, dict[str, object]] | None = None
-        if scenario is not None:
-            overrides = {"dummy": {"scenario": scenario}}
 
         run_record, events = runner.run(
             engines=engine,
             suite_name=suite,
             test_filters=tuple(filter_expr or ()),
             engine_options_override=overrides,
+            trace_id=trace_id,
         )
     except (
         ConfigError,
@@ -224,6 +331,12 @@ def run(
         if store is not None:
             store.close()
 
+    run_report = build_run_report(run_record, events)
+    if report_out is not None:
+        report_out.parent.mkdir(parents=True, exist_ok=True)
+        rendered = _render_report(report_format=report_format, run_report=run_report)
+        report_out.write_text(rendered, encoding="utf-8")
+
     if json_output:
         _print_json(
             {
@@ -232,18 +345,7 @@ def run(
             }
         )
     else:
-        typer.echo(
-            f"Run {run_record.run_id} [{run_record.status.value.upper()}] "
-            f"trace={run_record.trace_id} "
-            f"(total={run_record.total_events}, passed={run_record.passed_events}, "
-            f"failed={run_record.failed_events}, skipped={run_record.skipped_events}, "
-            f"error={run_record.error_events}, duration={run_record.duration_ms}ms)"
-        )
-        for ev in events:
-            typer.echo(
-                f"  - [{ev.status.value}] {ev.engine_name}/{ev.suite_name}::{ev.test_case} "
-                f"({ev.duration_ms}ms)"
-            )
+        typer.echo(format_run_report_text(run_report))
 
     if run_record.status == RunStatus.FAILED:
         raise typer.Exit(code=1)
@@ -291,7 +393,7 @@ def list_runs_cmd(
     for r in runs:
         engines = ",".join(r.engines)
         typer.echo(
-            f"{r.run_id}  {r.status.value:<8}  engines={engines}  "
+            f"{r.run_id}  {r.status.value:<8}  engines={engines}  trace={r.trace_id[:12]}  "
             f"total={r.total_events} passed={r.passed_events} failed={r.failed_events} "
             f"started={r.started_at.isoformat()}"
         )
@@ -347,12 +449,318 @@ def show_run_cmd(
     )
     typer.echo("Events:")
     for ev in events:
+        raw_tp = ev.metadata.get("traceparent")
+        if isinstance(raw_tp, str) and raw_tp:
+            tp = raw_tp
+        elif is_valid_trace_id(ev.trace_id) and is_valid_span_id(ev.span_id):
+            tp = format_traceparent(ev.trace_id, ev.span_id)
+        else:
+            tp = f"00-{ev.trace_id}-{ev.span_id}-01"
+
         typer.echo(
-            f"  * {ev.event_id[:10]} [{ev.status.value}] {ev.engine_name}/{ev.test_case} "
-            f"span={ev.span_id} duration={ev.duration_ms}ms evidence={len(ev.evidence)}"
+            f"  * {ev.event_id[:10]} [{ev.status.value}] {ev.layer.value}/{ev.engine_name}/"
+            f"{ev.test_case} span={ev.span_id} duration={ev.duration_ms}ms "
+            f"evidence={len(ev.evidence)}"
         )
+        typer.echo(f"      traceparent={tp}")
+        for ref in ev.evidence:
+            digest = f" sha256={ref.sha256[:12]}" if ref.sha256 else ""
+            typer.echo(f"      evidence[{ref.kind.value}]: {ref.path}{digest}")
         if ev.error:
-            typer.echo(f"      error={ev.error.error_type}: {ev.error.message}")
+            fp = f" fingerprint={ev.error_fingerprint}" if ev.error_fingerprint else ""
+            typer.echo(f"      error={ev.error.error_type}: {ev.error.message}{fp}")
+
+
+@runs_app.command("report")
+def report_run_cmd(
+    run_id: Annotated[str, typer.Argument(help="Run ID to generate a report for.")],
+    report_format: Annotated[
+        str,
+        typer.Option("--format", "-f", help="Report format: text, markdown, or json."),
+    ] = "text",
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional path to write the rendered report."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Shortcut for --format json."),
+    ] = False,
+) -> None:
+    """Generate a deterministic report with layer summaries, failure clusters, and trace spans."""
+    store: SQLiteStore | None = None
+    try:
+        fmt = "json" if json_output else report_format.lower()
+        if fmt not in _REPORT_FORMATS:
+            allowed = ", ".join(sorted(_REPORT_FORMATS))
+            raise ValueError(f"Unsupported report format '{fmt}'. Choose from: {allowed}")
+        cfg = load_config(config_path=config)
+        store = SQLiteStore(cfg.storage.sqlite_path)
+        store.initialize()
+        run_record = store.get_run(run_id)
+        if run_record is None:
+            typer.echo(f"Run '{run_id}' not found.", err=True)
+            raise typer.Exit(code=2)
+        events = store.list_events(run_id)
+    except (ConfigError, StorageError, ValueError) as exc:
+        typer.echo(f"Failed to generate report for '{run_id}': {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    run_report = build_run_report(run_record, events)
+    rendered = _render_report(report_format=fmt, run_report=run_report)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+        if not json_output:
+            typer.echo(f"Report written to {output}")
+            return
+    typer.echo(rendered)
+
+
+@runs_app.command("trace")
+def trace_runs_cmd(
+    trace_id: Annotated[str, typer.Argument(help="32-character W3C trace ID to inspect.")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit cross-layer trace report as JSON."),
+    ] = False,
+) -> None:
+    """Correlate runs and events across layers sharing a W3C trace_id."""
+    store: SQLiteStore | None = None
+    try:
+        if not is_valid_trace_id(trace_id):
+            raise ValueError(
+                f"Invalid W3C trace_id '{trace_id}': expected 32 lowercase non-zero hex chars"
+            )
+        cfg = load_config(config_path=config)
+        store = SQLiteStore(cfg.storage.sqlite_path)
+        store.initialize()
+        runs = store.list_runs_by_trace(trace_id)
+        events = store.list_events_by_trace(trace_id)
+        if not runs and not events:
+            typer.echo(f"No runs or events found for trace '{trace_id}'.", err=True)
+            raise typer.Exit(code=2)
+    except (ConfigError, StorageError, ValueError) as exc:
+        typer.echo(f"Failed to trace '{trace_id}': {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    report = build_trace_report(trace_id, runs, events)
+    if json_output:
+        _print_json(report.model_dump(mode="json"))
+    else:
+        typer.echo(format_trace_report_text(report))
+
+
+@mcp_app.command("serve")
+def mcp_serve_cmd(
+    transport: Annotated[
+        str,
+        typer.Option("--transport", "-t", help="MCP transport: stdio or streamable-http."),
+    ] = "stdio",
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="Bind host for streamable-http transport."),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", min=1, max=65535, help="Port for streamable-http transport."),
+    ] = None,
+    profile: Annotated[
+        str | None,
+        typer.Option(
+            "--profile",
+            help="Permission profile override: read_only, execute, or author.",
+        ),
+    ] = None,
+    root: Annotated[
+        Path | None,
+        typer.Option("--root", help="Workspace root directory for static discovery."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Enable verbose MCP server logging on stderr."),
+    ] = False,
+) -> None:
+    """Start the QAMesh MCP Server over stdio or streamable-http."""
+    try:
+        resolved_transport = transport.lower()
+        if resolved_transport not in {"stdio", "streamable-http"}:
+            raise ValueError(
+                f"Unsupported MCP transport '{transport}'. Choose 'stdio' or 'streamable-http'."
+            )
+
+        cfg = load_config(config_path=config)
+        configure_logging(
+            level="DEBUG" if debug else cfg.logging.level,
+            json_format=cfg.logging.json_format,
+        )
+        resolved_profile = PermissionProfile(profile) if profile is not None else None
+        resolved_host = host or cfg.mcp.host
+        resolved_port = port if port is not None else cfg.mcp.port
+
+        from qamesh.mcp.server import run_mcp_server
+
+        if resolved_transport == "streamable-http":
+            typer.echo(
+                f"Starting QAMesh MCP server (streamable-http) at "
+                f"http://{resolved_host}:{resolved_port}/mcp",
+                err=True,
+            )
+            run_mcp_server(
+                transport="streamable-http",
+                host=resolved_host,
+                port=resolved_port,
+                config_path=config,
+                root_dir=root,
+                permission_profile=resolved_profile,
+                debug=debug,
+            )
+        else:
+            run_mcp_server(
+                transport="stdio",
+                config_path=config,
+                root_dir=root,
+                permission_profile=resolved_profile,
+                debug=debug,
+            )
+    except (ConfigError, RuntimeError, ValueError) as exc:
+        typer.echo(f"Failed to start QAMesh MCP server: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+@report_app.command("serve")
+def report_serve_cmd(
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind address for the dashboard HTTP server."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=0, max=65535, help="Port for the dashboard HTTP server."),
+    ] = 8780,
+    assets_dir: Annotated[
+        Path | None,
+        typer.Option("--assets-dir", help="Optional path to compiled dashboard/dist assets."),
+    ] = None,
+    open_browser: Annotated[
+        bool,
+        typer.Option("--open/--no-open", help="Open the dashboard URL in the default browser."),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+) -> None:
+    """Serve the interactive QAMesh dashboard and telemetry REST API."""
+    from qamesh.dashboard import create_dashboard_server
+
+    server = None
+    try:
+        cfg = load_config(config_path=config)
+        configure_logging(level=cfg.logging.level, json_format=cfg.logging.json_format)
+        root_dir = config.resolve().parent if config is not None else Path.cwd()
+        server = create_dashboard_server(
+            cfg,
+            host=host,
+            port=port,
+            assets_dir=assets_dir,
+            root_dir=root_dir,
+        )
+        typer.echo(f"QAMesh Dashboard serving at {server.url}")
+        if server.assets_dir is not None:
+            typer.echo(f"  Assets: {server.assets_dir}")
+        else:
+            typer.echo("  Assets: API-only fallback (run `pnpm --dir dashboard build` for full UI)")
+        if open_browser:
+            webbrowser.open(server.url)
+        server.serve_forever()
+    except KeyboardInterrupt:
+        typer.echo("\nShutting down QAMesh dashboard server.")
+    except (ConfigError, PluginRegistryError, StorageError, OSError) as exc:
+        typer.echo(f"Failed to start dashboard server: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if server is not None:
+            server.close()
+
+
+@report_app.command("export")
+def report_export_cmd(
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Destination directory for static report bundle."),
+    ] = Path(".qamesh/report-bundle"),
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", min=1, max=500, help="Maximum recent runs to export."),
+    ] = 50,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Export only a specific run ID and its trace."),
+    ] = None,
+    assets_dir: Annotated[
+        Path | None,
+        typer.Option("--assets-dir", help="Optional path to compiled dashboard/dist assets."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit export summary as JSON."),
+    ] = False,
+) -> None:
+    """Export a self-contained static HTML + JSON + evidence dashboard bundle."""
+    from qamesh.dashboard import export_static_bundle
+
+    store: SQLiteStore | None = None
+    try:
+        cfg, registry, store = _load_runtime(config)
+        root_dir = config.resolve().parent if config is not None else Path.cwd()
+        summary = export_static_bundle(
+            cfg,
+            store,
+            registry,
+            output_dir=out,
+            assets_dir=assets_dir,
+            limit=limit,
+            run_id=run_id,
+            root_dir=root_dir,
+        )
+    except (ConfigError, PluginRegistryError, StorageError, ValueError) as exc:
+        typer.echo(f"Failed to export static report bundle: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    if json_output:
+        _print_json(summary)
+    else:
+        typer.echo(f"Exported static report bundle to {summary['output_dir']}")
+        typer.echo(
+            f"  runs={summary['runs_exported']} traces={summary['traces_exported']} "
+            f"artifacts={summary['artifacts_copied']} ui_bundled={summary['assets_bundled']}"
+        )
 
 
 def main() -> None:

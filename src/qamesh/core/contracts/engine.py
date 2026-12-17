@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -13,6 +14,27 @@ from pydantic import BaseModel, ConfigDict, Field
 from qamesh.core.events.schema_v1 import EventSchemaV1, LayerType, RunStatus
 
 EventCallback = Callable[[EventSchemaV1], None]
+
+
+@runtime_checkable
+class SessionLock(Protocol):
+    """Advisory session ownership contract for browser and device resources."""
+
+    def acquire(self, resource_id: str, owner_id: str) -> None:
+        """Acquire exclusive ownership of a named resource."""
+        ...
+
+    def release(self, resource_id: str, owner_id: str) -> None:
+        """Release ownership held by owner_id."""
+        ...
+
+    def current_owner(self, resource_id: str) -> str | None:
+        """Return the active owner ID if the resource is locked."""
+        ...
+
+    def hold(self, resource_id: str, owner_id: str) -> AbstractContextManager[None]:
+        """Context manager guaranteeing acquisition and release of the lock."""
+        ...
 
 
 class EngineCapability(StrEnum):
@@ -66,6 +88,7 @@ class EngineContext:
     environment: str
     artifacts_dir: Path
     on_event: EventCallback | None = None
+    session_locks: SessionLock | None = None
     shared_state: dict[str, Any] = field(default_factory=dict[str, Any])
 
     def emit(self, event: EventSchemaV1) -> None:

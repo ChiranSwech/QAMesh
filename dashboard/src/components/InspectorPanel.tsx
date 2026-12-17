@@ -1,0 +1,187 @@
+import { Download, FileCode, GitBranch, Image, ShieldAlert } from "lucide-react";
+import type { EventSchemaV1, EvidenceExcerpt, TraceDetailPayload } from "../api/types";
+import { formatDuration } from "../utils/chartData";
+
+interface InspectorPanelProps {
+  event: EventSchemaV1 | null;
+  traceDetail: TraceDetailPayload | null;
+  evidenceExcerpts: Record<string, EvidenceExcerpt>;
+  evidenceUrls: Record<string, string>;
+  onSelectSpanEvent: (runId: string, eventId: string) => void;
+}
+
+export function InspectorPanel({
+  event,
+  traceDetail,
+  evidenceExcerpts,
+  evidenceUrls,
+  onSelectSpanEvent,
+}: InspectorPanelProps) {
+  if (!event && !traceDetail) {
+    return (
+      <aside className="panel inspector-panel">
+        <h3>Evidence & Trace Inspector</h3>
+        <p className="muted">
+          Select any run event or trace span to inspect screenshots, Playwright trace archives,
+          redacted network payloads, and W3C traceparent correlation.
+        </p>
+      </aside>
+    );
+  }
+
+  const traceparent =
+    event && typeof event.metadata.traceparent === "string"
+      ? event.metadata.traceparent
+      : event
+        ? `00-${event.trace_id}-${event.span_id}-01`
+        : null;
+
+  const correlatedTraceparents =
+    event && Array.isArray(event.metadata.correlated_traceparents)
+      ? (event.metadata.correlated_traceparents as string[])
+      : [];
+
+  return (
+    <aside className="panel inspector-panel">
+      <h3>Evidence & Trace Inspector</h3>
+
+      {event && (
+        <div className="inspector-section">
+          <div className="inspector-title">
+            <span className={`badge badge-${event.status}`}>{event.status}</span>
+            <span className="strong">{event.test_case}</span>
+          </div>
+          <dl className="facts-grid">
+            <dt>Layer / Engine</dt>
+            <dd className="mono">
+              {event.layer} / {event.engine_name}
+            </dd>
+            <dt>Suite</dt>
+            <dd className="mono">{event.suite_name}</dd>
+            <dt>Duration</dt>
+            <dd className="mono">{formatDuration(event.duration_ms)}</dd>
+            <dt>traceparent</dt>
+            <dd className="mono wrap-break">{traceparent}</dd>
+            {event.parent_span_id && (
+              <>
+                <dt>Parent Span</dt>
+                <dd className="mono">{event.parent_span_id}</dd>
+              </>
+            )}
+            {event.error_fingerprint && (
+              <>
+                <dt>Fingerprint</dt>
+                <dd className="mono rose">{event.error_fingerprint}</dd>
+              </>
+            )}
+          </dl>
+
+          {correlatedTraceparents.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">Backend Echoed traceparents</div>
+              {correlatedTraceparents.map((tp) => (
+                <div className="mono small" key={tp}>
+                  {tp}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {event.error && (
+            <div className="error-box">
+              <div className="error-head">
+                <ShieldAlert size={15} /> {event.error.error_type}: {event.error.message}
+              </div>
+              {event.error.stack_trace && (
+                <pre className="code-block">{event.error.stack_trace}</pre>
+              )}
+            </div>
+          )}
+
+          {Object.keys(event.metrics).length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">Metrics</div>
+              <div className="metrics-pills">
+                {Object.entries(event.metrics).map(([k, v]) => (
+                  <span className="pill mono" key={k}>
+                    {k}: {v}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="subbox">
+            <div className="subbox-title">Artifacts & Evidence ({event.evidence.length})</div>
+            {event.evidence.length === 0 ? (
+              <p className="muted small">No artifacts attached to this event.</p>
+            ) : (
+              <div className="evidence-list">
+                {event.evidence.map((ref) => {
+                  const url = evidenceUrls[ref.evidence_id] ?? `/api/evidence/${ref.evidence_id}`;
+                  const excerpt = evidenceExcerpts[ref.evidence_id];
+                  const isImage =
+                    ref.kind === "screenshot" || ref.media_type.startsWith("image/");
+                  return (
+                    <div className="evidence-card" key={ref.evidence_id}>
+                      <div className="evidence-head">
+                        <span className="mono badge badge-neutral">
+                          {isImage ? <Image size={12} /> : <FileCode size={12} />} {ref.kind}
+                        </span>
+                        <a className="download-link" href={url} download>
+                          <Download size={13} /> Open / Download
+                        </a>
+                      </div>
+                      <div className="muted mono small wrap-break">{ref.path}</div>
+                      {ref.sha256 && (
+                        <div className="muted mono small">sha256: {ref.sha256.slice(0, 16)}...</div>
+                      )}
+                      {isImage && (
+                        <div className="shot-preview">
+                          <img src={url} alt={ref.description ?? ref.path} loading="lazy" />
+                        </div>
+                      )}
+                      {excerpt?.excerpt && <pre className="code-block">{excerpt.excerpt}</pre>}
+                      {ref.kind === "trace" && (
+                        <div className="muted small">
+                          Inspect locally via <code>npx playwright show-trace {ref.path}</code>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {traceDetail && (
+        <div className="inspector-section">
+          <div className="subbox-title">
+            <GitBranch size={14} /> Cross-Layer Trace Correlation (
+            {traceDetail.trace_report.trace_id.slice(0, 12)}...)
+          </div>
+          <div className="muted small">
+            Layers:{" "}
+            {traceDetail.correlated.layers_present.map((l) => l.toUpperCase()).join(", ") || "none"}
+          </div>
+          <div className="trace-spans-list">
+            {traceDetail.trace_report.spans.map((span) => (
+              <button
+                key={span.event_id}
+                className={`trace-span-btn ${event?.event_id === span.event_id ? "active" : ""}`}
+                onClick={() => onSelectSpanEvent(span.run_id, span.event_id)}
+              >
+                <span className={`badge badge-${span.status}`}>{span.status}</span>
+                <span className="mono">{span.layer}</span>
+                <span className="span-name">{span.test_case}</span>
+                <span className="mono muted">{formatDuration(span.duration_ms)}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

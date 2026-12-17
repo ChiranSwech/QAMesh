@@ -14,9 +14,22 @@ from qamesh.core.events.schema_v1 import (
     new_span_id,
     new_trace_id,
 )
+from qamesh.core.events.trace import (
+    TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+    TraceContext,
+    extract_traceparent,
+    format_traceparent,
+    inject_traceparent_headers,
+    is_valid_span_id,
+    is_valid_trace_id,
+    parse_traceparent,
+)
 
 __all__ = [
     "EVENT_SCHEMA_VERSION",
+    "TRACEPARENT_HEADER",
+    "TRACESTATE_HEADER",
     "EventSchemaV1",
     "EventStatus",
     "EvidenceKind",
@@ -25,7 +38,14 @@ __all__ = [
     "LayerType",
     "RunRecord",
     "RunStatus",
+    "TraceContext",
     "compute_error_fingerprint",
+    "extract_traceparent",
+    "format_traceparent",
+    "inject_traceparent_headers",
+    "is_valid_span_id",
+    "is_valid_trace_id",
     "new_span_id",
     "new_trace_id",
+    "parse_traceparent",
 ]

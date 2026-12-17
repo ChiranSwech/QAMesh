@@ -42,6 +42,10 @@ engines:
     doctor_data = json.loads(doctor_res.stdout)
     assert doctor_data["status"] == "ok"
     assert "dummy" in doctor_data["registered_engines"]
+    assert "api" in doctor_data["registered_engines"]
+    assert "playwright" in doctor_data["registered_engines"]
+    assert "optional_dependencies" in doctor_data
+    assert "mcp" in doctor_data["optional_dependencies"]
 
     validate_res = runner.invoke(app, ["validate-config", "--config", str(cfg_path), "--json"])
     assert validate_res.exit_code == 0
@@ -50,14 +54,38 @@ engines:
 
     engines_res = runner.invoke(app, ["engines", "list", "--json"])
     assert engines_res.exit_code == 0
-    assert any(item["name"] == "dummy" for item in json.loads(engines_res.stdout))
+    discovered_names = {item["name"] for item in json.loads(engines_res.stdout)}
+    assert {"dummy", "api", "playwright"}.issubset(discovered_names)
 
-    run_pass = runner.invoke(app, ["run", "--engine", "dummy", "--config", str(cfg_path), "--json"])
+    custom_trace_id = "11111111222222223333333344444444"
+    run_report_path = tmp_path / "run-report.md"
+    run_pass = runner.invoke(
+        app,
+        [
+            "run",
+            "--engine",
+            "dummy",
+            "--option",
+            "dummy.count=2",
+            "--trace-id",
+            custom_trace_id,
+            "--report-format",
+            "markdown",
+            "--report-out",
+            str(run_report_path),
+            "--config",
+            str(cfg_path),
+            "--json",
+        ],
+    )
     assert run_pass.exit_code == 0
     run_payload = json.loads(run_pass.stdout)
     run_id = run_payload["run"]["run_id"]
     assert run_payload["run"]["status"] == "passed"
-    assert len(run_payload["events"]) == 1
+    assert run_payload["run"]["trace_id"] == custom_trace_id
+    assert len(run_payload["events"]) == 2
+    assert run_report_path.is_file()
+    assert custom_trace_id in run_report_path.read_text(encoding="utf-8")
 
     run_mixed = runner.invoke(
         app,
@@ -77,4 +105,20 @@ engines:
     assert show_res.exit_code == 0
     shown = json.loads(show_res.stdout)
     assert shown["run"]["run_id"] == run_id
-    assert len(shown["events"]) == 1
+    assert len(shown["events"]) == 2
+
+    report_res = runner.invoke(
+        app,
+        ["runs", "report", run_id, "--config", str(cfg_path), "--json"],
+    )
+    assert report_res.exit_code == 0
+    assert json.loads(report_res.stdout)["run"]["run_id"] == run_id
+
+    trace_res = runner.invoke(
+        app,
+        ["runs", "trace", custom_trace_id, "--config", str(cfg_path), "--json"],
+    )
+    assert trace_res.exit_code == 0
+    trace_payload = json.loads(trace_res.stdout)
+    assert trace_payload["trace_id"] == custom_trace_id
+    assert trace_payload["total_events"] == 2

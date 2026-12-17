@@ -19,10 +19,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js (for Pyright)
+      - name: Set up Node.js (for Pyright and Dashboard build)
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "11.0.9"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -32,8 +37,18 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Sync dependencies
-        run: uv sync --python ${{ matrix.python-version }} --group dev
+      - name: Sync dependencies (core + web + api + mcp + dev)
+        run: uv sync --python ${{ matrix.python-version }} --all-extras --group dev
+
+      - name: Install Playwright headless Chromium
+        run: uv run playwright install --only-shell chromium
+
+      - name: Build & test optional React Dashboard (dashboard/)
+        run: |
+          pnpm --dir dashboard install --frozen-lockfile
+          pnpm --dir dashboard run typecheck
+          pnpm --dir dashboard run test
+          pnpm --dir dashboard run build
 
       - name: Lint with Ruff
         run: uv run ruff check .
@@ -47,9 +62,11 @@ jobs:
       - name: Run unit, integration, and contract tests
         run: uv run pytest
 
-      - name: Verify clean package installation and CLI smoke flow
+      - name: Verify clean core-only installation and CLI smoke flow
         run: |
           uv venv .clean-venv --python ${{ matrix.python-version }}
           uv pip install --python .clean-venv .
+          uv run --no-project --python .clean-venv qamesh doctor --json
           uv run --no-project --python .clean-venv qamesh engines list --json
           uv run --no-project --python .clean-venv qamesh run --engine dummy --json
+          uv run --no-project --python .clean-venv qamesh report export --out .clean-report --json

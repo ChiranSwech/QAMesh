@@ -1,0 +1,43 @@
+"""Deterministic execution reporting and cross-layer trace correlation."""
+
+from qamesh.core.reporting.reports import (
+    CorrelatedEvidence,
+    EvidenceExcerpt,
+    FailureCluster,
+    FailureInspection,
+    LayerSummary,
+    QualityTrends,
+    RunReport,
+    RunTrendPoint,
+    TraceReport,
+    TraceSpanSummary,
+    build_run_report,
+    build_trace_report,
+    compute_quality_trends,
+    correlate_trace_evidence,
+    format_run_report_markdown,
+    format_run_report_text,
+    format_trace_report_text,
+    inspect_failure_event,
+)
+
+__all__ = [
+    "CorrelatedEvidence",
+    "EvidenceExcerpt",
+    "FailureCluster",
+    "FailureInspection",
+    "LayerSummary",
+    "QualityTrends",
+    "RunReport",
+    "RunTrendPoint",
+    "TraceReport",
+    "TraceSpanSummary",
+    "build_run_report",
+    "build_trace_report",
+    "compute_quality_trends",
+    "correlate_trace_evidence",
+    "format_run_report_markdown",
+    "format_run_report_text",
+    "format_trace_report_text",
+    "inspect_failure_event",
+]

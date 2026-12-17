@@ -313,6 +313,87 @@ class SQLiteStore:
         except sqlite3.Error as exc:
             raise StorageError(f"Failed to list events for '{run_id}': {exc}") from exc
 
+        return self._hydrate_events(event_rows, evidence_rows)
+
+    def list_runs_by_trace(self, trace_id: str) -> list[RunRecord]:
+        """List all runs sharing a W3C trace_id ordered chronologically."""
+        try:
+            conn = self._connection()
+            rows = conn.execute(
+                """
+                SELECT DISTINCT r.*
+                FROM runs r
+                LEFT JOIN events e ON r.run_id = e.run_id
+                WHERE r.trace_id = ? OR e.trace_id = ?
+                ORDER BY r.started_at ASC
+                """,
+                (trace_id, trace_id),
+            ).fetchall()
+            return [self._row_to_run(row) for row in rows]
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to list runs for trace '{trace_id}': {exc}") from exc
+
+    def list_events_by_trace(self, trace_id: str) -> list[EventSchemaV1]:
+        """List all persisted events and attached evidence sharing a W3C trace_id."""
+        try:
+            conn = self._connection()
+            event_rows = conn.execute(
+                "SELECT * FROM events WHERE trace_id = ? ORDER BY started_at ASC",
+                (trace_id,),
+            ).fetchall()
+            evidence_rows = conn.execute(
+                """
+                SELECT ev.*
+                FROM evidence ev
+                INNER JOIN events e ON ev.event_id = e.event_id
+                WHERE e.trace_id = ?
+                """,
+                (trace_id,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to list events for trace '{trace_id}': {exc}") from exc
+
+        return self._hydrate_events(event_rows, evidence_rows)
+
+    def get_event(self, event_id: str) -> EventSchemaV1 | None:
+        """Fetch a single EventSchemaV1 and its evidence by event_id."""
+        try:
+            conn = self._connection()
+            event_row = conn.execute(
+                "SELECT * FROM events WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if event_row is None:
+                return None
+            evidence_rows = conn.execute(
+                "SELECT * FROM evidence WHERE event_id = ?",
+                (event_id,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to load event '{event_id}': {exc}") from exc
+
+        return self._row_to_event(
+            event_row,
+            [self._row_to_evidence(row) for row in evidence_rows],
+        )
+
+    def get_evidence(self, evidence_id: str) -> EvidenceRef | None:
+        """Fetch a single EvidenceRef by evidence_id."""
+        try:
+            conn = self._connection()
+            row = conn.execute(
+                "SELECT * FROM evidence WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+            return self._row_to_evidence(row) if row is not None else None
+        except sqlite3.Error as exc:
+            raise StorageError(f"Failed to load evidence '{evidence_id}': {exc}") from exc
+
+    def _hydrate_events(
+        self,
+        event_rows: list[sqlite3.Row],
+        evidence_rows: list[sqlite3.Row],
+    ) -> list[EventSchemaV1]:
         evidence_by_event: dict[str, list[EvidenceRef]] = {}
         for erow in evidence_rows:
             ev_id = str(erow["event_id"])

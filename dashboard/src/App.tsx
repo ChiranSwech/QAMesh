@@ -1,0 +1,175 @@
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, ShieldCheck, Terminal } from "lucide-react";
+import { dashboardClient, type DataSourceMode } from "./api/client";
+import type {
+  DashboardOverview,
+  EventSchemaV1,
+  RunDetailPayload,
+  TraceDetailPayload,
+} from "./api/types";
+import { InspectorPanel } from "./components/InspectorPanel";
+import { RunTimelineView } from "./components/RunTimelineView";
+import { TrendsView } from "./components/TrendsView";
+
+export function App() {
+  const [overview, setOverview] = useState<DashboardOverview | null>(null);
+  const [dataMode, setDataMode] = useState<DataSourceMode>("live");
+  const [selectedRun, setSelectedRun] = useState<RunDetailPayload | null>(null);
+  const [selectedEvent, setSelectedEvent] = useState<EventSchemaV1 | null>(null);
+  const [selectedTrace, setSelectedTrace] = useState<TraceDetailPayload | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await dashboardClient.loadOverview(50);
+      setOverview(res.data);
+      setDataMode(res.mode);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const openRun = useCallback(async (runId: string, focusEventId?: string) => {
+    setError(null);
+    try {
+      const detail = await dashboardClient.loadRunDetail(runId);
+      setSelectedRun(detail);
+      const target = focusEventId
+        ? detail.events.find((ev) => ev.event_id === focusEventId)
+        : detail.events.find((ev) => ev.status === "failed" || ev.status === "error") ??
+          detail.events[0];
+      setSelectedEvent(target ?? null);
+
+      try {
+        const trace = await dashboardClient.loadTraceDetail(detail.report.run.trace_id);
+        setSelectedTrace(trace);
+      } catch {
+        setSelectedTrace(null);
+      }
+      window.location.hash = `#/runs/${encodeURIComponent(runId)}`;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const openTrace = useCallback(
+    async (traceId: string) => {
+      setError(null);
+      try {
+        const trace = await dashboardClient.loadTraceDetail(traceId);
+        setSelectedTrace(trace);
+        const firstRun = trace.trace_report.runs[0];
+        if (firstRun) {
+          const detail = await dashboardClient.loadRunDetail(firstRun.run_id);
+          setSelectedRun(detail);
+          setSelectedEvent(detail.events[0] ?? null);
+        }
+        window.location.hash = `#/traces/${encodeURIComponent(traceId)}`;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    []
+  );
+
+  const backToTrends = useCallback(() => {
+    setSelectedRun(null);
+    setSelectedEvent(null);
+    setSelectedTrace(null);
+    window.location.hash = "#/";
+  }, []);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial]);
+
+  useEffect(() => {
+    if (!overview) {
+      return;
+    }
+    const hash = window.location.hash;
+    if (hash.startsWith("#/runs/")) {
+      const runId = decodeURIComponent(hash.slice("#/runs/".length));
+      if (runId && selectedRun?.report.run.run_id !== runId) {
+        void openRun(runId);
+      }
+    } else if (hash.startsWith("#/traces/")) {
+      const traceId = decodeURIComponent(hash.slice("#/traces/".length));
+      if (traceId && selectedTrace?.trace_report.trace_id !== traceId) {
+        void openTrace(traceId);
+      }
+    }
+  }, [overview, openRun, openTrace, selectedRun, selectedTrace]);
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <ShieldCheck size={22} className="brand-icon" />
+          <div>
+            <div className="brand-title">QAMesh Observability</div>
+            <div className="brand-sub">
+              {overview
+                ? `${overview.project_name} · ${overview.environment} · v${overview.qamesh_version}`
+                : "Unified Hybrid Quality Engineering"}
+            </div>
+          </div>
+        </div>
+        <div className="topbar-actions">
+          <span className={`pill mono ${dataMode === "static" ? "amber" : "emerald"}`}>
+            <Terminal size={12} /> {dataMode === "static" ? "STATIC EXPORT" : "LIVE SERVER"}
+          </span>
+          {dataMode === "live" && (
+            <button className="ghost-btn" onClick={() => void loadInitial()} disabled={loading}>
+              <RefreshCw size={14} /> Refresh
+            </button>
+          )}
+        </div>
+      </header>
+
+      {error && (
+        <div className="banner-error">
+          <strong>Error loading QAMesh data:</strong> {error}
+        </div>
+      )}
+
+      {loading && !overview ? (
+        <main className="main-single">
+          <div className="panel">Loading QAMesh runs and quality trends...</div>
+        </main>
+      ) : overview && selectedRun ? (
+        <main className="main-split">
+          <div className="main-primary">
+            <RunTimelineView
+              detail={selectedRun}
+              selectedEventId={selectedEvent?.event_id ?? null}
+              onSelectEvent={setSelectedEvent}
+              onSelectTrace={(tid) => void openTrace(tid)}
+              onBack={backToTrends}
+            />
+          </div>
+          <InspectorPanel
+            event={selectedEvent}
+            traceDetail={selectedTrace}
+            evidenceExcerpts={selectedRun.evidence_excerpts}
+            evidenceUrls={selectedRun.evidence_urls}
+            onSelectSpanEvent={(runId, eventId) => void openRun(runId, eventId)}
+          />
+        </main>
+      ) : overview ? (
+        <main className="main-single">
+          <TrendsView
+            overview={overview}
+            onSelectRun={(rid) => void openRun(rid)}
+            onSelectTrace={(tid) => void openTrace(tid)}
+          />
+        </main>
+      ) : null}
+    </div>
+  );
+}

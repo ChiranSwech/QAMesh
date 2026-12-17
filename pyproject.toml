@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qamesh"
-version = "0.0.1"
+version = "0.3.0"
 description = "AI-first hybrid quality engineering platform with a unified execution and evidence model."
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -40,6 +40,21 @@ dependencies = [
     "typer>=0.15.0,<1.0.0",
 ]
 
+[project.optional-dependencies]
+web = [
+    "playwright>=1.50.0,<2.0.0",
+]
+api = [
+    "httpx>=0.28.0,<1.0.0",
+    "pytest>=8.3.0,<10.0.0",
+]
+mcp = [
+    "mcp>=2.0.0,<3.0.0",
+]
+all = [
+    "qamesh[web,api,mcp]",
+]
+
 [project.scripts]
 qamesh = "qamesh.cli.app:main"
 
@@ -49,7 +64,9 @@ Repository = "https://github.com/ChiranSwech/QAMesh"
 Issues = "https://github.com/ChiranSwech/QAMesh/issues"
 
 [project.entry-points."qamesh.engines"]
+api = "qamesh.engines.api.adapter:ApiEnginePlugin"
 dummy = "qamesh.engines.dummy.adapter:DummyEnginePlugin"
+playwright = "qamesh.engines.playwright.adapter:PlaywrightEnginePlugin"
 
 [dependency-groups]
 dev = [

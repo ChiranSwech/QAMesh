@@ -1,0 +1,334 @@
+"""Dashboard payload builders and self-contained static bundle exporter."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+from qamesh import __version__
+from qamesh.core.config import QAMeshConfig, redact_secrets
+from qamesh.core.events import EventStatus
+from qamesh.core.plugins import PluginRegistry
+from qamesh.core.reporting import (
+    build_run_report,
+    build_trace_report,
+    compute_quality_trends,
+    correlate_trace_evidence,
+    inspect_failure_event,
+)
+from qamesh.core.reporting.reports import _read_evidence_excerpt
+from qamesh.core.storage import RunStore
+
+
+def _safe_filename(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_") or "artifact"
+
+
+def is_safe_evidence_path(
+    candidate: Path,
+    *,
+    artifacts_dir: Path,
+    root_dir: Path,
+) -> bool:
+    """Verify an evidence path resides inside the configured artifacts or workspace dir."""
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+
+    allowed = (artifacts_dir.resolve(), root_dir.resolve())
+    return any(resolved == base or base in resolved.parents for base in allowed)
+
+
+def resolve_dashboard_assets_dir(explicit_dir: Path | None = None) -> Path | None:
+    """Locate compiled Vite dashboard assets if available."""
+    candidates: list[Path] = []
+    if explicit_dir is not None:
+        candidates.append(explicit_dir)
+
+    module_dir = Path(__file__).resolve().parent
+    candidates.append(module_dir / "static")
+
+    for base in (Path.cwd().resolve(), *module_dir.parents):
+        dist_dir = base / "dashboard" / "dist"
+        if dist_dir not in candidates:
+            candidates.append(dist_dir)
+
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate.resolve()
+    return None
+
+
+def build_dashboard_overview(
+    cfg: QAMeshConfig,
+    store: RunStore,
+    registry: PluginRegistry,
+    *,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Assemble overview telemetry, redacted config, engines, runs, and trends."""
+    store.initialize()
+    runs = store.list_runs(limit=limit)
+    trends = compute_quality_trends(store, limit=limit)
+    redacted_cfg = redact_secrets(cfg.model_dump(mode="json"))
+    engines = [meta.model_dump(mode="json") for meta in registry.list_engines()]
+
+    return {
+        "qamesh_version": __version__,
+        "project_name": cfg.project_name,
+        "environment": cfg.environment,
+        "config": redacted_cfg,
+        "engines": engines,
+        "runs": [r.model_dump(mode="json") for r in runs],
+        "trends": trends.model_dump(mode="json"),
+    }
+
+
+def build_run_detail_payload(
+    store: RunStore,
+    run_id: str,
+    *,
+    evidence_url_map: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Assemble RunReport, full EventSchemaV1 list, and redacted evidence excerpts."""
+    store.initialize()
+    run = store.get_run(run_id)
+    if run is None:
+        return None
+
+    events = store.list_events(run_id)
+    report = build_run_report(run, events)
+    excerpts: dict[str, Any] = {}
+    urls: dict[str, str] = {}
+
+    for ev in events:
+        for ref in ev.evidence:
+            excerpt = _read_evidence_excerpt(ref, max_bytes=32768)
+            excerpts[ref.evidence_id] = excerpt.model_dump(mode="json")
+            if evidence_url_map and ref.evidence_id in evidence_url_map:
+                urls[ref.evidence_id] = evidence_url_map[ref.evidence_id]
+            else:
+                urls[ref.evidence_id] = f"/api/evidence/{ref.evidence_id}"
+
+    return {
+        "report": report.model_dump(mode="json"),
+        "events": [ev.model_dump(mode="json") for ev in events],
+        "evidence_excerpts": excerpts,
+        "evidence_urls": urls,
+    }
+
+
+def build_trace_detail_payload(store: RunStore, trace_id: str) -> dict[str, Any] | None:
+    """Assemble TraceReport and CorrelatedEvidence for a W3C trace_id."""
+    store.initialize()
+    runs = store.list_runs_by_trace(trace_id)
+    events = store.list_events_by_trace(trace_id)
+    if not runs and not events:
+        return None
+
+    trace_report = build_trace_report(trace_id, runs, events)
+    correlated = correlate_trace_evidence(store, trace_id=trace_id, max_excerpt_bytes=16384)
+    return {
+        "trace_report": trace_report.model_dump(mode="json"),
+        "correlated": correlated.model_dump(mode="json"),
+    }
+
+
+def _copy_evidence_safe(
+    source_path: Path,
+    dest_path: Path,
+    *,
+    media_type: str,
+) -> bool:
+    if not source_path.is_file():
+        return False
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if "json" in media_type.lower() or source_path.suffix.lower() == ".json":
+        try:
+            parsed = json.loads(source_path.read_text(encoding="utf-8", errors="replace"))
+            redacted = redact_secrets(parsed)
+            dest_path.write_text(json.dumps(redacted, indent=2, default=str), encoding="utf-8")
+            return True
+        except Exception:
+            pass
+    shutil.copy2(source_path, dest_path)
+    return True
+
+
+def render_fallback_html(title: str, heading: str, body_html: str) -> str:
+    """Render a minimal fallback HTML page when Vite dist assets are absent."""
+    return (
+        "<!doctype html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta charset="utf-8" />\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+        f"  <title>{title}</title>\n"
+        "  <style>\n"
+        "    body { font-family: system-ui, sans-serif; background: #0b1120;\n"
+        "           color: #e2e8f0; margin: 2rem; }\n"
+        "    .card { background: #111827; border: 1px solid #1f2937;\n"
+        "            border-radius: 10px; padding: 1.5rem; max-width: 720px; }\n"
+        "    code { background: #1e293b; padding: 0.15rem 0.4rem; border-radius: 4px; }\n"
+        "    a { color: #60a5fa; }\n"
+        "  </style>\n"
+        "</head>\n"
+        "<body>\n"
+        '  <div class="card">\n'
+        f"    <h1>{heading}</h1>\n"
+        f"    {body_html}\n"
+        "    <p>Build frontend assets with:</p>\n"
+        "    <pre><code>pnpm --dir dashboard install &amp;&amp; "
+        "pnpm --dir dashboard build</code></pre>\n"
+        "  </div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def _write_fallback_static_html(output_dir: Path, manifest: dict[str, Any]) -> None:
+    project = str(manifest.get("project_name", "qamesh"))
+    html = render_fallback_html(
+        f"QAMesh Static Report — {project}",
+        "QAMesh Static Report Bundle",
+        "<p>Data files were exported under <code>./data/</code> "
+        "and artifacts under <code>./artifacts/</code>.</p>",
+    )
+    (output_dir / "index.html").write_text(html, encoding="utf-8")
+
+
+def export_static_bundle(
+    cfg: QAMeshConfig,
+    store: RunStore,
+    registry: PluginRegistry,
+    *,
+    output_dir: Path,
+    assets_dir: Path | None = None,
+    limit: int = 50,
+    run_id: str | None = None,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Export a self-contained static dashboard bundle (HTML/JS + JSON data + artifacts)."""
+    store.initialize()
+    resolved_out = output_dir.resolve()
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    resolved_root = (root_dir or Path.cwd()).resolve()
+    resolved_artifacts = (
+        cfg.execution.artifacts_dir
+        if cfg.execution.artifacts_dir.is_absolute()
+        else (resolved_root / cfg.execution.artifacts_dir).resolve()
+    )
+
+    data_dir = resolved_out / "data"
+    runs_dir = data_dir / "runs"
+    traces_dir = data_dir / "traces"
+    failures_dir = data_dir / "failures"
+    bundle_artifacts_dir = resolved_out / "artifacts"
+    for folder in (data_dir, runs_dir, traces_dir, failures_dir, bundle_artifacts_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    resolved_assets = resolve_dashboard_assets_dir(assets_dir)
+    assets_bundled = False
+    if resolved_assets is not None:
+        shutil.copytree(resolved_assets, resolved_out, dirs_exist_ok=True)
+        assets_bundled = True
+
+    overview = build_dashboard_overview(cfg, store, registry, limit=limit)
+    if run_id is not None:
+        target = store.get_run(run_id)
+        if target is None:
+            raise ValueError(f"Run '{run_id}' not found")
+        target_runs = [target]
+        overview["runs"] = [target.model_dump(mode="json")]
+    else:
+        target_runs = store.list_runs(limit=limit)
+
+    evidence_url_map: dict[str, str] = {}
+    copied_artifacts = 0
+    seen_traces: set[str] = set()
+    exported_failures = 0
+
+    for run in target_runs:
+        events = store.list_events(run.run_id)
+        for ev in events:
+            for ref in ev.evidence:
+                src = Path(ref.path)
+                if not src.is_absolute():
+                    src = (resolved_root / src).resolve()
+                if is_safe_evidence_path(
+                    src,
+                    artifacts_dir=resolved_artifacts,
+                    root_dir=resolved_root,
+                ):
+                    rel_name = f"{ref.evidence_id}_{_safe_filename(src.name)}"
+                    dest = bundle_artifacts_dir / rel_name
+                    if _copy_evidence_safe(src, dest, media_type=ref.media_type):
+                        evidence_url_map[ref.evidence_id] = f"./artifacts/{rel_name}"
+                        copied_artifacts += 1
+
+        run_payload = build_run_detail_payload(
+            store,
+            run.run_id,
+            evidence_url_map=evidence_url_map,
+        )
+        if run_payload is not None:
+            (runs_dir / f"{run.run_id}.json").write_text(
+                json.dumps(run_payload, indent=2, default=str),
+                encoding="utf-8",
+            )
+
+        for ev in events:
+            if ev.status in (EventStatus.FAILED, EventStatus.ERROR):
+                try:
+                    inspected = inspect_failure_event(
+                        store,
+                        run_id=run.run_id,
+                        event_id=ev.event_id,
+                    )
+                    (failures_dir / f"{ev.event_id}.json").write_text(
+                        json.dumps(inspected.model_dump(mode="json"), indent=2, default=str),
+                        encoding="utf-8",
+                    )
+                    exported_failures += 1
+                except ValueError:
+                    pass
+
+        if run.trace_id not in seen_traces:
+            seen_traces.add(run.trace_id)
+            trace_payload = build_trace_detail_payload(store, run.trace_id)
+            if trace_payload is not None:
+                (traces_dir / f"{run.trace_id}.json").write_text(
+                    json.dumps(trace_payload, indent=2, default=str),
+                    encoding="utf-8",
+                )
+
+    manifest = {
+        **overview,
+        "static_mode": True,
+        "assets_bundled": assets_bundled,
+    }
+    (data_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, default=str),
+        encoding="utf-8",
+    )
+    (data_dir / "trends.json").write_text(
+        json.dumps(overview["trends"], indent=2, default=str),
+        encoding="utf-8",
+    )
+
+    if not assets_bundled:
+        _write_fallback_static_html(resolved_out, manifest)
+
+    return {
+        "output_dir": str(resolved_out),
+        "assets_bundled": assets_bundled,
+        "runs_exported": len(target_runs),
+        "traces_exported": len(seen_traces),
+        "failures_exported": exported_failures,
+        "artifacts_copied": copied_artifacts,
+        "index_file": str(resolved_out / "index.html"),
+    }

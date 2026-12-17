@@ -1,0 +1,598 @@
+"""Deterministic service layer backing the QAMesh MCP Server (zero LLM dependencies)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, cast
+
+from qamesh.core.config import (
+    ConfigError,
+    PermissionProfile,
+    QAMeshConfig,
+    find_config_file,
+    load_config,
+    redact_secrets,
+)
+from qamesh.core.discovery import create_test_plan, discover_routes, inspect_project
+from qamesh.core.events import EventSchemaV1, EventStatus, LayerType, RunRecord, RunStatus
+from qamesh.core.execution import (
+    ExecutionPolicy,
+    ExecutionRunner,
+    SessionLockManager,
+)
+from qamesh.core.plugins import PluginRegistry, build_default_registry
+from qamesh.core.reporting import (
+    build_run_report,
+    compute_quality_trends,
+    correlate_trace_evidence,
+    format_run_report_markdown,
+    format_run_report_text,
+    inspect_failure_event,
+)
+from qamesh.core.storage import SQLiteStore
+
+
+def _exit_code_for_run(run: RunRecord) -> int:
+    if run.status == RunStatus.PASSED:
+        return 0
+    if run.status == RunStatus.FAILED:
+        return 1
+    return 2
+
+
+def _summarize_executed_events(events: list[EventSchemaV1]) -> list[dict[str, Any]]:
+    summaries: list[dict[str, Any]] = []
+    for ev in events:
+        summaries.append(
+            {
+                "event_id": ev.event_id,
+                "span_id": ev.span_id,
+                "parent_span_id": ev.parent_span_id,
+                "engine_name": ev.engine_name,
+                "layer": ev.layer.value,
+                "suite_name": ev.suite_name,
+                "test_case": ev.test_case,
+                "status": ev.status.value,
+                "duration_ms": ev.duration_ms,
+                "error_fingerprint": ev.error_fingerprint,
+                "error_message": ev.error.message if ev.error else None,
+                "evidence_paths": [ref.path for ref in ev.evidence],
+            }
+        )
+    return summaries
+
+
+class QAMeshMCPService:
+    """Thread-safe, deterministic control plane exposed via MCP tools, resources, and prompts."""
+
+    def __init__(
+        self,
+        *,
+        config_path: Path | None = None,
+        root_dir: Path | None = None,
+        permission_profile: PermissionProfile | None = None,
+        session_locks: SessionLockManager | None = None,
+    ) -> None:
+        self._config_path = config_path.resolve() if config_path is not None else None
+        if root_dir is not None:
+            self._root_dir = root_dir.resolve()
+        elif self._config_path is not None:
+            self._root_dir = self._config_path.parent
+        else:
+            self._root_dir = Path.cwd().resolve()
+
+        self._profile_override = permission_profile
+        self._session_locks = session_locks or SessionLockManager()
+
+    @property
+    def root_dir(self) -> Path:
+        return self._root_dir
+
+    def load_config_and_policy(self) -> tuple[QAMeshConfig, ExecutionPolicy, Path | None]:
+        resolved_cfg_file = (
+            self._config_path
+            if self._config_path is not None
+            else find_config_file(cwd=self._root_dir)
+        )
+        if self._config_path is not None and not self._config_path.is_file():
+            raise ConfigError(f"Configuration file not found: {self._config_path}")
+
+        cfg = load_config(config_path=resolved_cfg_file, cwd=self._root_dir)
+        profile = self._profile_override or cfg.mcp.permission_profile
+        policy = ExecutionPolicy(
+            permission_profile=profile,
+            default_timeout_seconds=cfg.execution.default_timeout_seconds,
+        )
+        return cfg, policy, resolved_cfg_file
+
+    def _open_runtime(
+        self,
+    ) -> tuple[QAMeshConfig, ExecutionPolicy, Path | None, PluginRegistry, SQLiteStore]:
+        cfg, policy, cfg_file = self.load_config_and_policy()
+        registry = build_default_registry(load_entrypoints=True)
+        store = SQLiteStore(self._resolve_path(cfg.storage.sqlite_path))
+        store.initialize()
+        return cfg, policy, cfg_file, registry, store
+
+    def _resolve_path(self, raw: Path) -> Path:
+        if raw.is_absolute():
+            return raw
+        return (self._root_dir / raw).resolve()
+
+    def _with_resolved_storage(self, cfg: QAMeshConfig) -> QAMeshConfig:
+        return cfg.model_copy(
+            update={
+                "storage": cfg.storage.model_copy(
+                    update={"sqlite_path": self._resolve_path(cfg.storage.sqlite_path)}
+                ),
+                "execution": cfg.execution.model_copy(
+                    update={"artifacts_dir": self._resolve_path(cfg.execution.artifacts_dir)}
+                ),
+            }
+        )
+
+    @property
+    def active_profile(self) -> PermissionProfile:
+        _, policy, _ = self.load_config_and_policy()
+        return policy.permission_profile
+
+    # ------------------------------------------------------------------
+    # Discovery & Planning (read_only safe)
+    # ------------------------------------------------------------------
+
+    def inspect_project(self) -> dict[str, Any]:
+        cfg, policy, cfg_file, registry, store = self._open_runtime()
+        try:
+            inspection = inspect_project(
+                config=cfg,
+                registry=registry,
+                store=store,
+                root_dir=self._root_dir,
+                config_file=cfg_file,
+            )
+            payload = inspection.model_dump(mode="json")
+            payload["permission_profile"] = policy.permission_profile.value
+            return payload
+        finally:
+            store.close()
+
+    def list_engines(self) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            deps = {
+                "httpx": importlib.util.find_spec("httpx") is not None,
+                "pytest": importlib.util.find_spec("pytest") is not None,
+                "playwright": importlib.util.find_spec("playwright") is not None,
+                "mcp": importlib.util.find_spec("mcp") is not None,
+                "npx": shutil.which("npx") is not None,
+            }
+            engines_out: list[dict[str, Any]] = []
+            for meta in registry.list_engines():
+                cfg_entry = cfg.engines.get(meta.name)
+                entry = meta.model_dump(mode="json")
+                entry["configured"] = cfg_entry is not None
+                entry["enabled"] = cfg_entry.enabled if cfg_entry is not None else False
+                engines_out.append(entry)
+            return {
+                "permission_profile": policy.permission_profile.value,
+                "engines": engines_out,
+                "optional_dependencies": deps,
+            }
+        finally:
+            store.close()
+
+    def discover_routes(
+        self,
+        *,
+        layer: str | None = None,
+        contains: str | None = None,
+    ) -> dict[str, Any]:
+        cfg, _, _ = self.load_config_and_policy()
+        resolved_layer = LayerType(layer) if layer is not None else None
+        result = discover_routes(
+            config=cfg,
+            root_dir=self._root_dir,
+            layer=resolved_layer,
+            contains=contains,
+        )
+        return result.model_dump(mode="json")
+
+    def create_test_plan(
+        self,
+        *,
+        engines: list[str] | None = None,
+        layers: list[str] | None = None,
+        route_filter: str | None = None,
+        test_filter: str | None = None,
+        suite_name: str = "default",
+    ) -> dict[str, Any]:
+        cfg, _, _, registry, store = self._open_runtime()
+        try:
+            resolved_layers = [LayerType(item) for item in layers] if layers else None
+            plan = create_test_plan(
+                config=cfg,
+                registry=registry,
+                root_dir=self._root_dir,
+                engines=engines,
+                target_layers=resolved_layers,
+                route_filter=route_filter,
+                test_filter=test_filter,
+                suite_name=suite_name,
+            )
+            return plan.model_dump(mode="json")
+        finally:
+            store.close()
+
+    # ------------------------------------------------------------------
+    # Execution Tools (guarded by ExecutionPolicy & SessionLockManager)
+    # ------------------------------------------------------------------
+
+    def run_suite(
+        self,
+        *,
+        engines: list[str] | None = None,
+        suite_name: str = "default",
+        test_filters: list[str] | None = None,
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+        options_override: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_suite")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            overrides = (
+                cast(dict[str, dict[str, object]], options_override)
+                if options_override is not None
+                else None
+            )
+            run_record, events = runner.run(
+                engines=engines,
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def run_test(
+        self,
+        *,
+        test_filter: str,
+        engine: str | None = None,
+        suite_name: str = "default",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+        options_override: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_test")
+            if not test_filter.strip():
+                raise ValueError("test_filter must be a non-empty string")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            scoped_overrides: dict[str, dict[str, object]] | None = None
+            if options_override is not None:
+                if engine is None:
+                    raise ValueError("Specify 'engine' when supplying options_override to run_test")
+                scoped_overrides = {engine: cast(dict[str, object], options_override)}
+
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=[engine] if engine else None,
+                suite_name=suite_name,
+                test_filters=(test_filter,),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=scoped_overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def run_api_tests(
+        self,
+        *,
+        pytest_paths: list[str] | None = None,
+        requests: list[dict[str, Any]] | None = None,
+        base_url: str | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "api",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_api_tests")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            api_options: dict[str, object] = {}
+            if requests is not None:
+                api_options["mode"] = "httpx"
+                api_options["requests"] = requests
+            elif pytest_paths is not None:
+                api_options["mode"] = "pytest"
+                api_options["pytest_paths"] = pytest_paths
+            if base_url is not None:
+                api_options["base_url"] = base_url
+
+            overrides = {"api": api_options} if api_options else None
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["api"],
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    @staticmethod
+    def _format_execution_fact_response(
+        run_record: RunRecord,
+        events: list[EventSchemaV1],
+    ) -> dict[str, Any]:
+        evidence_paths = sorted({ref.path for ev in events for ref in ev.evidence})
+        fingerprints = sorted({ev.error_fingerprint for ev in events if ev.error_fingerprint})
+        return {
+            "run_id": run_record.run_id,
+            "trace_id": run_record.trace_id,
+            "status": run_record.status.value,
+            "exit_code": _exit_code_for_run(run_record),
+            "engines": run_record.engines,
+            "duration_ms": run_record.duration_ms,
+            "counts": {
+                "total": run_record.total_events,
+                "passed": run_record.passed_events,
+                "failed": run_record.failed_events,
+                "skipped": run_record.skipped_events,
+                "error": run_record.error_events,
+            },
+            "evidence_paths": evidence_paths,
+            "error_fingerprints": fingerprints,
+            "events": _summarize_executed_events(events),
+        }
+
+    # ------------------------------------------------------------------
+    # Investigation & Reporting (read_only safe unless writing files)
+    # ------------------------------------------------------------------
+
+    def inspect_failure(
+        self,
+        *,
+        run_id: str | None = None,
+        event_id: str | None = None,
+        fingerprint: str | None = None,
+        max_excerpt_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        cfg, _, _, _, store = self._open_runtime()
+        try:
+            limit = max_excerpt_bytes or min(16384, cfg.mcp.max_evidence_bytes)
+            inspection = inspect_failure_event(
+                store,
+                run_id=run_id,
+                event_id=event_id,
+                fingerprint=fingerprint,
+                max_excerpt_bytes=limit,
+            )
+            return inspection.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def correlate_evidence(
+        self,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
+        cfg, _, _, _, store = self._open_runtime()
+        try:
+            correlated = correlate_trace_evidence(
+                store,
+                run_id=run_id,
+                trace_id=trace_id,
+                max_excerpt_bytes=min(8192, cfg.mcp.max_evidence_bytes),
+            )
+            return correlated.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def cluster_failures(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            events: list[EventSchemaV1] = []
+            if run_id is not None:
+                run = store.get_run(run_id)
+                if run is None:
+                    raise ValueError(f"Run '{run_id}' not found")
+                events = store.list_events(run_id)
+                scope = f"run:{run_id}"
+            else:
+                runs = store.list_runs(limit=limit)
+                for run in runs:
+                    events.extend(store.list_events(run.run_id))
+                scope = f"recent_runs:{len(runs)}"
+
+            grouped: dict[str, list[EventSchemaV1]] = defaultdict(list)
+            for ev in events:
+                if ev.status in (EventStatus.FAILED, EventStatus.ERROR):
+                    fp = ev.error_fingerprint or f"unclassified:{ev.engine_name}:{ev.test_case}"
+                    grouped[fp].append(ev)
+
+            clusters: list[dict[str, Any]] = []
+            for fp, items in grouped.items():
+                first_err = next((ev.error for ev in items if ev.error is not None), None)
+                clusters.append(
+                    {
+                        "fingerprint": fp,
+                        "error_type": first_err.error_type if first_err else "Failure",
+                        "message": first_err.message if first_err else "Failure",
+                        "count": len(items),
+                        "run_ids": sorted({ev.run_id for ev in items}),
+                        "engines": sorted({ev.engine_name for ev in items}),
+                        "layers": sorted({ev.layer.value for ev in items}),
+                        "test_cases": sorted({f"{ev.suite_name}::{ev.test_case}" for ev in items}),
+                        "evidence_paths": sorted({ref.path for ev in items for ref in ev.evidence}),
+                    }
+                )
+            clusters.sort(key=lambda item: (-int(item["count"]), str(item["fingerprint"])))
+            return {
+                "scope": scope,
+                "total_failures": sum(int(c["count"]) for c in clusters),
+                "cluster_count": len(clusters),
+                "clusters": clusters,
+            }
+        finally:
+            store.close()
+
+    def get_run_summary(self, *, run_id: str | None = None) -> dict[str, Any]:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            target_run: RunRecord | None
+            if run_id is not None:
+                target_run = store.get_run(run_id)
+                if target_run is None:
+                    raise ValueError(f"Run '{run_id}' not found")
+            else:
+                recent = store.list_runs(limit=1)
+                if not recent:
+                    raise ValueError("No runs stored yet")
+                target_run = recent[0]
+
+            events = store.list_events(target_run.run_id)
+            report = build_run_report(target_run, events)
+            return report.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def get_quality_trends(self, *, limit: int = 20) -> dict[str, Any]:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            trends = compute_quality_trends(store, limit=limit)
+            return trends.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def open_report(
+        self,
+        *,
+        run_id: str | None = None,
+        report_format: str = "markdown",
+        output_path: str | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, _, store = self._open_runtime()
+        try:
+            fmt = report_format.lower()
+            if fmt not in {"markdown", "text", "json"}:
+                raise ValueError("report_format must be one of: markdown, text, json")
+
+            target_run: RunRecord | None
+            if run_id is not None:
+                target_run = store.get_run(run_id)
+                if target_run is None:
+                    raise ValueError(f"Run '{run_id}' not found")
+            else:
+                recent = store.list_runs(limit=1)
+                if not recent:
+                    raise ValueError("No runs stored yet")
+                target_run = recent[0]
+
+            events = store.list_events(target_run.run_id)
+            report = build_run_report(target_run, events)
+            if fmt == "json":
+                content = json.dumps(report.model_dump(mode="json"), indent=2, default=str)
+            elif fmt == "text":
+                content = format_run_report_text(report)
+            else:
+                content = format_run_report_markdown(report)
+
+            written_to: str | None = None
+            if output_path is not None:
+                policy.require_execute("open_report(output_path=...)")
+                candidate = Path(output_path)
+                resolved_out = (
+                    candidate.resolve()
+                    if candidate.is_absolute()
+                    else (self._root_dir / candidate).resolve()
+                )
+                artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
+                allowed_roots = (self._root_dir, artifacts_root)
+                if not any(resolved_out == r or r in resolved_out.parents for r in allowed_roots):
+                    raise ValueError(
+                        "output_path must stay inside the workspace root or artifacts directory"
+                    )
+                resolved_out.parent.mkdir(parents=True, exist_ok=True)
+                resolved_out.write_text(content, encoding="utf-8")
+                written_to = str(resolved_out)
+
+            return {
+                "run_id": target_run.run_id,
+                "trace_id": target_run.trace_id,
+                "format": fmt,
+                "written_to": written_to,
+                "content": content,
+            }
+        finally:
+            store.close()
+
+    # ------------------------------------------------------------------
+    # Resource Helpers
+    # ------------------------------------------------------------------
+
+    def read_config_resource(self) -> str:
+        cfg, _, _ = self.load_config_and_policy()
+        redacted = redact_secrets(cfg.model_dump(mode="json"))
+        return json.dumps(redacted, indent=2, default=str)
+
+    def read_engines_resource(self) -> str:
+        return json.dumps(self.list_engines(), indent=2, default=str)
+
+    def read_latest_run_resource(self) -> str:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            runs = store.list_runs(limit=1)
+            if not runs:
+                return json.dumps({"runs": [], "message": "No runs recorded yet"}, indent=2)
+            latest = runs[0]
+            report = build_run_report(latest, store.list_events(latest.run_id))
+            return json.dumps(report.model_dump(mode="json"), indent=2, default=str)
+        finally:
+            store.close()
+
+    def read_run_resource(self, run_id: str) -> str:
+        return json.dumps(self.get_run_summary(run_id=run_id), indent=2, default=str)

@@ -11,6 +11,7 @@ build/
 
 # QAMesh local runtime artifacts & SQLite DB
 .qamesh/
+debug.log
 
 # Node / Dashboard (Phase 3+)
 node_modules/

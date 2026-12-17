@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
@@ -54,6 +55,25 @@ class NotifierInstanceConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class PermissionProfile(StrEnum):
+    """Governance profiles controlling what actions MCP/automation callers may invoke."""
+
+    READ_ONLY = "read_only"
+    EXECUTE = "execute"
+    AUTHOR = "author"
+
+
+class MCPConfig(BaseModel):
+    """Configuration defaults for the QAMesh MCP Server (Phase 2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    permission_profile: PermissionProfile = PermissionProfile.EXECUTE
+    host: str = "127.0.0.1"
+    port: int = Field(default=8765, ge=1, le=65535)
+    max_evidence_bytes: int = Field(default=65536, ge=1024, le=1048576)
+
+
 class QAMeshConfig(BaseModel):
     """Root validated configuration model for a QAMesh workspace."""
 
@@ -65,5 +85,6 @@ class QAMeshConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
     engines: dict[str, EngineInstanceConfig] = Field(default_factory=dict)
     notifiers: dict[str, NotifierInstanceConfig] = Field(default_factory=dict)

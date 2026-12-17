@@ -1,0 +1,234 @@
+export type EventStatus = "passed" | "failed" | "skipped" | "error" | "warn";
+export type RunStatus = "running" | "passed" | "failed" | "error" | "interrupted";
+export type LayerType =
+  | "core"
+  | "web"
+  | "mobile"
+  | "api"
+  | "accessibility"
+  | "performance"
+  | "ai_eval"
+  | "exploratory";
+
+export type EvidenceKind =
+  | "screenshot"
+  | "trace"
+  | "log"
+  | "network"
+  | "accessibility_tree"
+  | "report"
+  | "artifact";
+
+export interface EvidenceRef {
+  evidence_id: string;
+  kind: EvidenceKind;
+  path: string;
+  media_type: string;
+  sha256: string | null;
+  description: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface ExecutionError {
+  error_type: string;
+  message: string;
+  stack_trace: string | null;
+  details: Record<string, unknown>;
+}
+
+export interface EventSchemaV1 {
+  schema_version: string;
+  event_id: string;
+  run_id: string;
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string | null;
+  engine_name: string;
+  layer: LayerType;
+  suite_name: string;
+  test_case: string;
+  status: EventStatus;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number | null;
+  environment: string;
+  device_info: Record<string, unknown>;
+  metrics: Record<string, number>;
+  evidence: EvidenceRef[];
+  error: ExecutionError | null;
+  error_fingerprint: string | null;
+  tags: string[];
+  metadata: Record<string, unknown>;
+}
+
+export interface RunRecord {
+  schema_version: string;
+  run_id: string;
+  project_name: string;
+  environment: string;
+  engines: string[];
+  status: RunStatus;
+  trace_id: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  total_events: number;
+  passed_events: number;
+  failed_events: number;
+  skipped_events: number;
+  error_events: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface LayerSummary {
+  layer: LayerType;
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  error: number;
+  warn: number;
+  duration_ms: number;
+}
+
+export interface FailureCluster {
+  fingerprint: string;
+  error_type: string;
+  message: string;
+  count: number;
+  engines: string[];
+  layers: LayerType[];
+  test_cases: string[];
+  evidence_paths: string[];
+}
+
+export interface TraceSpanSummary {
+  event_id: string;
+  run_id: string;
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string | null;
+  engine_name: string;
+  layer: LayerType;
+  suite_name: string;
+  test_case: string;
+  status: EventStatus;
+  duration_ms: number;
+  traceparent: string;
+  evidence: EvidenceRef[];
+  error_fingerprint: string | null;
+  correlated_traceparents: string[];
+}
+
+export interface RunReport {
+  schema_version: string;
+  run: RunRecord;
+  layers: LayerSummary[];
+  failure_clusters: FailureCluster[];
+  spans: TraceSpanSummary[];
+  evidence_count: number;
+  evidence_by_kind: Record<string, number>;
+}
+
+export interface RunTrendPoint {
+  run_id: string;
+  status: RunStatus;
+  started_at: string;
+  duration_ms: number;
+  total_events: number;
+  passed_events: number;
+  failed_events: number;
+  error_events: number;
+  pass_rate: number;
+}
+
+export interface TopFailureFingerprint {
+  fingerprint: string;
+  error_type: string;
+  message: string;
+  count: number;
+  engines: string[];
+  test_cases: string[];
+}
+
+export interface QualityTrends {
+  window_size: number;
+  total_runs: number;
+  overall_pass_rate: number;
+  average_duration_ms: number;
+  recent_runs: RunTrendPoint[];
+  layer_pass_rates: Record<string, number>;
+  top_failure_fingerprints: TopFailureFingerprint[];
+}
+
+export interface EngineMetadata {
+  name: string;
+  version: string;
+  layer: LayerType;
+  description: string;
+  capabilities: string[];
+}
+
+export interface DashboardOverview {
+  qamesh_version: string;
+  project_name: string;
+  environment: string;
+  config: Record<string, unknown>;
+  engines: EngineMetadata[];
+  runs: RunRecord[];
+  trends: QualityTrends;
+  static_mode?: boolean;
+}
+
+export interface EvidenceExcerpt {
+  evidence_id: string;
+  kind: EvidenceKind;
+  path: string;
+  media_type: string;
+  exists: boolean;
+  size_bytes: number | null;
+  sha256: string | null;
+  excerpt: string | null;
+}
+
+export interface RunDetailPayload {
+  report: RunReport;
+  events: EventSchemaV1[];
+  evidence_excerpts: Record<string, EvidenceExcerpt>;
+  evidence_urls: Record<string, string>;
+}
+
+export interface CorrelatedEvidence {
+  trace_id: string;
+  run_ids: string[];
+  layers_present: LayerType[];
+  spans: TraceSpanSummary[];
+  traceparent_links: Array<{
+    event_id: string;
+    run_id: string;
+    layer: LayerType;
+    engine: string;
+    test_case: string;
+    status: EventStatus;
+    span_id: string;
+    parent_span_id: string | null;
+    traceparent: string;
+    correlated_traceparents: string[];
+  }>;
+  evidence_items: EvidenceExcerpt[];
+  failure_clusters: FailureCluster[];
+}
+
+export interface TraceDetailPayload {
+  trace_report: {
+    trace_id: string;
+    runs: RunRecord[];
+    total_events: number;
+    layers: LayerSummary[];
+    failure_clusters: FailureCluster[];
+    spans: TraceSpanSummary[];
+    evidence_count: number;
+    evidence_by_kind: Record<string, number>;
+  };
+  correlated: CorrelatedEvidence;
+}

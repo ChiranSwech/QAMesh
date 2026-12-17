@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from qamesh.core.events.schema_v1 import EventSchemaV1, RunRecord
+from qamesh.core.events.schema_v1 import EventSchemaV1, EvidenceRef, RunRecord
 
 
 class StorageError(Exception):
@@ -42,6 +42,22 @@ class RunStore(Protocol):
 
     def list_events(self, run_id: str) -> list[EventSchemaV1]:
         """List all persisted events for a given run ordered chronologically."""
+        ...
+
+    def list_runs_by_trace(self, trace_id: str) -> list[RunRecord]:
+        """List all persisted runs sharing a W3C trace_id ordered chronologically."""
+        ...
+
+    def list_events_by_trace(self, trace_id: str) -> list[EventSchemaV1]:
+        """List all persisted events sharing a W3C trace_id ordered chronologically."""
+        ...
+
+    def get_event(self, event_id: str) -> EventSchemaV1 | None:
+        """Fetch a single EventSchemaV1 by event_id, or None if missing."""
+        ...
+
+    def get_evidence(self, evidence_id: str) -> EvidenceRef | None:
+        """Fetch a single EvidenceRef by evidence_id, or None if missing."""
         ...
 
     def close(self) -> None:

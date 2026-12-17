@@ -76,4 +76,11 @@ def test_sqlite_store_migrations_and_roundtrip(tmp_path: Path) -> None:
     assert len(loaded_events[0].evidence) == 1
     assert loaded_events[0].evidence[0].path == "artifacts/run_abc/log.json"
     assert store.get_run("missing") is None
+
+    # Verify cross-run trace queries
+    trace_runs = store.list_runs_by_trace(run.trace_id)
+    assert [r.run_id for r in trace_runs] == ["run_abc"]
+    trace_events = store.list_events_by_trace(ev.trace_id)
+    assert len(trace_events) == 1
+    assert trace_events[0].event_id == ev.event_id
     store.close()
