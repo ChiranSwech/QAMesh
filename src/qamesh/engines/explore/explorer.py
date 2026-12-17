@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from qamesh.core.config import redact_secrets
+from qamesh.core.contracts.ai import (
+    LLMCompletionRequest,
+    ModelProviderAdapter,
+    VisionAnalysisRequest,
+    VisionAnalyzer,
+)
 from qamesh.core.contracts.engine import EngineContext
 from qamesh.core.events.schema_v1 import EvidenceKind, EvidenceRef
 from qamesh.core.events.trace import (
@@ -46,29 +52,267 @@ def _same_origin(url_a: str, url_b: str) -> bool:
     return pa.scheme.lower() == pb.scheme.lower() and pa.netloc.lower() == pb.netloc.lower()
 
 
+_GOAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "into",
+        "that",
+        "this",
+        "from",
+        "all",
+        "page",
+        "verify",
+        "test",
+        "discover",
+        "check",
+        "interactive",
+        "workflows",
+        "visual",
+        "layout",
+        "integrity",
+    }
+)
+
+
+def _goal_tokens(goal: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", goal.lower())
+        if len(tok) >= 3 and tok not in _GOAL_STOPWORDS
+    }
+
+
+def _goal_relevance_score(cand: DOMCandidate, goal_tokens: set[str]) -> float:
+    if not goal_tokens:
+        return 0.0
+    haystack = " ".join(
+        [
+            cand.text,
+            cand.aria_label,
+            cand.data_testid,
+            cand.element_id,
+            cand.name_attr,
+            cand.href,
+            cand.input_type,
+        ]
+    ).lower()
+    cand_tokens = set(re.findall(r"[a-z0-9]+", haystack))
+    matches = len(goal_tokens & cand_tokens)
+    return float(matches) / float(len(goal_tokens))
+
+
+def _is_submit_candidate(cand: DOMCandidate) -> bool:
+    if cand.input_type.lower() == "submit":
+        return True
+    label = f"{cand.text} {cand.aria_label} {cand.element_id} {cand.data_testid}".lower()
+    return any(word in label for word in ("submit", "save", "send", "continue", "login", "sign"))
+
+
+def _select_fill_value(cand: DOMCandidate, persona: PersonaSpec, step_num: int) -> str:
+    seeded = (
+        persona.seed_inputs.get(cand.element_id)
+        or persona.seed_inputs.get(cand.name_attr)
+        or persona.seed_inputs.get(cand.data_testid)
+    )
+    if seeded:
+        return seeded
+
+    if persona.strategy == "form_fuzz":
+        itype = cand.input_type.lower()
+        if itype == "email":
+            return "fuzz+test'@invalid.example"
+        if itype in {"number", "range"}:
+            return "-999999"
+        if itype == "url":
+            return "https://fuzz.invalid/%00probe"
+        if itype == "password":
+            return "Fuzz!P@ss<script>999"
+        if itype == "tel":
+            return "+000-000-0000"
+        field_tag = cand.name_attr or cand.element_id or cand.tag
+        return f"fuzz_{field_tag}_'\"<>_{step_num}"
+
+    return persona.seed_inputs.get("default") or f"{persona.name}_input"
+
+
+def _candidate_pool(
+    candidates: list[DOMCandidate],
+    interacted_selectors: set[str],
+    filled_selectors: set[str],
+    strategy: str,
+    goal: str = "",
+) -> list[tuple[str, DOMCandidate, str | None]]:
+    goal_tokens = _goal_tokens(goal)
+    unfilled_inputs = [
+        cand
+        for cand in candidates
+        if cand.tag in {"input", "textarea"} and cand.selector not in filled_selectors
+    ]
+    clickable = [
+        cand
+        for cand in candidates
+        if (cand.tag in {"button", "a"} or cand.role in {"button", "link"})
+        and cand.selector not in interacted_selectors
+    ]
+
+    if strategy == "form_fuzz":
+        unfilled_inputs.sort(
+            key=lambda c: (
+                -_goal_relevance_score(c, goal_tokens),
+                0 if c.input_type in {"email", "password", "number", "url", "text"} else 1,
+                c.selector,
+            )
+        )
+        clickable.sort(
+            key=lambda c: (
+                0 if _is_submit_candidate(c) else 1,
+                -_goal_relevance_score(c, goal_tokens),
+                0 if not c.href else 1,
+                c.selector,
+            )
+        )
+        out_fuzz: list[tuple[str, DOMCandidate, str | None]] = [
+            ("fill", c, c.selector) for c in unfilled_inputs
+        ]
+        out_fuzz.extend(("click", c, None) for c in clickable)
+        return out_fuzz
+
+    if strategy == "breadth_first":
+        clickable.sort(
+            key=lambda c: (
+                0 if c.href else 1,
+                -_goal_relevance_score(c, goal_tokens),
+                c.selector,
+            )
+        )
+        unfilled_inputs.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
+        nav_links = [c for c in clickable if c.href]
+        buttons = [c for c in clickable if not c.href]
+        out_bfs: list[tuple[str, DOMCandidate, str | None]] = [
+            ("click", c, None) for c in nav_links
+        ]
+        out_bfs.extend(("fill", c, c.selector) for c in unfilled_inputs)
+        out_bfs.extend(("click", c, None) for c in buttons)
+        return out_bfs
+
+    unfilled_inputs.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
+    clickable.sort(
+        key=lambda c: (
+            -_goal_relevance_score(c, goal_tokens),
+            0 if not c.href else 1,
+            c.selector,
+        )
+    )
+    best_input_goal = (
+        max(_goal_relevance_score(c, goal_tokens) for c in unfilled_inputs)
+        if unfilled_inputs
+        else -1.0
+    )
+    best_click_goal = (
+        max(_goal_relevance_score(c, goal_tokens) for c in clickable) if clickable else -1.0
+    )
+    if goal_tokens and best_click_goal > best_input_goal:
+        out_goal: list[tuple[str, DOMCandidate, str | None]] = [
+            ("click", c, None) for c in clickable
+        ]
+        out_goal.extend(("fill", c, c.selector) for c in unfilled_inputs)
+        return out_goal
+    out_default: list[tuple[str, DOMCandidate, str | None]] = [
+        ("fill", c, c.selector) for c in unfilled_inputs
+    ]
+    out_default.extend(("click", c, None) for c in clickable)
+    return out_default
+
+
 def _pick_next_candidate(
     candidates: list[DOMCandidate],
     interacted_selectors: set[str],
     filled_selectors: set[str],
     strategy: str,
+    goal: str = "",
 ) -> tuple[str, DOMCandidate, str | None] | None:
-    # Prioritize un-filled inputs first, then interactive buttons, then same-origin links
-    for cand in candidates:
-        if cand.tag in {"input", "textarea"} and cand.selector not in filled_selectors:
-            return ("fill", cand, cand.selector)
+    pool = _candidate_pool(candidates, interacted_selectors, filled_selectors, strategy, goal)
+    return pool[0] if pool else None
 
-    clickable = [c for c in candidates if c.tag in {"button", "a"} or c.role in {"button", "link"}]
-    if strategy == "breadth_first":
-        clickable.sort(key=lambda c: (0 if c.href else 1, c.selector))
-    else:
-        clickable.sort(key=lambda c: (0 if not c.href else 1, c.selector))
 
-    for cand in clickable:
-        if cand.selector in interacted_selectors:
-            continue
-        return ("click", cand, None)
-
+def _llm_choose_candidate(
+    pool: list[tuple[str, DOMCandidate, str | None]],
+    persona: PersonaSpec,
+    current_url: str,
+    llm_provider: ModelProviderAdapter,
+    llm_opts: dict[str, Any],
+) -> tuple[str, DOMCandidate, str | None] | None:
+    if not pool:
+        return None
+    listing = "\n".join(
+        f"{idx}: {kind} {cand.selector} (tag={cand.tag}, text={cand.text or cand.aria_label!r})"
+        for idx, (kind, cand, _) in enumerate(pool[:20])
+    )
+    model_hint = llm_opts.get("model") if isinstance(llm_opts.get("model"), str) else None
+    resp = llm_provider.complete(
+        LLMCompletionRequest(
+            prompt=(
+                f"Persona: {persona.name} (goal: {persona.goal})\n"
+                f"Current URL: {current_url}\n"
+                f"Available actions:\n{listing}\n\n"
+                'Pick the best next action index and respond with JSON: {"index": <int>}'
+            ),
+            system_prompt="You are a QA exploration planner. Return strict JSON with key 'index'.",
+            model=model_hint,
+            json_mode=True,
+        ),
+        config=llm_opts,
+    )
+    cleaned = resp.text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and isinstance(parsed.get("index"), int):
+            idx = int(parsed["index"])
+            if 0 <= idx < min(len(pool), 20):
+                return pool[idx]
+    except Exception:
+        return None
     return None
+
+
+def _run_vision_check(
+    *,
+    vision_provider: VisionAnalyzer,
+    vision_opts: dict[str, Any],
+    image_path: Path,
+    url: str,
+    persona: PersonaSpec,
+) -> list[dict[str, Any]]:
+    model_hint = vision_opts.get("model") if isinstance(vision_opts.get("model"), str) else None
+    v_resp = vision_provider.analyze_screenshot(
+        VisionAnalysisRequest(
+            image_path=str(image_path),
+            url=url,
+            prompt=(
+                f"Inspect screenshot at {url} for visual bugs, clipping, contrast, "
+                f"or broken layout for persona '{persona.name}' (goal: {persona.goal})."
+            ),
+            model=model_hint,
+        ),
+        config=vision_opts,
+    )
+    return [
+        {
+            "check": finding.check,
+            "severity": finding.severity,
+            "element": finding.element,
+            "message": finding.message,
+            "confidence": finding.confidence,
+            "source": f"vision:{v_resp.provider_name}",
+            "model": v_resp.model,
+        }
+        for finding in v_resp.issues
+    ]
 
 
 def run_web_persona_exploration(
@@ -98,6 +342,34 @@ def run_web_persona_exploration(
     all_visual_issues: list[dict[str, Any]] = []
     steps: list[CapturedExplorationStep] = []
     visited_urls: list[str] = []
+
+    llm_provider: ModelProviderAdapter | None = None
+    llm_opts: dict[str, Any] = {}
+    if opts.ai_goal_planning or opts.ai_provider is not None:
+        resolved_llm = context.resolve_ai_provider(opts.ai_provider, kind="llm")
+        if resolved_llm is None or not isinstance(resolved_llm[0], ModelProviderAdapter):
+            raise RuntimeError(
+                "AI goal planning requested, but no enabled ModelProviderAdapter "
+                f"({opts.ai_provider or 'any'}) is registered."
+            )
+        llm_candidate, llm_opts = resolved_llm
+        if not isinstance(llm_candidate, ModelProviderAdapter):
+            raise RuntimeError("Resolved AI provider does not implement ModelProviderAdapter.")
+        llm_provider = llm_candidate
+
+    vision_provider: VisionAnalyzer | None = None
+    vision_opts: dict[str, Any] = {}
+    if opts.use_vision_qa or opts.vision_provider is not None:
+        resolved_vision = context.resolve_ai_provider(opts.vision_provider, kind="vision")
+        if resolved_vision is None or not isinstance(resolved_vision[0], VisionAnalyzer):
+            raise RuntimeError(
+                "Vision QA requested, but no enabled VisionAnalyzer "
+                f"({opts.vision_provider or 'any'}) is registered."
+            )
+        vision_candidate, vision_opts = resolved_vision
+        if not isinstance(vision_candidate, VisionAnalyzer):
+            raise RuntimeError("Resolved Vision provider does not implement VisionAnalyzer.")
+        vision_provider = vision_candidate
 
     with lock_ctx:
         pw = sync_playwright().start()
@@ -167,30 +439,17 @@ def run_web_persona_exploration(
             interacted: set[str] = set()
             filled: set[str] = set()
 
-            if opts.run_visual_qa:
-                init_bytes = (
-                    page.screenshot(full_page=True)
-                    if opts.capture_screenshots or opts.baseline_screenshot_path
-                    else None
+            if opts.run_visual_qa or vision_provider is not None:
+                need_shot_bytes = (
+                    opts.capture_screenshots
+                    or bool(opts.baseline_screenshot_path)
+                    or vision_provider is not None
                 )
-                baseline = (
-                    Path(opts.baseline_screenshot_path) if opts.baseline_screenshot_path else None
-                )
-                diff_out = persona_dir / "visual-diff.png" if baseline is not None else None
-                qa0 = analyze_page_visual_qa(
-                    page,
-                    screenshot_bytes=init_bytes,
-                    baseline_screenshot_path=baseline,
-                    rtl=persona.rtl,
-                    min_touch_target_px=44 if persona.is_mobile else 24,
-                    ignore_selectors=opts.ignore_selectors,
-                    ignore_regions=opts.ignore_regions,
-                    pixel_threshold=opts.visual_pixel_threshold,
-                    max_diff_ratio=opts.visual_max_diff_ratio,
-                    diff_output_path=diff_out,
-                )
-                if init_bytes is not None and opts.capture_screenshots:
-                    shot0 = persona_dir / "step_00_initial.png"
+                init_bytes = page.screenshot(full_page=True) if need_shot_bytes else None
+                shot0 = persona_dir / "step_00_initial.png"
+                if init_bytes is not None and (
+                    opts.capture_screenshots or vision_provider is not None
+                ):
                     shot0.write_bytes(init_bytes)
                     evidence_refs.append(
                         EvidenceRef(
@@ -201,20 +460,49 @@ def run_web_persona_exploration(
                             description=f"Initial state ({persona.name})",
                         )
                     )
-                shot_meta = qa0.get("screenshot_analysis")
-                if isinstance(shot_meta, dict) and shot_meta.get("diff_path"):
-                    diff_path = Path(str(shot_meta["diff_path"]))
-                    if diff_path.is_file():
-                        evidence_refs.append(
-                            EvidenceRef(
-                                kind=EvidenceKind.SCREENSHOT,
-                                path=str(diff_path),
-                                media_type="image/png",
-                                sha256=compute_file_sha256(diff_path),
-                                description=f"Visual diff mask ({persona.name})",
+                if opts.run_visual_qa:
+                    baseline = (
+                        Path(opts.baseline_screenshot_path)
+                        if opts.baseline_screenshot_path
+                        else None
+                    )
+                    diff_out = persona_dir / "visual-diff.png" if baseline is not None else None
+                    qa0 = analyze_page_visual_qa(
+                        page,
+                        screenshot_bytes=init_bytes,
+                        baseline_screenshot_path=baseline,
+                        rtl=persona.rtl,
+                        min_touch_target_px=44 if persona.is_mobile else 24,
+                        ignore_selectors=opts.ignore_selectors,
+                        ignore_regions=opts.ignore_regions,
+                        pixel_threshold=opts.visual_pixel_threshold,
+                        max_diff_ratio=opts.visual_max_diff_ratio,
+                        diff_output_path=diff_out,
+                    )
+                    shot_meta = qa0.get("screenshot_analysis")
+                    if isinstance(shot_meta, dict) and shot_meta.get("diff_path"):
+                        diff_path = Path(str(shot_meta["diff_path"]))
+                        if diff_path.is_file():
+                            evidence_refs.append(
+                                EvidenceRef(
+                                    kind=EvidenceKind.SCREENSHOT,
+                                    path=str(diff_path),
+                                    media_type="image/png",
+                                    sha256=compute_file_sha256(diff_path),
+                                    description=f"Visual diff mask ({persona.name})",
+                                )
                             )
+                    all_visual_issues.extend(qa0["issues"])
+                if vision_provider is not None and shot0.is_file():
+                    all_visual_issues.extend(
+                        _run_vision_check(
+                            vision_provider=vision_provider,
+                            vision_opts=vision_opts,
+                            image_path=shot0,
+                            url=page.url,
+                            persona=persona,
                         )
-                all_visual_issues.extend(qa0["issues"])
+                    )
 
             for step_num in range(1, persona.max_steps + 1):
                 context.check_cancelled()
@@ -223,7 +511,18 @@ def run_web_persona_exploration(
                     max(100, round(step_rem * 1000.0)) if step_rem is not None else opts.timeout_ms
                 )
                 candidates = extract_dom_candidates(page)
-                choice = _pick_next_candidate(candidates, interacted, filled, persona.strategy)
+                pool = _candidate_pool(
+                    candidates,
+                    interacted,
+                    filled,
+                    persona.strategy,
+                    persona.goal,
+                )
+                choice: tuple[str, DOMCandidate, str | None] | None = None
+                if llm_provider is not None and pool:
+                    choice = _llm_choose_candidate(pool, persona, page.url, llm_provider, llm_opts)
+                if choice is None:
+                    choice = pool[0] if pool else None
                 if choice is None:
                     break
 
@@ -234,12 +533,7 @@ def run_web_persona_exploration(
                 fill_val: str | None = None
                 if act_kind == "fill":
                     filled.add(cand.selector)
-                    fill_val = (
-                        persona.seed_inputs.get(cand.element_id)
-                        or persona.seed_inputs.get(cand.name_attr)
-                        or persona.seed_inputs.get("default")
-                        or f"{persona.name}_input"
-                    )
+                    fill_val = _select_fill_value(cand, persona, step_num)
                     page.locator(cand.selector).first.fill(fill_val, timeout=step_timeout_ms)
                 else:
                     interacted.add(cand.selector)
@@ -262,18 +556,21 @@ def run_web_persona_exploration(
 
                 shot_path_str: str | None = None
                 step_shot_bytes: bytes | None = None
-                if opts.capture_screenshots:
+                step_shot_file: Path | None = None
+                if opts.capture_screenshots or vision_provider is not None:
                     raw_shot = page.screenshot(full_page=True)
                     step_shot_bytes = bytes(raw_shot)
-                    shot_file = persona_dir / f"step_{step_num:02d}_{_safe_slug(cand.selector)}.png"
-                    shot_file.write_bytes(step_shot_bytes)
-                    shot_path_str = str(shot_file)
+                    step_shot_file = (
+                        persona_dir / f"step_{step_num:02d}_{_safe_slug(cand.selector)}.png"
+                    )
+                    step_shot_file.write_bytes(step_shot_bytes)
+                    shot_path_str = str(step_shot_file)
                     evidence_refs.append(
                         EvidenceRef(
                             kind=EvidenceKind.SCREENSHOT,
                             path=shot_path_str,
                             media_type="image/png",
-                            sha256=compute_file_sha256(shot_file),
+                            sha256=compute_file_sha256(step_shot_file),
                             description=(
                                 f"Step {step_num} ({persona.name}): {act_kind} {cand.selector}"
                             ),
@@ -300,6 +597,16 @@ def run_web_persona_exploration(
                         )
                     step_visual_issues = list(qa_res["issues"])
                     all_visual_issues.extend(step_visual_issues)
+                if vision_provider is not None and step_shot_file is not None:
+                    vision_issues = _run_vision_check(
+                        vision_provider=vision_provider,
+                        vision_opts=vision_opts,
+                        image_path=step_shot_file,
+                        url=url_after,
+                        persona=persona,
+                    )
+                    step_visual_issues.extend(vision_issues)
+                    all_visual_issues.extend(vision_issues)
 
                 steps.append(
                     CapturedExplorationStep(
@@ -326,6 +633,15 @@ def run_web_persona_exploration(
                 browser.close()
             pw.stop()
 
+    if llm_provider is not None and vision_provider is not None:
+        execution_mode = "vision_and_llm_assisted"
+    elif llm_provider is not None:
+        execution_mode = "llm_assisted"
+    elif vision_provider is not None:
+        execution_mode = "vision_assisted"
+    else:
+        execution_mode = "deterministic_dom"
+
     trace = ExplorationTrace(
         target_url=start_url,
         persona=persona.name,
@@ -337,6 +653,8 @@ def run_web_persona_exploration(
             "steps_captured": len(steps),
             "urls_visited": len(visited_urls),
             "visual_issues": len(all_visual_issues),
+            "execution_mode": execution_mode,
+            "strategy": persona.strategy,
         },
     )
     trace_path = persona_dir / "exploration-trace.json"
@@ -467,6 +785,11 @@ async def _run_mobile_persona_async(
         device_info=persona.to_device_info(),
         visited_urls=[f"mobile://{persona.platform}"],
         steps=steps,
+        summary={
+            "steps_captured": len(steps),
+            "execution_mode": "mobile_rpc",
+            "strategy": persona.strategy,
+        },
     )
     trace_path = persona_dir / "exploration-trace.json"
     trace_path.write_text(
@@ -536,6 +859,7 @@ def replay_exploration_trace(
     evidence_refs: list[EvidenceRef] = []
     proposals: list[HealingProposal] = []
     failed_step: dict[str, Any] | None = None
+    failed_steps: list[dict[str, Any]] = []
     steps_replayed = 0
 
     vp_w = int(trace.device_info.get("viewport_width", 1280))
@@ -616,12 +940,15 @@ def replay_exploration_trace(
                     raise
                 except Exception as exc:
                     # Non-silent rule: record original selector failure cleanly AND propose healing.
-                    failed_step = {
+                    failure_info = {
                         "step_index": step.step_index,
                         "selector": step.selector,
                         "action": step.action,
                         "error": str(exc),
                     }
+                    failed_steps.append(failure_info)
+                    if failed_step is None:
+                        failed_step = failure_info
                     candidates = extract_dom_candidates(page)
                     proposal = propose_non_silent_healing(
                         broken_step=step,
@@ -630,7 +957,8 @@ def replay_exploration_trace(
                     )
                     if proposal is not None:
                         proposals.append(proposal)
-                    break
+                    if not opts.continue_on_error:
+                        break
 
             if opts.capture_screenshots:
                 shot = replay_dir / "replay-final.png"
@@ -650,14 +978,42 @@ def replay_exploration_trace(
                 browser.close()
             pw.stop()
 
+    proposals_path: Path | None = None
+    if proposals:
+        proposals_path = replay_dir / "healing-proposals.json"
+        proposals_path.write_text(
+            json.dumps(
+                {
+                    "exploration_id": trace.exploration_id,
+                    "original_failure_preserved": True,
+                    "healing_proposals": [p.model_dump(mode="json") for p in proposals],
+                },
+                indent=2,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+        evidence_refs.append(
+            EvidenceRef(
+                kind=EvidenceKind.REPORT,
+                path=str(proposals_path),
+                media_type="application/json",
+                sha256=compute_file_sha256(proposals_path),
+                description="Pending non-silent HealingProposal bundle",
+            )
+        )
+
     report = {
         "exploration_id": trace.exploration_id,
         "status": "failed" if failed_step is not None else "passed",
         "original_failure_preserved": True,
+        "execution_mode": "deterministic_replay",
         "steps_replayed": steps_replayed,
         "total_steps": len(trace.steps),
         "failed_step": failed_step,
+        "failed_steps": failed_steps,
         "healing_proposals": [p.model_dump(mode="json") for p in proposals],
+        "healing_proposals_path": str(proposals_path) if proposals_path is not None else None,
     }
     report_path = replay_dir / "replay-report.json"
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")

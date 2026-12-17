@@ -163,6 +163,7 @@ class ExplorationEngineAdapter:
 
         proposals = list(replay_res.get("healing_proposals") or [])
         failed_step = replay_res.get("failed_step")
+        failed_steps = list(replay_res.get("failed_steps") or [])
         evidence_refs = list(replay_res.get("evidence") or [])
         status = EventStatus.FAILED if failed_step is not None else EventStatus.PASSED
         error_obj: ExecutionError | None = None
@@ -170,13 +171,15 @@ class ExplorationEngineAdapter:
             msg = (
                 f"Replay failed at step {failed_step['step_index']} "
                 f"(selector {failed_step['selector']!r}); "
-                f"generated {len(proposals)} pending healing proposal(s)"
+                f"recorded {len(failed_steps) or 1} failed step(s) and "
+                f"{len(proposals)} pending healing proposal(s)"
             )
             error_obj = ExecutionError(
                 error_type="ExplorationReplayFailure",
                 message=msg,
                 details={
                     "failed_step": failed_step,
+                    "failed_steps": failed_steps,
                     "healing_proposals": proposals,
                     "original_failure_preserved": True,
                 },
@@ -198,15 +201,19 @@ class ExplorationEngineAdapter:
             device_info=trace.device_info,
             metrics={
                 "steps_replayed": float(replay_res.get("steps_replayed", 0)),
+                "failed_steps": float(len(failed_steps)),
                 "healing_proposals": float(len(proposals)),
             },
             evidence=evidence_refs,
             error=error_obj,
-            tags=["explore", "replay", "self-healing"],
+            tags=["explore", "replay", "self-healing", "deterministic_replay"],
             metadata={
                 "mode": "replay",
+                "execution_mode": "deterministic_replay",
                 "traceparent": format_traceparent(request.trace_id, span_id),
+                "failed_steps": failed_steps,
                 "healing_proposals": proposals,
+                "healing_proposals_path": replay_res.get("healing_proposals_path"),
                 "original_failure_preserved": True,
             },
         )
@@ -311,6 +318,7 @@ class ExplorationEngineAdapter:
                 else None
             )
 
+            execution_mode = str(trace.summary.get("execution_mode") or "deterministic_dom")
             return EventSchemaV1(
                 run_id=request.run_id,
                 trace_id=request.trace_id,
@@ -332,9 +340,11 @@ class ExplorationEngineAdapter:
                 },
                 evidence=evidence_refs,
                 error=error_obj,
-                tags=["explore", mode, persona.platform],
+                tags=["explore", mode, persona.platform, execution_mode],
                 metadata={
                     "mode": mode,
+                    "execution_mode": execution_mode,
+                    "strategy": persona.strategy,
                     "exploration_id": trace.exploration_id,
                     "traceparent": format_traceparent(request.trace_id, span_id),
                 },

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pluggy
 
+from qamesh.core.contracts.ai import ModelProviderAdapter, VisionAnalyzer
 from qamesh.core.contracts.engine import EngineAdapter
 from qamesh.core.contracts.notifier import NotifierPlugin
 
@@ -24,4 +25,9 @@ class QAMeshHookSpec:
     @hookspec
     def qamesh_register_notifiers(self) -> list[NotifierPlugin]:
         """Return one or more NotifierPlugin instances provided by the plugin."""
+        raise NotImplementedError
+
+    @hookspec
+    def qamesh_register_providers(self) -> list[ModelProviderAdapter | VisionAnalyzer]:
+        """Return optional opt-in ModelProviderAdapter or VisionAnalyzer instances."""
         raise NotImplementedError

@@ -1552,7 +1552,7 @@
         const fill = rec.passed ? STATUS_COLOR.passed : STATUS_COLOR.failed;
         return `<div class="domain-card" style="margin-top:0.45rem;">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span class="strong">${esc(rec.case_name)} <span class="badge badge-neutral">${esc(rec.framework)}</span></span>
+            <span class="strong">${esc(rec.case_name)} <span class="badge badge-neutral">${esc(rec.framework)}</span> <span class="badge badge-neutral">${esc(rec.evaluation_mode || "deterministic")}</span></span>
             <span class="badge ${rec.passed ? "badge-passed" : "badge-failed"}">${(Number(rec.overall_score || 0) * 100).toFixed(1)}%</span>
           </div>
           <div class="score-meter"><div class="score-fill" style="width:${pct.toFixed(1)}%;background:${fill};"></div></div>
@@ -1887,9 +1887,12 @@
           sections.push(`<section class="panel">
             <div class="panel-header"><h3>Autonomous Exploration &amp; Self-Healing Proposals</h3></div>
             <div class="cards-grid">${allExplore.map(({ ev, data }) => `<div class="domain-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:0.35rem;flex-wrap:wrap;">
                 <button class="link-btn strong" data-open-event="${esc(ev.event_id)}">${esc(ev.test_case)}</button>
-                <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+                <div style="display:flex;gap:0.35rem;align-items:center;">
+                  <span class="badge badge-neutral">${esc((ev.metadata && ev.metadata.execution_mode) || "deterministic_dom")}</span>
+                  <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+                </div>
               </div>
               ${data.trace ? `<div class="xs muted mono" style="margin-top:0.35rem;">Visited: ${esc((data.trace.visited_urls || []).join(", "))} (${(data.trace.steps || []).length} steps, ${data.trace.visual_issue_count || 0} visual issues)</div>` : ""}
               ${data.proposals.map(renderHealingCard).join("")}

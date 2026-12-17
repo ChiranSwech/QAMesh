@@ -7,13 +7,19 @@ from qamesh.core.plugins.hookspecs import (
     hookspec,
 )
 from qamesh.core.plugins.registry import (
+    ENGINE_ENTRYPOINT_GROUP,
+    NOTIFIER_ENTRYPOINT_GROUP,
+    PROVIDER_ENTRYPOINT_GROUP,
     PluginRegistry,
     PluginRegistryError,
     build_default_registry,
 )
 
 __all__ = [
+    "ENGINE_ENTRYPOINT_GROUP",
+    "NOTIFIER_ENTRYPOINT_GROUP",
     "PLUGIN_NAMESPACE",
+    "PROVIDER_ENTRYPOINT_GROUP",
     "PluginRegistry",
     "PluginRegistryError",
     "QAMeshHookSpec",

@@ -1,5 +1,16 @@
 """Core adapter and plugin contracts for QAMesh."""
 
+from qamesh.core.contracts.ai import (
+    LLMCompletionRequest,
+    LLMCompletionResponse,
+    ModelProviderAdapter,
+    ProviderMetadata,
+    ProviderType,
+    VisionAnalysisRequest,
+    VisionAnalysisResponse,
+    VisionAnalyzer,
+    VisionFinding,
+)
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -24,8 +35,17 @@ __all__ = [
     "EngineResult",
     "EventCallback",
     "ExecutionRequest",
+    "LLMCompletionRequest",
+    "LLMCompletionResponse",
+    "ModelProviderAdapter",
     "NotificationPayload",
     "NotifierMetadata",
     "NotifierPlugin",
+    "ProviderMetadata",
+    "ProviderType",
     "SessionLock",
+    "VisionAnalysisRequest",
+    "VisionAnalysisResponse",
+    "VisionAnalyzer",
+    "VisionFinding",
 ]

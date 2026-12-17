@@ -9,6 +9,7 @@ from typing import Any, cast
 
 import pluggy
 
+from qamesh.core.contracts.ai import ModelProviderAdapter, ProviderMetadata, VisionAnalyzer
 from qamesh.core.contracts.engine import EngineAdapter, EngineMetadata
 from qamesh.core.contracts.notifier import NotifierMetadata, NotifierPlugin
 from qamesh.core.plugins.hookspecs import PLUGIN_NAMESPACE, QAMeshHookSpec
@@ -17,6 +18,7 @@ logger = logging.getLogger("qamesh.plugins")
 
 ENGINE_ENTRYPOINT_GROUP = "qamesh.engines"
 NOTIFIER_ENTRYPOINT_GROUP = "qamesh.notifiers"
+PROVIDER_ENTRYPOINT_GROUP = "qamesh.providers"
 
 
 class PluginRegistryError(Exception):
@@ -24,13 +26,14 @@ class PluginRegistryError(Exception):
 
 
 class PluginRegistry:
-    """Registry managing pluggy hooks, EngineAdapters, and NotifierPlugins."""
+    """Registry managing pluggy hooks, EngineAdapters, NotifierPlugins, and AI providers."""
 
     def __init__(self) -> None:
         self._pm = pluggy.PluginManager(PLUGIN_NAMESPACE)
         self._pm.add_hookspecs(QAMeshHookSpec)
         self._engines: dict[str, EngineAdapter] = {}
         self._notifiers: dict[str, NotifierPlugin] = {}
+        self._providers: dict[str, ModelProviderAdapter | VisionAnalyzer] = {}
 
     @staticmethod
     def _ensure_engine_adapter(candidate: object) -> EngineAdapter:
@@ -45,6 +48,14 @@ class PluginRegistry:
         if not isinstance(candidate, NotifierPlugin):
             raise PluginRegistryError(
                 f"Object {candidate!r} does not satisfy the NotifierPlugin protocol"
+            )
+        return candidate
+
+    @staticmethod
+    def _ensure_ai_provider(candidate: object) -> ModelProviderAdapter | VisionAnalyzer:
+        if not isinstance(candidate, (ModelProviderAdapter, VisionAnalyzer)):
+            raise PluginRegistryError(
+                f"Object {candidate!r} does not satisfy ModelProviderAdapter or VisionAnalyzer"
             )
         return candidate
 
@@ -63,6 +74,14 @@ class PluginRegistry:
         if name in self._notifiers:
             raise PluginRegistryError(f"Duplicate notifier registration for '{name}'")
         self._notifiers[name] = validated
+
+    def register_provider(self, provider: ModelProviderAdapter | VisionAnalyzer) -> None:
+        """Register an opt-in ModelProviderAdapter or VisionAnalyzer."""
+        validated = self._ensure_ai_provider(provider)
+        name = validated.metadata.name
+        if name in self._providers:
+            raise PluginRegistryError(f"Duplicate AI provider registration for '{name}'")
+        self._providers[name] = validated
 
     def register_plugin(self, plugin: object, name: str | None = None) -> None:
         """Register a pluggy plugin instance and collect any declared adapters."""
@@ -89,13 +108,24 @@ class PluginRegistry:
                 for notifier in raw_notifiers:
                     self.register_notifier(notifier)
 
+        provider_hook = getattr(plugin, "qamesh_register_providers", None)
+        if callable(provider_hook):
+            raw_providers = cast(
+                list[ModelProviderAdapter | VisionAnalyzer] | None,
+                provider_hook(),
+            )
+            if raw_providers is not None:
+                for provider in raw_providers:
+                    self.register_provider(provider)
+
     def load_entrypoint_plugins(
         self,
         engine_group: str = ENGINE_ENTRYPOINT_GROUP,
         notifier_group: str = NOTIFIER_ENTRYPOINT_GROUP,
+        provider_group: str = PROVIDER_ENTRYPOINT_GROUP,
     ) -> None:
         """Load installed entry-point plugins without altering core code."""
-        for group in (engine_group, notifier_group):
+        for group in (engine_group, notifier_group, provider_group):
             for ep in importlib.metadata.entry_points(group=group):
                 if self._pm.has_plugin(ep.name):
                     continue
@@ -111,6 +141,9 @@ class PluginRegistry:
                     continue
                 if isinstance(loaded, NotifierPlugin):
                     self.register_notifier(loaded)
+                    continue
+                if isinstance(loaded, (ModelProviderAdapter, VisionAnalyzer)):
+                    self.register_provider(loaded)
                     continue
                 if callable(loaded) and not isinstance(loaded, type):
                     factory = cast(Callable[[], object], loaded)
@@ -145,6 +178,19 @@ class PluginRegistry:
     def list_notifiers(self) -> list[NotifierMetadata]:
         """Return sorted metadata for all registered notifiers."""
         return [self._notifiers[name].metadata for name in sorted(self._notifiers)]
+
+    def get_provider(self, name: str) -> ModelProviderAdapter | VisionAnalyzer:
+        """Retrieve a registered opt-in ModelProviderAdapter or VisionAnalyzer by name."""
+        if name not in self._providers:
+            available = ", ".join(sorted(self._providers)) or "(none)"
+            raise PluginRegistryError(
+                f"AI provider '{name}' is not registered. Available providers: {available}"
+            )
+        return self._providers[name]
+
+    def list_providers(self) -> list[ProviderMetadata]:
+        """Return sorted metadata for all registered opt-in AI providers."""
+        return [self._providers[name].metadata for name in sorted(self._providers)]
 
 
 def build_default_registry(*, load_entrypoints: bool = True) -> PluginRegistry:

@@ -67,6 +67,10 @@ report_app = typer.Typer(
     help="Serve the interactive web dashboard or export a static report bundle.",
     no_args_is_help=True,
 )
+explore_app = typer.Typer(
+    help="Review, approve, or apply exploration self-healing proposals.",
+    no_args_is_help=True,
+)
 app.add_typer(engines_app, name="engines")
 app.add_typer(notifiers_app, name="notifiers")
 app.add_typer(runs_app, name="runs")
@@ -74,6 +78,7 @@ app.add_typer(plan_app, name="plan")
 app.add_typer(plugin_app, name="plugin")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(report_app, name="report")
+app.add_typer(explore_app, name="explore")
 
 _REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html"})
 
@@ -249,6 +254,16 @@ def doctor(
         checks["sqlite_path"] = str(cfg.storage.sqlite_path)
         checks["registered_engines"] = [meta.name for meta in registry.list_engines()]
         checks["registered_notifiers"] = [meta.name for meta in registry.list_notifiers()]
+        checks["registered_providers"] = [
+            {
+                "name": meta.name,
+                "provider_type": meta.provider_type,
+                "enabled": (
+                    cfg.providers[meta.name].enabled if meta.name in cfg.providers else False
+                ),
+            }
+            for meta in registry.list_providers()
+        ]
     except (ConfigError, PluginRegistryError, StorageError) as exc:
         healthy = False
         checks["error"] = str(exc)
@@ -275,6 +290,14 @@ def doctor(
             typer.echo(f"  sqlite:  {checks['sqlite_path']}")
             engines = ", ".join(checks["registered_engines"]) or "(none)"
             typer.echo(f"  engines: {engines}")
+            providers = (
+                ", ".join(
+                    f"{p['name']}({'enabled' if p['enabled'] else 'disabled'})"
+                    for p in checks.get("registered_providers", [])
+                )
+                or "(none)"
+            )
+            typer.echo(f"  providers: {providers}")
         else:
             typer.echo(f"  error:   {checks['error']}", err=True)
 
@@ -1213,6 +1236,86 @@ def report_export_cmd(
         )
         if summary.get("standalone_report_file"):
             typer.echo(f"  standalone_html={summary['standalone_report_file']}")
+
+
+@explore_app.command("approve")
+def explore_approve_command(
+    proposal_file: Annotated[
+        Path,
+        typer.Argument(
+            help=(
+                "Path to healing-proposals.json, replay-report.json, "
+                "or single HealingProposal JSON."
+            )
+        ),
+    ],
+    proposal_id: Annotated[
+        str | None,
+        typer.Option("--proposal-id", help="Specific proposal ID if multiple proposals exist."),
+    ] = None,
+    target_file: Annotated[
+        Path | None,
+        typer.Option("--target-file", help="Workspace file to patch when --apply is specified."),
+    ] = None,
+    apply_patch: Annotated[
+        bool,
+        typer.Option("--apply", help="Apply proposed selector replacement to target file."),
+    ] = False,
+    reject: Annotated[
+        bool,
+        typer.Option("--reject", help="Reject the healing proposal instead of approving it."),
+    ] = False,
+    approved: Annotated[
+        bool,
+        typer.Option("--approved/--no-approved", help="Confirm approval or patch application."),
+    ] = True,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Confirm approval non-interactively."),
+    ] = False,
+    root: Annotated[
+        Path | None,
+        typer.Option("--root", help="Workspace root directory bounding target_file edits."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Output approval result as JSON."),
+    ] = False,
+) -> None:
+    """Explicitly approve, reject, or apply a non-silent HealingProposal."""
+    from qamesh.engines.explore import apply_or_update_healing_proposal
+
+    workspace_root = (root or Path.cwd()).resolve()
+    decision: Literal["approved", "rejected"] = "rejected" if reject else "approved"
+    effective_approved = approved or yes
+
+    try:
+        result = apply_or_update_healing_proposal(
+            proposal_file=proposal_file.resolve(),
+            root_dir=workspace_root,
+            decision=decision,
+            proposal_id=proposal_id,
+            target_file=target_file,
+            apply_patch=apply_patch,
+            approved=effective_approved,
+            actor="cli_human",
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        typer.echo(f"Healing proposal action failed: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        _print_json(result)
+        return
+
+    typer.echo(
+        f"Healing proposal {result['proposal_id']} -> {result['status']} "
+        f"(original_failure_preserved={result['original_failure_preserved']})"
+    )
+    if result.get("applied_target_file"):
+        typer.echo(f"  patched: {result['applied_target_file']}")
+    if result.get("patch_diff"):
+        typer.echo(result["patch_diff"])
 
 
 def main() -> None:

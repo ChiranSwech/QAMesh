@@ -184,6 +184,7 @@ export interface FlakyTestInsight {
   classification: "stable" | "flaky" | "consistently_failing";
   last_status: EventStatus;
   last_run_id: string;
+  history?: string[];
 }
 
 export interface FlakinessReport {
@@ -215,7 +216,77 @@ export interface EvidenceExcerpt {
   exists: boolean;
   size_bytes: number | null;
   sha256: string | null;
+  integrity_verified?: boolean | null;
   excerpt: string | null;
+}
+
+export interface HttpExchangeItem {
+  method: string;
+  url: string;
+  status_code?: number;
+  elapsed_ms?: number;
+  request_headers?: Record<string, string>;
+  response_headers?: Record<string, string>;
+  request_body?: unknown;
+  response_body?: unknown;
+  request_traceparent?: string;
+  response_traceparent?: string;
+  failure?: unknown;
+  resource_type?: string;
+}
+
+export interface EvalMetricItem {
+  metric_name: string;
+  score: number;
+  threshold?: number | null;
+  passed: boolean;
+  reason?: string | null;
+}
+
+export interface EvalRecordItem {
+  framework: string;
+  case_name: string;
+  overall_score: number;
+  passed: boolean;
+  evaluation_mode?: string;
+  metrics?: EvalMetricItem[];
+  prompt?: string | null;
+  actual_output?: string | null;
+  expected_output?: string | null;
+  latency_ms?: number | null;
+  cost_usd?: number | null;
+  model_name?: string | null;
+}
+
+export interface HealingProposalItem {
+  proposal_id?: string;
+  target_step_index?: number;
+  target_test?: string;
+  original_selector: string;
+  proposed_selector: string;
+  confidence?: number;
+  strategy?: string;
+  rationale?: string;
+  status?: string;
+  patch_diff?: string;
+}
+
+export interface ExplorationTracePayload {
+  exploration_id?: string;
+  target_url?: string;
+  persona?: string;
+  visited_urls?: string[];
+  steps?: unknown[];
+  visual_issue_count?: number;
+  summary?: Record<string, unknown>;
+}
+
+export interface ScreenshotGalleryItem {
+  evidenceId: string;
+  url: string;
+  title: string;
+  sha256: string | null;
+  integrityVerified: boolean | null;
 }
 
 export interface RunDetailPayload {

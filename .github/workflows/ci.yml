@@ -74,7 +74,7 @@ jobs:
           uv run --no-project --python .clean-venv qamesh doctor --json
           uv run --no-project --python .clean-venv qamesh engines list --json
           uv run --no-project --python .clean-venv qamesh run --engine dummy --json
-          uv run --no-project --python .clean-venv qamesh report export --out .clean-report --json
+          uv run --no-project --python .clean-venv python -c "import json, os, pathlib, shutil, subprocess, sys; d=pathlib.Path('.clean-iso-cwd'); d.mkdir(exist_ok=True); q=str(pathlib.Path(sys.executable).parent / ('qamesh.exe' if os.name=='nt' else 'qamesh')); out=subprocess.check_output([q, 'report', 'export', '--out', '../.clean-report', '--json'], cwd=d, text=True); data=json.loads(out); assert data.get('assets_bundled') is True, data"
           uv run --no-project --python .clean-venv qamesh plugin scaffold clean_ext --kind engine --out .clean-plugin --json
           uv pip install --python .clean-venv ./.clean-plugin/qamesh-clean-ext
           uv run --no-project --python .clean-venv qamesh engines list --json > .clean-engines.json

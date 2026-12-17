@@ -32,6 +32,9 @@ class EvalResultRecord(BaseModel):
     latency_ms: float | None = Field(default=None, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
     model_name: str | None = None
+    evaluation_mode: Literal["deterministic", "report_import", "promptfoo_cli", "llm_provider"] = (
+        "deterministic"
+    )
     prompt: str | None = None
     actual_output: str | None = None
     expected_output: str | None = None
@@ -60,7 +63,9 @@ class EvalsEngineOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["auto", "deepeval", "ragas", "promptfoo", "deterministic"] = "auto"
+    mode: Literal["auto", "deepeval", "ragas", "promptfoo", "deterministic", "llm_provider"] = (
+        "auto"
+    )
     cases: list[EvalCaseSpec] = Field(default_factory=list)
     deepeval_report_path: str | None = None
     ragas_report_path: str | None = None
@@ -69,3 +74,5 @@ class EvalsEngineOptions(BaseModel):
     promptfoo_command: list[str] | None = None
     promptfoo_args: list[str] = Field(default_factory=list)
     pass_threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    ai_provider: str | None = None
+    ai_rubric: str | None = None

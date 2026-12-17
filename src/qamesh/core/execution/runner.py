@@ -128,6 +128,20 @@ class ExecutionRunner:
             )
         ]
 
+    def _resolve_enabled_providers(self) -> dict[str, tuple[object, dict[str, object]]]:
+        """Resolve and validate only explicitly enabled opt-in AI/vision providers."""
+        resolved: dict[str, tuple[object, dict[str, object]]] = {}
+        for name, cfg in self._config.providers.items():
+            if not cfg.enabled:
+                continue
+            provider = self._registry.get_provider(name)
+            opts: dict[str, object] = cast(dict[str, object], dict(cfg.options))
+            if cfg.model is not None and "model" not in opts:
+                opts["model"] = cfg.model
+            provider.validate_config(opts)
+            resolved[name] = (provider, opts)
+        return resolved
+
     def run(
         self,
         engines: Sequence[str] | None = None,
@@ -147,6 +161,7 @@ class ExecutionRunner:
             requested=engines,
             engine_options_override=engine_options_override,
         )
+        enabled_providers = self._resolve_enabled_providers()
         run_id = new_run_id()
         resolved_trace_id = trace_id if trace_id is not None else new_trace_id()
         started_at = datetime.now(UTC)
@@ -245,6 +260,7 @@ class ExecutionRunner:
                     artifacts_dir=engine_artifacts,
                     on_event=_on_event,
                     session_locks=self._session_locks,
+                    ai_providers=enabled_providers,
                     deadline_monotonic=deadline_monotonic,
                 )
                 request = ExecutionRequest(

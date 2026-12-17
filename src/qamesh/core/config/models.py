@@ -55,6 +55,16 @@ class NotifierInstanceConfig(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
 
 
+class ProviderInstanceConfig(BaseModel):
+    """Opt-in configuration block for an optional LLM or Vision provider plugin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    model: str | None = None
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
 class PermissionProfile(StrEnum):
     """Governance profiles controlling what actions MCP/automation callers may invoke."""
 
@@ -92,3 +102,4 @@ class QAMeshConfig(BaseModel):
     mcp: MCPConfig = Field(default_factory=MCPConfig)
     engines: dict[str, EngineInstanceConfig] = Field(default_factory=dict)
     notifiers: dict[str, NotifierInstanceConfig] = Field(default_factory=dict)
+    providers: dict[str, ProviderInstanceConfig] = Field(default_factory=dict)

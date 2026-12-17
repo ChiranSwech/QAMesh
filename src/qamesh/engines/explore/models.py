@@ -113,7 +113,10 @@ class HealingProposal(BaseModel):
     strategy: str
     rationale: str
     original_failure_preserved: Literal[True] = True
-    status: Literal["pending_approval", "approved", "rejected"] = "pending_approval"
+    status: Literal["pending_approval", "approved", "applied", "rejected"] = "pending_approval"
+    approved_by: str | None = None
+    approved_at: str | None = None
+    applied_target_file: str | None = None
     patch_diff: str
 
 
@@ -149,3 +152,8 @@ class ExploreEngineOptions(BaseModel):
     compile_draft: bool = False
     draft_format: Literal["pytest", "yaml"] = "pytest"
     session_id: str | None = None
+    continue_on_error: bool = False
+    ai_provider: str | None = None
+    vision_provider: str | None = None
+    ai_goal_planning: bool = False
+    use_vision_qa: bool = False

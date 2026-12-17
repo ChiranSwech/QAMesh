@@ -7,7 +7,7 @@ import json
 import shutil
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from qamesh.core.config import (
     ConfigError,
@@ -725,6 +725,7 @@ class QAMeshMCPService:
         trace_path: str,
         trace_id: str | None = None,
         timeout_seconds: float | None = None,
+        continue_on_error: bool = False,
     ) -> dict[str, Any]:
         cfg, policy, _, registry, store = self._open_runtime()
         try:
@@ -752,17 +753,23 @@ class QAMeshMCPService:
                     "explore": {
                         "mode": "replay",
                         "replay_trace_path": str(resolved_trace),
+                        "continue_on_error": continue_on_error,
                     }
                 },
                 trace_id=trace_id,
             )
             summary = self._format_execution_fact_response(run_record, events)
             proposals: list[dict[str, Any]] = []
+            failed_steps: list[dict[str, Any]] = []
             for ev in events:
                 raw_props = ev.metadata.get("healing_proposals")
                 if isinstance(raw_props, list):
                     proposals.extend(raw_props)
+                raw_failed = ev.metadata.get("failed_steps")
+                if isinstance(raw_failed, list):
+                    failed_steps.extend(raw_failed)
             summary["healing_proposals"] = proposals
+            summary["failed_steps"] = failed_steps
             summary["original_failure_preserved"] = True
             return summary
         finally:
@@ -829,6 +836,50 @@ class QAMeshMCPService:
             "requires_approval": True,
             "content": rendered,
         }
+
+    def approve_healing_proposal(
+        self,
+        *,
+        proposal_path: str,
+        proposal_id: str | None = None,
+        decision: str = "approved",
+        target_file: str | None = None,
+        apply_patch: bool = False,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        from qamesh.engines.explore import apply_or_update_healing_proposal
+
+        cfg, policy, _ = self.load_config_and_policy()
+        policy.require_author("approve_healing_proposal")
+        norm_decision = decision.strip().lower()
+        if norm_decision not in {"approved", "rejected"}:
+            raise ValueError("decision must be 'approved' or 'rejected'")
+
+        artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
+        resolved_proposal = self._resolve_confined_path(
+            proposal_path,
+            allowed_roots=(self._root_dir, artifacts_root),
+            label="proposal_path",
+        )
+        resolved_target = (
+            self._resolve_confined_path(
+                target_file,
+                allowed_roots=(self._root_dir,),
+                label="target_file",
+            )
+            if target_file is not None
+            else None
+        )
+        return apply_or_update_healing_proposal(
+            proposal_file=resolved_proposal,
+            root_dir=self._root_dir,
+            decision=cast(Literal["approved", "rejected"], norm_decision),
+            proposal_id=proposal_id,
+            target_file=resolved_target,
+            apply_patch=apply_patch,
+            approved=approved,
+            actor="mcp_author",
+        )
 
     @staticmethod
     def _format_execution_fact_response(

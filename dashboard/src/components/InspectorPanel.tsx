@@ -1,21 +1,38 @@
-import { Download, FileCode, GitBranch, Image, ShieldAlert } from "lucide-react";
-import type { EventSchemaV1, EvidenceExcerpt, TraceDetailPayload } from "../api/types";
+import { Download, FileCode, GitBranch, Image, Maximize2, ShieldAlert } from "lucide-react";
+import type {
+  EventSchemaV1,
+  EvidenceExcerpt,
+  RunDetailPayload,
+  ScreenshotGalleryItem,
+  TraceDetailPayload,
+} from "../api/types";
 import { formatDuration } from "../utils/chartData";
+import {
+  extractEventHttpExchanges,
+  parseA11yPayloads,
+  parseEvalRecords,
+  parseExploreData,
+} from "../utils/domainParsers";
+import { HttpExchangeCard } from "./HttpExchangeCard";
 
 interface InspectorPanelProps {
+  runDetail: RunDetailPayload | null;
   event: EventSchemaV1 | null;
   traceDetail: TraceDetailPayload | null;
   evidenceExcerpts: Record<string, EvidenceExcerpt>;
   evidenceUrls: Record<string, string>;
   onSelectSpanEvent: (runId: string, eventId: string) => void;
+  onOpenShot: (shot: ScreenshotGalleryItem) => void;
 }
 
 export function InspectorPanel({
+  runDetail,
   event,
   traceDetail,
   evidenceExcerpts,
   evidenceUrls,
   onSelectSpanEvent,
+  onOpenShot,
 }: InspectorPanelProps) {
   if (!event && !traceDetail) {
     return (
@@ -40,6 +57,12 @@ export function InspectorPanel({
     event && Array.isArray(event.metadata.correlated_traceparents)
       ? (event.metadata.correlated_traceparents as string[])
       : [];
+
+  const httpExchanges =
+    event && runDetail ? extractEventHttpExchanges(runDetail, event) : [];
+  const a11yAudits = event && runDetail ? parseA11yPayloads(runDetail, event) : [];
+  const evalRecords = event && runDetail ? parseEvalRecords(runDetail, event) : [];
+  const exploreData = event && runDetail ? parseExploreData(runDetail, event) : null;
 
   return (
     <aside className="panel inspector-panel">
@@ -123,6 +146,82 @@ export function InspectorPanel({
             </div>
           )}
 
+          {httpExchanges.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">HTTP Exchanges &amp; cURL ({httpExchanges.length})</div>
+              {httpExchanges.map((ex, idx) => (
+                <HttpExchangeCard key={`${ex.url}-${idx}`} exchange={ex} />
+              ))}
+            </div>
+          )}
+
+          {a11yAudits.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">Accessibility Summary ({a11yAudits.length})</div>
+              {a11yAudits.map((audit, idx) => {
+                const viols = audit.violations ?? [];
+                const geom = audit.geometry?.issues ?? audit.issues ?? [];
+                return (
+                  <div className="evidence-card" key={`a11y-${idx}`}>
+                    <div className="evidence-head">
+                      <span className="small strong">{audit.scanner ?? "accessibility"}</span>
+                      <span className="mono small">
+                        <span className="rose">{viols.length} violations</span> ·{" "}
+                        <span className="amber">{geom.length} geometry</span>
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {evalRecords.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">AI Evaluation Scorecard</div>
+              {evalRecords.map((rec, idx) => (
+                <div className="evidence-card" key={`eval-${idx}`}>
+                  <div className="evidence-head">
+                    <span className="small strong">{rec.case_name}</span>
+                    <span className={`badge ${rec.passed ? "badge-passed" : "badge-failed"}`}>
+                      {(rec.overall_score * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="metrics-pills">
+                    <span className="badge badge-neutral">{rec.framework}</span>
+                    {rec.evaluation_mode && (
+                      <span className="badge badge-neutral">{rec.evaluation_mode}</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {exploreData && exploreData.proposals.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">
+                Non-Silent Healing Proposals ({exploreData.proposals.length})
+              </div>
+              {exploreData.proposals.map((prop, idx) => (
+                <div className="healing-card" key={prop.proposal_id ?? idx}>
+                  <div className="domain-card-head">
+                    <span className="small strong">{prop.target_test ?? "Selector Proposal"}</span>
+                    <span className="badge badge-error">
+                      {Math.round((prop.confidence ?? 0) * 100)}% ·{" "}
+                      {prop.status ?? "pending_approval"}
+                    </span>
+                  </div>
+                  <div className="mono small">
+                    <div className="rose">- {prop.original_selector}</div>
+                    <div className="emerald">+ {prop.proposed_selector}</div>
+                  </div>
+                  {prop.patch_diff && <pre className="code-block">{prop.patch_diff}</pre>}
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="subbox">
             <div className="subbox-title">Artifacts & Evidence ({event.evidence.length})</div>
             {event.evidence.length === 0 ? (
@@ -146,12 +245,33 @@ export function InspectorPanel({
                       </div>
                       <div className="muted mono small wrap-break">{ref.path}</div>
                       {ref.sha256 && (
-                        <div className="muted mono small">sha256: {ref.sha256.slice(0, 16)}...</div>
+                        <div className="muted mono small">
+                          sha256: {ref.sha256.slice(0, 16)}...
+                          {excerpt?.integrity_verified === false && (
+                            <span className="rose strong"> · INTEGRITY MISMATCH</span>
+                          )}
+                        </div>
                       )}
                       {isImage && (
-                        <div className="shot-preview">
+                        <button
+                          type="button"
+                          className="shot-preview shot-preview-btn"
+                          onClick={() =>
+                            onOpenShot({
+                              evidenceId: ref.evidence_id,
+                              url,
+                              title: `${event.test_case} · ${ref.description ?? ref.path}`,
+                              sha256: ref.sha256,
+                              integrityVerified: excerpt?.integrity_verified ?? null,
+                            })
+                          }
+                          title="Click to inspect screenshot in Lightbox"
+                        >
                           <img src={url} alt={ref.description ?? ref.path} loading="lazy" />
-                        </div>
+                          <span className="shot-zoom-hint small">
+                            <Maximize2 size={12} /> Zoom in Lightbox
+                          </span>
+                        </button>
                       )}
                       {excerpt?.excerpt && <pre className="code-block">{excerpt.excerpt}</pre>}
                       {ref.kind === "trace" && (

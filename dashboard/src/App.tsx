@@ -1,15 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
-import { RefreshCw, ShieldCheck, Terminal } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowLeftRight, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
 import { dashboardClient, type DataSourceMode } from "./api/client";
 import type {
   DashboardOverview,
   EventSchemaV1,
   RunDetailPayload,
+  ScreenshotGalleryItem,
   TraceDetailPayload,
 } from "./api/types";
 import { InspectorPanel } from "./components/InspectorPanel";
+import { LightboxModal } from "./components/LightboxModal";
+import { RunCompareView } from "./components/RunCompareView";
 import { RunTimelineView } from "./components/RunTimelineView";
 import { TrendsView } from "./components/TrendsView";
+import { collectRunScreenshots } from "./utils/domainParsers";
 
 export function App() {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
@@ -17,6 +21,8 @@ export function App() {
   const [selectedRun, setSelectedRun] = useState<RunDetailPayload | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<EventSchemaV1 | null>(null);
   const [selectedTrace, setSelectedTrace] = useState<TraceDetailPayload | null>(null);
+  const [compareMode, setCompareMode] = useState<boolean>(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,6 +42,8 @@ export function App() {
 
   const openRun = useCallback(async (runId: string, focusEventId?: string) => {
     setError(null);
+    setCompareMode(false);
+    setLightboxIndex(null);
     try {
       const detail = await dashboardClient.loadRunDetail(runId);
       setSelectedRun(detail);
@@ -57,10 +65,11 @@ export function App() {
     }
   }, []);
 
-  const openTrace = useCallback(
-    async (traceId: string) => {
-      setError(null);
-      try {
+  const openTrace = useCallback(async (traceId: string) => {
+    setError(null);
+    setCompareMode(false);
+    setLightboxIndex(null);
+    try {
         const trace = await dashboardClient.loadTraceDetail(traceId);
         setSelectedTrace(trace);
         const firstRun = trace.trace_report.runs[0];
@@ -81,8 +90,23 @@ export function App() {
     setSelectedRun(null);
     setSelectedEvent(null);
     setSelectedTrace(null);
+    setCompareMode(false);
+    setLightboxIndex(null);
     window.location.hash = "#/";
   }, []);
+
+  const runScreenshots = useMemo(
+    () => (selectedRun ? collectRunScreenshots(selectedRun) : []),
+    [selectedRun]
+  );
+
+  const openShotInLightbox = useCallback(
+    (shot: ScreenshotGalleryItem) => {
+      const idx = runScreenshots.findIndex((item) => item.evidenceId === shot.evidenceId);
+      setLightboxIndex(idx >= 0 ? idx : 0);
+    },
+    [runScreenshots]
+  );
 
   useEffect(() => {
     void loadInitial();
@@ -121,6 +145,19 @@ export function App() {
           </div>
         </div>
         <div className="topbar-actions">
+          {overview && overview.runs.length >= 2 && (
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => {
+                setSelectedRun(null);
+                setSelectedEvent(null);
+                setCompareMode((prev) => !prev);
+              }}
+            >
+              <ArrowLeftRight size={14} /> {compareMode ? "Overview" : "Compare Runs"}
+            </button>
+          )}
           <span className={`pill mono ${dataMode === "static" ? "amber" : "emerald"}`}>
             <Terminal size={12} /> {dataMode === "static" ? "STATIC EXPORT" : "LIVE SERVER"}
           </span>
@@ -142,6 +179,14 @@ export function App() {
         <main className="main-single">
           <div className="panel">Loading QAMesh runs and quality trends...</div>
         </main>
+      ) : overview && compareMode && !selectedRun ? (
+        <main className="main-single">
+          <RunCompareView
+            runs={overview.runs}
+            onOpenRunEvent={(runId, eventId) => void openRun(runId, eventId)}
+            onBack={backToTrends}
+          />
+        </main>
       ) : overview && selectedRun ? (
         <main className="main-split">
           <div className="main-primary">
@@ -150,15 +195,18 @@ export function App() {
               selectedEventId={selectedEvent?.event_id ?? null}
               onSelectEvent={setSelectedEvent}
               onSelectTrace={(tid) => void openTrace(tid)}
+              onOpenShot={openShotInLightbox}
               onBack={backToTrends}
             />
           </div>
           <InspectorPanel
+            runDetail={selectedRun}
             event={selectedEvent}
             traceDetail={selectedTrace}
             evidenceExcerpts={selectedRun.evidence_excerpts}
             evidenceUrls={selectedRun.evidence_urls}
             onSelectSpanEvent={(runId, eventId) => void openRun(runId, eventId)}
+            onOpenShot={openShotInLightbox}
           />
         </main>
       ) : overview ? (
@@ -170,6 +218,13 @@ export function App() {
           />
         </main>
       ) : null}
+
+      <LightboxModal
+        items={runScreenshots}
+        activeIndex={lightboxIndex}
+        onClose={() => setLightboxIndex(null)}
+        onStep={(idx) => setLightboxIndex(idx)}
+      />
     </div>
   );
 }

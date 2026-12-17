@@ -14,6 +14,7 @@ from qamesh.core.config.models import (
     MCPConfig,
     NotifierInstanceConfig,
     PermissionProfile,
+    ProviderInstanceConfig,
     QAMeshConfig,
     StorageConfig,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "MCPConfig",
     "NotifierInstanceConfig",
     "PermissionProfile",
+    "ProviderInstanceConfig",
     "QAMeshConfig",
     "StorageConfig",
     "find_config_file",

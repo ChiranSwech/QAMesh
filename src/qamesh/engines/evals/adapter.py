@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from qamesh.core.config import redact_secrets
+from qamesh.core.contracts.ai import LLMCompletionRequest, ModelProviderAdapter
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -35,7 +36,7 @@ from qamesh.core.events.trace import format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.core.plugins.hookspecs import hookimpl
-from qamesh.engines.evals.models import EvalResultRecord, EvalsEngineOptions
+from qamesh.engines.evals.models import EvalMetricScore, EvalResultRecord, EvalsEngineOptions
 from qamesh.engines.evals.normalizers import (
     evaluate_deterministic_cases,
     normalize_deepeval_payload,
@@ -46,6 +47,26 @@ from qamesh.engines.evals.normalizers import (
 
 def _safe_slug(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_")[:80] or "eval_case"
+
+
+def _parse_llm_judge_json(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    raise RuntimeError(f"AI judge returned non-JSON payload: {cleaned[:240]}")
 
 
 class EvalsEngineAdapter:
@@ -111,7 +132,9 @@ class EvalsEngineAdapter:
             records.extend(pf_records)
             if pf_timeout_event is not None:
                 promptfoo_timeout_events.append(pf_timeout_event)
-        if opts.cases:
+        if opts.mode == "llm_provider" or (opts.ai_provider is not None and opts.cases):
+            records.extend(self._run_llm_provider_eval(opts, context))
+        elif opts.cases:
             records.extend(
                 evaluate_deterministic_cases(opts.cases, default_threshold=opts.pass_threshold)
             )
@@ -189,6 +212,7 @@ class EvalsEngineAdapter:
                 device_info={
                     "framework": rec.framework,
                     "model_name": rec.model_name or "deterministic",
+                    "evaluation_mode": rec.evaluation_mode,
                 },
                 metrics=metrics_map,
                 evidence=[
@@ -201,8 +225,12 @@ class EvalsEngineAdapter:
                     )
                 ],
                 error=err,
-                tags=["evals", rec.framework],
-                metadata={"framework": rec.framework, "traceparent": traceparent},
+                tags=["evals", rec.framework, rec.evaluation_mode],
+                metadata={
+                    "framework": rec.framework,
+                    "evaluation_mode": rec.evaluation_mode,
+                    "traceparent": traceparent,
+                },
             )
             context.emit(ev)
             events.append(ev)
@@ -226,7 +254,11 @@ class EvalsEngineAdapter:
             status=run_status,
             events=events,
             exit_code=exit_code,
-            summary={"evaluated": len(events), "passed": sum(1 for r in records if r.passed)},
+            summary={
+                "evaluated": len(events),
+                "passed": sum(1 for r in records if r.passed),
+                "evaluation_modes": sorted({r.evaluation_mode for r in records}),
+            },
         )
 
     def _run_promptfoo_subprocess(
@@ -323,7 +355,145 @@ class EvalsEngineAdapter:
         payload = json.loads(out_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return [], None
-        return normalize_promptfoo_payload(payload, default_threshold=opts.pass_threshold), None
+        return (
+            normalize_promptfoo_payload(
+                payload,
+                default_threshold=opts.pass_threshold,
+                evaluation_mode="promptfoo_cli",
+            ),
+            None,
+        )
+
+    def _run_llm_provider_eval(
+        self,
+        opts: EvalsEngineOptions,
+        context: EngineContext,
+    ) -> list[EvalResultRecord]:
+        resolved = context.resolve_ai_provider(opts.ai_provider, kind="llm")
+        if resolved is None or not isinstance(resolved[0], ModelProviderAdapter):
+            if opts.ai_provider:
+                raise RuntimeError(
+                    f"Requested AI provider '{opts.ai_provider}' is not enabled or registered "
+                    "for Evals engine."
+                )
+            raise RuntimeError(
+                "Evals mode 'llm_provider' requires at least one enabled ModelProviderAdapter "
+                "configured under 'providers'."
+            )
+        if not opts.cases:
+            raise ValueError("Evals 'llm_provider' mode requires non-empty 'cases'.")
+
+        provider_obj, provider_opts = resolved
+        if not isinstance(provider_obj, ModelProviderAdapter):
+            raise RuntimeError("Resolved AI provider does not implement ModelProviderAdapter.")
+        provider: ModelProviderAdapter = provider_obj
+        rubric = opts.ai_rubric or (
+            "Grade the candidate response from 0.0 to 1.0 against accuracy, completeness, and "
+            "groundedness. Return strict JSON with keys 'score' (float 0..1), 'passed' (bool), "
+            "and 'reason' (string)."
+        )
+        default_model = (
+            str(provider_opts.get("model"))
+            if isinstance(provider_opts.get("model"), str) and provider_opts.get("model")
+            else None
+        )
+
+        out: list[EvalResultRecord] = []
+        for case in opts.cases:
+            context.check_cancelled()
+            threshold = case.min_score if case.min_score is not None else opts.pass_threshold
+            total_latency = 0.0
+            has_latency = False
+            total_cost = 0.0
+            has_cost = False
+
+            actual_output = case.actual_output
+            model_name = case.model_name or default_model
+            if actual_output is None:
+                gen_resp = provider.complete(
+                    LLMCompletionRequest(
+                        prompt=case.prompt,
+                        system_prompt="Provide a concise, accurate answer.",
+                        model=model_name,
+                    ),
+                    config=provider_opts,
+                )
+                actual_output = gen_resp.text
+                model_name = gen_resp.model
+                if gen_resp.latency_ms is not None:
+                    total_latency += gen_resp.latency_ms
+                    has_latency = True
+                if gen_resp.cost_usd is not None:
+                    total_cost += gen_resp.cost_usd
+                    has_cost = True
+
+            judge_parts = [f"Prompt: {case.prompt}", f"Actual output: {actual_output}"]
+            if case.expected_output:
+                judge_parts.append(f"Expected output: {case.expected_output}")
+            if case.retrieval_context:
+                ctx_joined = "\n- ".join(case.retrieval_context)
+                judge_parts.append(f"Retrieval context:\n- {ctx_joined}")
+            judge_resp = provider.complete(
+                LLMCompletionRequest(
+                    prompt="\n\n".join(judge_parts),
+                    system_prompt=rubric,
+                    model=model_name,
+                    json_mode=True,
+                ),
+                config=provider_opts,
+            )
+            if judge_resp.latency_ms is not None:
+                total_latency += judge_resp.latency_ms
+                has_latency = True
+            if judge_resp.cost_usd is not None:
+                total_cost += judge_resp.cost_usd
+                has_cost = True
+
+            parsed = _parse_llm_judge_json(judge_resp.text)
+            raw_score = parsed.get("score")
+            if not isinstance(raw_score, (int, float)) or isinstance(raw_score, bool):
+                raise RuntimeError(
+                    f"AI provider '{judge_resp.provider_name}' judge response missing numeric "
+                    "'score'."
+                )
+            score = round(min(1.0, max(0.0, float(raw_score))), 4)
+            passed_raw = parsed.get("passed")
+            passed = bool(passed_raw) if isinstance(passed_raw, bool) else (score >= threshold)
+            reason = str(parsed.get("reason") or "") or None
+            fw_name = (
+                provider.metadata.name if case.framework == "deterministic" else case.framework
+            )
+
+            out.append(
+                EvalResultRecord(
+                    framework=fw_name,
+                    case_name=case.name,
+                    overall_score=score,
+                    passed=passed,
+                    metrics=[
+                        EvalMetricScore(
+                            metric_name="llm_judge",
+                            score=score,
+                            threshold=threshold,
+                            passed=passed,
+                            reason=reason,
+                        )
+                    ],
+                    latency_ms=round(total_latency, 3) if has_latency else None,
+                    cost_usd=round(total_cost, 6) if has_cost else None,
+                    model_name=judge_resp.model,
+                    evaluation_mode="llm_provider",
+                    prompt=case.prompt,
+                    actual_output=actual_output,
+                    expected_output=case.expected_output,
+                    metadata={
+                        "provider": judge_resp.provider_name,
+                        "rubric": rubric,
+                        "tags": list(case.tags),
+                    },
+                )
+            )
+        return out
 
     def teardown(self, context: EngineContext) -> None:
         self._initialized = False

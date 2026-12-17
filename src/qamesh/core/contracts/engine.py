@@ -9,10 +9,11 @@ from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from qamesh.core.contracts.ai import ModelProviderAdapter, VisionAnalyzer
 from qamesh.core.events.schema_v1 import EventSchemaV1, LayerType, RunStatus
 
 EventCallback = Callable[[EventSchemaV1], None]
@@ -92,6 +93,7 @@ class EngineContext:
     on_event: EventCallback | None = None
     session_locks: SessionLock | None = None
     shared_state: dict[str, Any] = field(default_factory=dict[str, Any])
+    ai_providers: dict[str, Any] = field(default_factory=dict[str, Any])
     cancel_event: threading.Event = field(default_factory=threading.Event)
     deadline_monotonic: float | None = None
     _cancel_hooks: list[Callable[[], None]] = field(
@@ -142,6 +144,42 @@ class EngineContext:
         for hook in hooks:
             with suppress(Exception):
                 hook()
+
+    def resolve_ai_provider(
+        self,
+        name: str | None = None,
+        *,
+        kind: Literal["llm", "vision"] | None = None,
+    ) -> tuple[ModelProviderAdapter | VisionAnalyzer, dict[str, Any]] | None:
+        """Resolve an explicitly enabled AI/vision provider bound to this context."""
+        candidates: list[tuple[str, Any]]
+        if name is not None:
+            if name not in self.ai_providers:
+                return None
+            candidates = [(name, self.ai_providers[name])]
+        else:
+            candidates = list(self.ai_providers.items())
+
+        for _, entry in candidates:
+            if isinstance(entry, tuple):
+                entry_tuple = cast(tuple[object, object], entry)
+                if len(entry_tuple) != 2:
+                    continue
+                provider_obj, opts_obj = entry_tuple
+                opts: dict[str, Any] = (
+                    dict(cast(dict[str, Any], opts_obj)) if isinstance(opts_obj, dict) else {}
+                )
+            else:
+                provider_obj = entry
+                opts = {}
+
+            if kind == "llm" and isinstance(provider_obj, ModelProviderAdapter):
+                return provider_obj, opts
+            if kind == "vision" and isinstance(provider_obj, VisionAnalyzer):
+                return provider_obj, opts
+            if kind is None and isinstance(provider_obj, (ModelProviderAdapter, VisionAnalyzer)):
+                return provider_obj, opts
+        return None
 
 
 class EngineResult(BaseModel):

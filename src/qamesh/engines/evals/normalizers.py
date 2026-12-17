@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from typing import Any
+from typing import Any, Literal
 
 from qamesh.engines.evals.models import EvalCaseSpec, EvalMetricScore, EvalResultRecord
 
@@ -93,6 +93,7 @@ def normalize_deepeval_payload(
             EvalResultRecord(
                 framework="deepeval",
                 case_name=case_name,
+                evaluation_mode="report_import",
                 overall_score=overall,
                 passed=passed,
                 metrics=scores,
@@ -165,6 +166,7 @@ def normalize_ragas_payload(
             EvalResultRecord(
                 framework="ragas",
                 case_name=case_name,
+                evaluation_mode="report_import",
                 overall_score=overall,
                 passed=passed,
                 metrics=scores,
@@ -180,6 +182,7 @@ def normalize_promptfoo_payload(
     payload: dict[str, Any],
     *,
     default_threshold: float = 0.7,
+    evaluation_mode: Literal["report_import", "promptfoo_cli"] = "report_import",
 ) -> list[EvalResultRecord]:
     """Normalize Promptfoo JSON report (`--output report.json`) into EvalResultRecord items."""
     outer = payload.get("results")
@@ -254,6 +257,7 @@ def normalize_promptfoo_payload(
             EvalResultRecord(
                 framework="promptfoo",
                 case_name=str(desc),
+                evaluation_mode=evaluation_mode,
                 overall_score=overall,
                 passed=passed,
                 metrics=scores,
@@ -339,6 +343,7 @@ def evaluate_deterministic_cases(
             EvalResultRecord(
                 framework=case.framework,
                 case_name=case.name,
+                evaluation_mode="deterministic",
                 overall_score=overall,
                 passed=passed,
                 metrics=scores,

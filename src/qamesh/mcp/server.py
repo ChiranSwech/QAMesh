@@ -475,12 +475,41 @@ def create_mcp_server(
         trace_path: str,
         trace_id: str | None = None,
         timeout_seconds: float | None = None,
+        continue_on_error: bool = False,
     ) -> dict[str, Any]:
         return await _run_sync(
             service.replay_exploration,
             trace_path=trace_path,
             trace_id=trace_id,
             timeout_seconds=timeout_seconds,
+            continue_on_error=continue_on_error,
+        )
+
+    @server.tool(
+        name="approve_healing_proposal",
+        title="Approve or Apply Self-Healing Proposal",
+        description=(
+            "Explicitly approve, reject, or apply a pending HealingProposal without mutating "
+            "historical run failures. Requires permission profile 'author' and approved=True."
+        ),
+        annotations=author_ann,
+    )
+    async def approve_healing_proposal_tool(
+        proposal_path: str,
+        proposal_id: str | None = None,
+        decision: str = "approved",
+        target_file: str | None = None,
+        apply_patch: bool = False,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.approve_healing_proposal,
+            proposal_path=proposal_path,
+            proposal_id=proposal_id,
+            decision=decision,
+            target_file=target_file,
+            apply_patch=apply_patch,
+            approved=approved,
         )
 
     @server.tool(
