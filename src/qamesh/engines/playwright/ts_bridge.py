@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import EngineContext, EngineResult, ExecutionRequest
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
@@ -24,6 +25,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.engines.playwright.models import PlaywrightEngineOptions
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[mGKHF]")
@@ -316,18 +318,24 @@ def run_playwright_ts_bridge(
     )
 
     try:
-        completed = subprocess.run(
+        completed = run_managed_subprocess(
             cmd,
-            cwd=str(project_dir),
+            cwd=project_dir,
             env=env,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_seconds,
-            check=False,
+            timeout_seconds=request.timeout_seconds,
+            context=context,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         log_path = context.artifacts_dir / "playwright-ts-error.log"
-        log_path.write_text(f"Command: {' '.join(cmd)}\nError: {exc}\n", encoding="utf-8")
+        extra_stdout = getattr(exc, "stdout", "") or ""
+        extra_stderr = getattr(exc, "stderr", "") or ""
+        log_path.write_text(
+            redact_text(
+                f"Command: {' '.join(cmd)}\nError: {exc}\n"
+                f"STDOUT:\n{extra_stdout}\n\nSTDERR:\n{extra_stderr}\n"
+            ),
+            encoding="utf-8",
+        )
         err_event = EventSchemaV1(
             run_id=request.run_id,
             trace_id=request.trace_id,
@@ -377,8 +385,10 @@ def run_playwright_ts_bridge(
     if not events:
         log_path = context.artifacts_dir / "playwright-ts-output.log"
         log_path.write_text(
-            f"EXIT CODE: {completed.returncode}\nCMD: {' '.join(cmd)}\n"
-            f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}\n",
+            redact_text(
+                f"EXIT CODE: {completed.returncode}\nCMD: {' '.join(cmd)}\n"
+                f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}\n"
+            ),
             encoding="utf-8",
         )
         err_event = EventSchemaV1(

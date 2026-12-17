@@ -22,9 +22,17 @@ from qamesh.core.config import (
     find_config_file,
     load_config,
     redact_secrets,
+    redact_text,
 )
-from qamesh.core.events import RunStatus, format_traceparent, is_valid_span_id, is_valid_trace_id
-from qamesh.core.execution import ExecutionRunner, ExecutionRunnerError
+from qamesh.core.events import (
+    RunStatus,
+    format_traceparent,
+    is_valid_span_id,
+    is_valid_trace_id,
+    redact_event,
+    redact_run,
+)
+from qamesh.core.execution import ExecutionPolicy, ExecutionRunner, ExecutionRunnerError
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
 from qamesh.core.reporting import (
@@ -351,6 +359,14 @@ def run(
         str | None,
         typer.Option("--trace-id", help="Optional 32-hex W3C trace ID to correlate runs."),
     ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option(
+            "--timeout",
+            min=0.1,
+            help="Overall execution timeout in seconds (clamped by policy bounds).",
+        ),
+    ] = None,
     report_format: Annotated[
         str,
         typer.Option(
@@ -381,12 +397,20 @@ def run(
             allowed = ", ".join(sorted(_REPORT_FORMATS))
             raise ValueError(f"Unsupported report format '{report_format}'. Choose from: {allowed}")
         cfg, registry, store = _load_runtime(config)
+        resolved_timeout = (
+            ExecutionPolicy(
+                default_timeout_seconds=cfg.execution.default_timeout_seconds,
+            ).resolve_timeout(timeout)
+            if timeout is not None
+            else None
+        )
         runner = ExecutionRunner(config=cfg, registry=registry, store=store)
 
         run_record, events = runner.run(
             engines=engine,
             suite_name=suite,
             test_filters=tuple(filter_expr or ()),
+            timeout_seconds=resolved_timeout,
             engine_options_override=overrides,
             trace_id=trace_id,
         )
@@ -401,6 +425,12 @@ def run(
                 store=store,
                 root_dir=root_dir,
             )
+    except KeyboardInterrupt as exc:
+        if json_output:
+            _print_json({"error": "Execution interrupted by user", "status": "interrupted"})
+        else:
+            typer.echo("Execution interrupted by user; persisted partial run state.", err=True)
+        raise typer.Exit(code=130) from exc
     except (
         ConfigError,
         PluginRegistryError,
@@ -409,9 +439,9 @@ def run(
         ValueError,
     ) as exc:
         if json_output:
-            _print_json({"error": str(exc)})
+            _print_json({"error": redact_text(str(exc))})
         else:
-            typer.echo(f"Execution failed: {exc}", err=True)
+            typer.echo(f"Execution failed: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
@@ -424,8 +454,8 @@ def run(
     if json_output:
         _print_json(
             {
-                "run": run_record.model_dump(mode="json"),
-                "events": [ev.model_dump(mode="json") for ev in events],
+                "run": redact_run(run_record).model_dump(mode="json"),
+                "events": [redact_event(ev).model_dump(mode="json") for ev in events],
             }
         )
     else:
@@ -458,6 +488,7 @@ def list_runs_cmd(
         cfg = load_config(config_path=config)
         store = SQLiteStore(cfg.storage.sqlite_path)
         store.initialize()
+        store.recover_stale_runs()
         runs = store.list_runs(limit=limit)
     except (ConfigError, StorageError) as exc:
         typer.echo(f"Failed to list runs: {exc}", err=True)
@@ -480,6 +511,54 @@ def list_runs_cmd(
             f"{r.run_id}  {r.status.value:<8}  engines={engines}  trace={r.trace_id[:12]}  "
             f"total={r.total_events} passed={r.passed_events} failed={r.failed_events} "
             f"started={r.started_at.isoformat()}"
+        )
+
+
+@runs_app.command("recover")
+def recover_runs_cmd(
+    max_age_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--max-age-seconds",
+            min=1.0,
+            help="Also mark older 'running' runs without live PID metadata as interrupted.",
+        ),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit recovered run records as JSON."),
+    ] = False,
+) -> None:
+    """Reconcile orphaned 'running' runs into 'interrupted' status."""
+    store: SQLiteStore | None = None
+    try:
+        cfg = load_config(config_path=config)
+        store = SQLiteStore(cfg.storage.sqlite_path)
+        store.initialize()
+        recovered = store.recover_stale_runs(max_age_seconds=max_age_seconds)
+    except (ConfigError, StorageError) as exc:
+        typer.echo(f"Failed to recover stale runs: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    if json_output:
+        _print_json([r.model_dump(mode="json") for r in recovered])
+        return
+
+    if not recovered:
+        typer.echo("No orphaned running runs found.")
+        return
+
+    for r in recovered:
+        typer.echo(
+            f"Recovered {r.run_id} -> {r.status.value} "
+            f"(events={r.total_events}, trace={r.trace_id})"
         )
 
 
@@ -516,8 +595,8 @@ def show_run_cmd(
     if json_output:
         _print_json(
             {
-                "run": run_record.model_dump(mode="json"),
-                "events": [ev.model_dump(mode="json") for ev in events],
+                "run": redact_run(run_record).model_dump(mode="json"),
+                "events": [redact_event(ev).model_dump(mode="json") for ev in events],
             }
         )
         return
@@ -532,7 +611,8 @@ def show_run_cmd(
         f"error={run_record.error_events}"
     )
     typer.echo("Events:")
-    for ev in events:
+    for raw_ev in events:
+        ev = redact_event(raw_ev)
         raw_tp = ev.metadata.get("traceparent")
         if isinstance(raw_tp, str) and raw_tp:
             tp = raw_tp
@@ -843,6 +923,28 @@ def mcp_serve_cmd(
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
     ] = None,
+    auth_token: Annotated[
+        str | None,
+        typer.Option(
+            "--auth-token",
+            envvar="QAMESH_SERVER_TOKEN",
+            help="Bearer token protecting remote streamable-http access.",
+        ),
+    ] = None,
+    allow_insecure_remote: Annotated[
+        bool,
+        typer.Option(
+            "--allow-insecure-remote",
+            help="Allow non-loopback binding without a bearer token (unsafe).",
+        ),
+    ] = False,
+    allowed_origin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-origin",
+            help="Additional allowed HTTP Origin header (repeatable).",
+        ),
+    ] = None,
     debug: Annotated[
         bool,
         typer.Option("--debug", help="Enable verbose MCP server logging on stderr."),
@@ -880,6 +982,9 @@ def mcp_serve_cmd(
                 config_path=config,
                 root_dir=root,
                 permission_profile=resolved_profile,
+                auth_token=auth_token,
+                allow_insecure_remote=allow_insecure_remote,
+                allowed_origins=tuple(allowed_origin or ()),
                 debug=debug,
             )
         else:
@@ -913,6 +1018,28 @@ def report_serve_cmd(
         bool,
         typer.Option("--open/--no-open", help="Open the dashboard URL in the default browser."),
     ] = False,
+    auth_token: Annotated[
+        str | None,
+        typer.Option(
+            "--auth-token",
+            envvar="QAMESH_SERVER_TOKEN",
+            help="Bearer token protecting remote dashboard HTTP access.",
+        ),
+    ] = None,
+    allow_insecure_remote: Annotated[
+        bool,
+        typer.Option(
+            "--allow-insecure-remote",
+            help="Allow non-loopback binding without a bearer token (unsafe).",
+        ),
+    ] = False,
+    allowed_origin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-origin",
+            help="Additional allowed HTTP Origin header (repeatable).",
+        ),
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
@@ -932,6 +1059,9 @@ def report_serve_cmd(
             port=port,
             assets_dir=assets_dir,
             root_dir=root_dir,
+            auth_token=auth_token,
+            allow_insecure_remote=allow_insecure_remote,
+            allowed_origins=tuple(allowed_origin or ()),
         )
         typer.echo(f"QAMesh Dashboard serving at {server.url}")
         if server.assets_dir is not None:
@@ -943,7 +1073,7 @@ def report_serve_cmd(
         server.serve_forever()
     except KeyboardInterrupt:
         typer.echo("\nShutting down QAMesh dashboard server.")
-    except (ConfigError, PluginRegistryError, StorageError, OSError) as exc:
+    except (ConfigError, PluginRegistryError, StorageError, ValueError, OSError) as exc:
         typer.echo(f"Failed to start dashboard server: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     finally:

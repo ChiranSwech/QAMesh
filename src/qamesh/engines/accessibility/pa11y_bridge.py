@@ -12,6 +12,7 @@ from typing import Any
 
 from qamesh.core.config import redact_secrets
 from qamesh.core.contracts.engine import EngineContext, EngineResult, ExecutionRequest
+from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -24,6 +25,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.engines.accessibility.models import A11yTargetSpec, AccessibilityEngineOptions
 
 
@@ -56,7 +58,7 @@ def run_pa11y_bridge(
         raise ValueError("Accessibility Pa11y mode requires at least one target URL or base_url")
 
     root_span = new_span_id()
-    artifacts_root = context.artifacts_dir / request.run_id / "accessibility" / "pa11y"
+    artifacts_root = context.artifacts_dir / "pa11y"
     artifacts_root.mkdir(parents=True, exist_ok=True)
 
     events: list[EventSchemaV1] = []
@@ -95,14 +97,68 @@ def run_pa11y_bridge(
             env["TRACEPARENT"] = traceparent
 
         started_at = datetime.now(UTC)
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_seconds,
-            check=False,
+        rem_timeout = context.remaining_timeout(request.timeout_seconds)
+        effective_timeout = (
+            max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
         )
+        try:
+            proc = run_managed_subprocess(
+                cmd,
+                env=env,
+                timeout_seconds=effective_timeout,
+                context=context,
+            )
+        except subprocess.TimeoutExpired as exc:
+            ended_at = datetime.now(UTC)
+            timeout_log = artifacts_root / f"{idx + 1}_{target.name}.pa11y-timeout.log"
+            timeout_log.write_text(
+                redact_text(
+                    f"Pa11y timed out after {effective_timeout}s: {' '.join(cmd)}\n"
+                    f"STDOUT:\n{exc.stdout or ''}\n\nSTDERR:\n{exc.stderr or ''}\n"
+                ),
+                encoding="utf-8",
+            )
+            timeout_ev = EventSchemaV1(
+                run_id=request.run_id,
+                trace_id=request.trace_id,
+                span_id=span_id,
+                parent_span_id=root_span,
+                engine_name="accessibility",
+                layer=LayerType.ACCESSIBILITY,
+                suite_name=request.suite_name,
+                test_case=f"pa11y :: {target.name}",
+                status=EventStatus.ERROR,
+                started_at=started_at,
+                ended_at=ended_at,
+                environment=request.environment,
+                device_info={"scanner": "pa11y", "standard": opts.pa11y_standard},
+                evidence=[
+                    EvidenceRef(
+                        kind=EvidenceKind.LOG,
+                        path=str(timeout_log),
+                        media_type="text/plain",
+                        sha256=compute_file_sha256(timeout_log),
+                        description=f"Pa11y timeout log for {resolved_url}",
+                    )
+                ],
+                error=ExecutionError(
+                    error_type="TimeoutExpired",
+                    message=f"Pa11y timed out after {effective_timeout}s on '{resolved_url}'",
+                ),
+                tags=target.tags or ["accessibility", "pa11y"],
+                metadata={
+                    "mode": "pa11y",
+                    "url": resolved_url,
+                    "traceparent": traceparent,
+                    "timed_out": True,
+                },
+            )
+            context.emit(timeout_ev)
+            events.append(timeout_ev)
+            rem_after = context.remaining_timeout()
+            if context.cancel_event.is_set() or (rem_after is not None and rem_after <= 0.0):
+                break
+            continue
         ended_at = datetime.now(UTC)
 
         issues: list[dict[str, Any]] = []

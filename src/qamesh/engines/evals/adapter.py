@@ -20,6 +20,7 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     ExecutionRequest,
 )
+from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -32,6 +33,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.evals.models import EvalResultRecord, EvalsEngineOptions
 from qamesh.engines.evals.normalizers import (
@@ -101,8 +103,14 @@ class EvalsEngineAdapter:
                 records.extend(
                     normalize_promptfoo_payload(payload, default_threshold=opts.pass_threshold)
                 )
+        promptfoo_timeout_events: list[EventSchemaV1] = []
         if opts.promptfoo_config or opts.promptfoo_command or opts.mode == "promptfoo":
-            records.extend(self._run_promptfoo_subprocess(opts, request, context))
+            pf_records, pf_timeout_event = self._run_promptfoo_subprocess(
+                opts, request, context, root_span=root_span
+            )
+            records.extend(pf_records)
+            if pf_timeout_event is not None:
+                promptfoo_timeout_events.append(pf_timeout_event)
         if opts.cases:
             records.extend(
                 evaluate_deterministic_cases(opts.cases, default_threshold=opts.pass_threshold)
@@ -115,14 +123,14 @@ class EvalsEngineAdapter:
                 if any(f.lower() in r.case_name.lower() for f in request.test_filters)
             ]
 
-        if not records:
+        if not records and not promptfoo_timeout_events:
             raise ValueError(
                 "Evals engine requires 'cases', a report path (deepeval/ragas/promptfoo), "
                 "or Promptfoo config/command."
             )
 
         events: list[EventSchemaV1] = []
-        eval_dir = context.artifacts_dir / request.run_id / "evals"
+        eval_dir = context.artifacts_dir
         eval_dir.mkdir(parents=True, exist_ok=True)
 
         for idx, rec in enumerate(records, start=1):
@@ -199,6 +207,10 @@ class EvalsEngineAdapter:
             context.emit(ev)
             events.append(ev)
 
+        for timeout_ev in promptfoo_timeout_events:
+            context.emit(timeout_ev)
+            events.append(timeout_ev)
+
         if any(e.status == EventStatus.ERROR for e in events):
             run_status = RunStatus.ERROR
             exit_code = 2
@@ -222,8 +234,10 @@ class EvalsEngineAdapter:
         opts: EvalsEngineOptions,
         request: ExecutionRequest,
         context: EngineContext,
-    ) -> list[EvalResultRecord]:
-        eval_dir = context.artifacts_dir / request.run_id / "evals"
+        *,
+        root_span: str | None = None,
+    ) -> tuple[list[EvalResultRecord], EventSchemaV1 | None]:
+        eval_dir = context.artifacts_dir
         eval_dir.mkdir(parents=True, exist_ok=True)
         out_path = eval_dir / "promptfoo-raw.json"
 
@@ -249,27 +263,67 @@ class EvalsEngineAdapter:
         env["QAMESH_TRACE_ID"] = request.trace_id
         env["PROMPTFOO_OUTPUT_PATH"] = str(out_path)
 
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_seconds,
-            check=False,
-        )
+        started_at = datetime.now(UTC)
+        try:
+            proc = run_managed_subprocess(
+                cmd,
+                env=env,
+                timeout_seconds=request.timeout_seconds,
+                context=context,
+            )
+        except subprocess.TimeoutExpired as exc:
+            ended_at = datetime.now(UTC)
+            timeout_log = eval_dir / "promptfoo-timeout.log"
+            timeout_log.write_text(
+                redact_text(
+                    f"Promptfoo timed out after {request.timeout_seconds}s: {' '.join(cmd)}\n"
+                    f"STDOUT:\n{exc.stdout or ''}\n\nSTDERR:\n{exc.stderr or ''}\n"
+                ),
+                encoding="utf-8",
+            )
+            timeout_event = EventSchemaV1(
+                run_id=request.run_id,
+                trace_id=request.trace_id,
+                span_id=new_span_id(),
+                parent_span_id=root_span,
+                engine_name=self.metadata.name,
+                layer=self.metadata.layer,
+                suite_name=request.suite_name,
+                test_case="promptfoo::timeout",
+                status=EventStatus.ERROR,
+                started_at=started_at,
+                ended_at=ended_at,
+                environment=request.environment,
+                evidence=[
+                    EvidenceRef(
+                        kind=EvidenceKind.LOG,
+                        path=str(timeout_log),
+                        media_type="text/plain",
+                        sha256=compute_file_sha256(timeout_log),
+                        description="Promptfoo subprocess timeout log",
+                    )
+                ],
+                error=ExecutionError(
+                    error_type="TimeoutExpired",
+                    message=f"Promptfoo evaluation exceeded timeout of {request.timeout_seconds}s",
+                ),
+                tags=["evals", "promptfoo", "timeout"],
+            )
+            return [], timeout_event
+
         if not out_path.is_file():
             if proc.stdout.strip().startswith("{"):
                 out_path.write_text(proc.stdout, encoding="utf-8")
             else:
                 raise RuntimeError(
                     f"Promptfoo exited with code {proc.returncode} without writing JSON output: "
-                    f"{proc.stderr[-500:]}"
+                    f"{redact_text(proc.stderr[-500:])}"
                 )
 
         payload = json.loads(out_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
-            return []
-        return normalize_promptfoo_payload(payload, default_threshold=opts.pass_threshold)
+            return [], None
+        return normalize_promptfoo_payload(payload, default_threshold=opts.pass_threshold), None
 
     def teardown(self, context: EngineContext) -> None:
         self._initialized = False

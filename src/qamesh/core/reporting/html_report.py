@@ -20,6 +20,7 @@ from qamesh.core.events.schema_v1 import (
     LayerType,
     RunRecord,
 )
+from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.reporting.analytics import analyze_flakiness
 from qamesh.core.reporting.reports import (
     QualityTrends,
@@ -84,6 +85,12 @@ def _encode_inline_image(
         return None, 0
     if not _is_within_allowed_dirs(src_path, allowed_dirs):
         return None, 0
+    if ref.sha256 is not None:
+        try:
+            if compute_file_sha256(src_path) != ref.sha256:
+                return None, 0
+        except OSError:
+            return None, 0
 
     try:
         raw_bytes = src_path.read_bytes()

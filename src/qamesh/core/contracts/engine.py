@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -90,11 +92,56 @@ class EngineContext:
     on_event: EventCallback | None = None
     session_locks: SessionLock | None = None
     shared_state: dict[str, Any] = field(default_factory=dict[str, Any])
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    deadline_monotonic: float | None = None
+    _cancel_hooks: list[Callable[[], None]] = field(
+        default_factory=list[Callable[[], None]], repr=False
+    )
+    _hook_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def emit(self, event: EventSchemaV1) -> None:
         """Emit an event incrementally during execution if a callback is attached."""
         if self.on_event is not None:
             self.on_event(event)
+
+    def remaining_timeout(self, cap_seconds: float | None = None) -> float | None:
+        """Return remaining seconds until run/engine deadline, optionally capped."""
+        if self.deadline_monotonic is None:
+            return cap_seconds
+        rem = max(0.0, self.deadline_monotonic - time.monotonic())
+        if cap_seconds is not None:
+            return min(cap_seconds, rem)
+        return rem
+
+    def check_cancelled(self) -> None:
+        """Raise InterruptedError or TimeoutError if cancellation/deadline triggered."""
+        if self.cancel_event.is_set():
+            if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+                raise TimeoutError("Execution exceeded configured timeout_seconds")
+            raise InterruptedError("Execution was cancelled")
+        if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
+            raise TimeoutError("Execution exceeded configured timeout_seconds")
+
+    def register_cancel_hook(self, hook: Callable[[], None]) -> Callable[[], None]:
+        """Register a thread-safe cleanup callback invoked on timeout or interruption."""
+        with self._hook_lock:
+            self._cancel_hooks.append(hook)
+
+        def _unregister() -> None:
+            with self._hook_lock:
+                if hook in self._cancel_hooks:
+                    self._cancel_hooks.remove(hook)
+
+        return _unregister
+
+    def trigger_cancel(self) -> None:
+        """Signal cancellation and invoke all active process/transport cancel hooks."""
+        self.cancel_event.set()
+        with self._hook_lock:
+            hooks = list(self._cancel_hooks)
+        for hook in hooks:
+            with suppress(Exception):
+                hook()
 
 
 class EngineResult(BaseModel):

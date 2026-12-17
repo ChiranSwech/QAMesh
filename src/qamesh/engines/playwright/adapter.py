@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from qamesh.core.config.loader import redact_secrets, redact_text
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -116,12 +117,17 @@ class PlaywrightEngineAdapter:
         opts = PlaywrightEngineOptions.model_validate(request.options)
         resolved_mode = self._resolve_mode(opts)
 
+        lock_resource: str | None = None
+        if opts.session_id:
+            lock_resource = f"playwright:{opts.browser}:{opts.session_id}"
+        elif opts.storage_state_path:
+            lock_resource = f"playwright:storage:{Path(opts.storage_state_path).resolve()}"
+        elif resolved_mode == "ts_bridge" and opts.ts_project_dir:
+            lock_resource = f"playwright:ts:{Path(opts.ts_project_dir).resolve()}"
+
         lock_ctx = (
-            context.session_locks.hold(
-                f"playwright:{opts.browser}:{opts.session_id}",
-                context.run_id,
-            )
-            if context.session_locks is not None and opts.session_id
+            context.session_locks.hold(lock_resource, context.run_id)
+            if context.session_locks is not None and lock_resource is not None
             else nullcontext()
         )
 
@@ -268,6 +274,7 @@ class PlaywrightEngineAdapter:
             browser_type = getattr(pw, opts.browser)
             browser = browser_type.launch(**launch_kwargs)
             for scenario in scenarios:
+                context.check_cancelled()
                 ev = self._run_native_scenario(
                     browser=browser,
                     scenario=scenario,
@@ -333,14 +340,21 @@ class PlaywrightEngineAdapter:
         ctx_kwargs: dict[str, Any] = {}
         if opts.base_url:
             ctx_kwargs["base_url"] = opts.base_url
+        if opts.storage_state_path:
+            ctx_kwargs["storage_state"] = opts.storage_state_path
         if scenario.viewport is not None:
             ctx_kwargs["viewport"] = {
                 "width": scenario.viewport.width,
                 "height": scenario.viewport.height,
             }
 
+        rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+        effective_timeout_ms = (
+            max(100, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
+        )
+
         browser_context = browser.new_context(**ctx_kwargs)
-        browser_context.set_default_timeout(opts.timeout_ms)
+        browser_context.set_default_timeout(effective_timeout_ms)
 
         console_logs: list[str] = []
         console_errors: list[str] = []
@@ -374,7 +388,7 @@ class PlaywrightEngineAdapter:
             network_records.append(
                 {
                     "method": req.method,
-                    "url": req.url,
+                    "url": redact_text(str(req.url)),
                     "resource_type": req.resource_type,
                     "status": resp.status,
                     "request_traceparent": req.headers.get(TRACEPARENT_HEADER),
@@ -430,10 +444,11 @@ class PlaywrightEngineAdapter:
                 actions_to_run.append(WebActionSpec(action="goto", url=opts.base_url))
 
             for step_idx, step in enumerate(actions_to_run, start=1):
+                context.check_cancelled()
                 execute_web_action(
                     page=page,
                     step=step,
-                    default_timeout_ms=opts.timeout_ms,
+                    default_timeout_ms=effective_timeout_ms,
                     artifacts_dir=context.artifacts_dir,
                     slug=slug,
                     span_id=span_id,
@@ -473,6 +488,8 @@ class PlaywrightEngineAdapter:
                         f"In-session accessibility check failed ({len(blocking_axe)} WCAG, "
                         f"{len(blocking_geom)} geometry)"
                     )
+        except (TimeoutError, InterruptedError):
+            raise
         except Exception as exc:
             status = EventStatus.FAILED
             error_obj = ExecutionError(
@@ -528,7 +545,10 @@ class PlaywrightEngineAdapter:
 
             if opts.capture_console_logs and console_logs:
                 log_path = context.artifacts_dir / f"{slug}_{span_id}_console.log"
-                log_path.write_text("\n".join(console_logs), encoding="utf-8")
+                log_path.write_text(
+                    "\n".join(redact_text(line) for line in console_logs),
+                    encoding="utf-8",
+                )
                 explicit_evidence.append(
                     EvidenceRef(
                         kind=EvidenceKind.LOG,
@@ -541,18 +561,18 @@ class PlaywrightEngineAdapter:
 
             if opts.capture_network_evidence and network_records:
                 net_path = context.artifacts_dir / f"{slug}_{span_id}_network.json"
+                redacted_payload = redact_secrets(
+                    {
+                        "run_id": request.run_id,
+                        "trace_id": request.trace_id,
+                        "span_id": span_id,
+                        "traceparent": traceparent,
+                        "scenario": scenario.name,
+                        "requests": network_records,
+                    }
+                )
                 net_path.write_text(
-                    json.dumps(
-                        {
-                            "run_id": request.run_id,
-                            "trace_id": request.trace_id,
-                            "span_id": span_id,
-                            "traceparent": traceparent,
-                            "scenario": scenario.name,
-                            "requests": network_records,
-                        },
-                        indent=2,
-                    ),
+                    json.dumps(redacted_payload, indent=2),
                     encoding="utf-8",
                 )
                 explicit_evidence.append(

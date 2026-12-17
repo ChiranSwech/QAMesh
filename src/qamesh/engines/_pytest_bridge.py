@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import EngineContext, EngineResult, ExecutionRequest
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
@@ -22,6 +23,7 @@ from qamesh.core.events.schema_v1 import (
     new_span_id,
 )
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 
 
 def _resolve_pytest_workdir(
@@ -116,20 +118,20 @@ def run_pytest_suite(
         env.update(extra_env)
 
     try:
-        completed = subprocess.run(
+        completed = run_managed_subprocess(
             cmd,
-            cwd=str(workdir),
+            cwd=workdir,
             env=env,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_seconds,
-            check=False,
+            timeout_seconds=request.timeout_seconds,
+            context=context,
         )
     except subprocess.TimeoutExpired as exc:
         timeout_log = context.artifacts_dir / "pytest-timeout.log"
         timeout_log.write_text(
-            f"Command timed out after {request.timeout_seconds}s: {' '.join(cmd)}\n"
-            f"STDOUT:\n{exc.stdout or ''}\nSTDERR:\n{exc.stderr or ''}\n",
+            redact_text(
+                f"Command timed out after {request.timeout_seconds}s: {' '.join(cmd)}\n"
+                f"STDOUT:\n{exc.stdout or ''}\nSTDERR:\n{exc.stderr or ''}\n"
+            ),
             encoding="utf-8",
         )
         timeout_event = EventSchemaV1(

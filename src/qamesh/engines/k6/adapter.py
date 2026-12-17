@@ -21,6 +21,7 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     ExecutionRequest,
 )
+from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -33,6 +34,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.k6.models import K6EngineOptions, K6ProfileSpec
 from qamesh.engines.k6.parser import (
@@ -128,6 +130,9 @@ class K6EngineAdapter:
         events: list[EventSchemaV1] = []
 
         for profile in profiles:
+            rem = context.remaining_timeout(request.timeout_seconds)
+            if context.cancel_event.is_set() or (rem is not None and rem <= 0.0):
+                break
             ev = self._execute_profile(
                 opts=opts,
                 profile=profile,
@@ -137,6 +142,14 @@ class K6EngineAdapter:
             )
             context.emit(ev)
             events.append(ev)
+            rem_after = context.remaining_timeout()
+            if (
+                ev.status == EventStatus.ERROR
+                and ev.error
+                and ev.error.error_type == "TimeoutExpired"
+                and (context.cancel_event.is_set() or (rem_after is not None and rem_after <= 0.0))
+            ):
+                break
 
         if any(e.status == EventStatus.ERROR for e in events):
             run_status = RunStatus.ERROR
@@ -243,14 +256,57 @@ class K6EngineAdapter:
         env.update(profile.env)
 
         started_at = datetime.now(UTC)
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_seconds,
-            check=False,
+        rem_timeout = context.remaining_timeout(request.timeout_seconds)
+        effective_timeout = (
+            max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
         )
+        try:
+            proc = run_managed_subprocess(
+                cmd,
+                env=env,
+                timeout_seconds=effective_timeout,
+                context=context,
+            )
+        except subprocess.TimeoutExpired as exc:
+            ended_at = datetime.now(UTC)
+            stdout_path = profile_dir / "k6-stdout.log"
+            stdout_path.write_text(
+                redact_text(
+                    f"k6 timed out after {effective_timeout}s: {' '.join(cmd)}\n"
+                    f"STDOUT:\n{exc.stdout or ''}\n\nSTDERR:\n{exc.stderr or ''}"
+                ),
+                encoding="utf-8",
+            )
+            return EventSchemaV1(
+                run_id=request.run_id,
+                trace_id=request.trace_id,
+                span_id=span_id,
+                parent_span_id=root_span,
+                engine_name=self.metadata.name,
+                layer=self.metadata.layer,
+                suite_name=request.suite_name,
+                test_case=profile.name,
+                status=EventStatus.ERROR,
+                started_at=started_at,
+                ended_at=ended_at,
+                environment=request.environment,
+                device_info={"vus": profile.vus, "duration": profile.duration},
+                evidence=[
+                    EvidenceRef(
+                        kind=EvidenceKind.LOG,
+                        path=str(stdout_path),
+                        media_type="text/plain",
+                        sha256=compute_file_sha256(stdout_path),
+                        description=f"k6 timeout logs for {profile.name}",
+                    )
+                ],
+                error=ExecutionError(
+                    error_type="TimeoutExpired",
+                    message=f"k6 profile '{profile.name}' exceeded timeout of {effective_timeout}s",
+                ),
+                tags=profile.tags or ["k6", "performance"],
+                metadata={"traceparent": traceparent, "timed_out": True},
+            )
         ended_at = datetime.now(UTC)
 
         stdout_path = profile_dir / "k6-stdout.log"

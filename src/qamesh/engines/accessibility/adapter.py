@@ -8,6 +8,7 @@ import re
 import urllib.parse
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from qamesh.core.config import redact_secrets
@@ -132,12 +133,15 @@ class AccessibilityEngineAdapter:
                 "Accessibility engine requires at least one entry in 'targets' or 'base_url'"
             )
 
+        lock_resource: str | None = None
+        if opts.session_id:
+            lock_resource = f"playwright:{opts.browser}:{opts.session_id}"
+        elif opts.storage_state_path:
+            lock_resource = f"playwright:storage:{Path(opts.storage_state_path).resolve()}"
+
         lock_ctx = (
-            context.session_locks.hold(
-                f"playwright:{opts.browser}:{opts.session_id}",
-                context.run_id,
-            )
-            if context.session_locks is not None and opts.session_id
+            context.session_locks.hold(lock_resource, context.run_id)
+            if context.session_locks is not None and lock_resource is not None
             else nullcontext()
         )
         with lock_ctx:
@@ -232,8 +236,12 @@ class AccessibilityEngineAdapter:
         if opts.storage_state_path:
             ctx_kwargs["storage_state"] = opts.storage_state_path
 
+        rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+        effective_timeout_ms = (
+            max(100, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
+        )
         browser_context = browser.new_context(**ctx_kwargs)
-        browser_context.set_default_timeout(opts.timeout_ms)
+        browser_context.set_default_timeout(effective_timeout_ms)
 
         active_span_holder: list[str] = [root_span]
         if opts.propagate_traceparent:
@@ -285,6 +293,7 @@ class AccessibilityEngineAdapter:
                 )
 
             for target in targets:
+                context.check_cancelled()
                 span_id = new_span_id()
                 active_span_holder[0] = span_id
                 ev = self._audit_single_target(
@@ -326,7 +335,7 @@ class AccessibilityEngineAdapter:
             format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
         )
         case_slug = _safe_slug(f"{target.name}_{profile.name}")
-        target_dir = context.artifacts_dir / request.run_id / "accessibility" / case_slug
+        target_dir = context.artifacts_dir / case_slug
         target_dir.mkdir(parents=True, exist_ok=True)
 
         evidence_refs: list[EvidenceRef] = []
@@ -335,13 +344,19 @@ class AccessibilityEngineAdapter:
         audit_report: dict[str, Any] = {}
         metrics: dict[str, float] = {}
 
+        rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+        effective_timeout_ms = (
+            max(100, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
+        )
+
         try:
-            page.goto(resolved_url, wait_until="load", timeout=opts.timeout_ms)
+            page.goto(resolved_url, wait_until="load", timeout=effective_timeout_ms)
             for step_idx, step in enumerate(target.setup_actions, start=1):
+                context.check_cancelled()
                 execute_web_action(
                     page=page,
                     step=step,
-                    default_timeout_ms=opts.timeout_ms,
+                    default_timeout_ms=effective_timeout_ms,
                     artifacts_dir=target_dir,
                     slug=case_slug,
                     span_id=span_id,
@@ -353,7 +368,7 @@ class AccessibilityEngineAdapter:
             if target.wait_for_selector:
                 page.locator(target.wait_for_selector).wait_for(
                     state="visible",
-                    timeout=opts.timeout_ms,
+                    timeout=effective_timeout_ms,
                 )
 
             audit_report = audit_playwright_page(
@@ -432,6 +447,8 @@ class AccessibilityEngineAdapter:
                         "blocking_geometry": blocking_geom[:10],
                     },
                 )
+        except (TimeoutError, InterruptedError):
+            raise
         except Exception as exc:
             status = EventStatus.FAILED
             error_obj = ExecutionError(

@@ -1,5 +1,11 @@
 """Versioned event and evidence models for QAMesh."""
 
+from qamesh.core.events.redaction import (
+    redact_event,
+    redact_evidence_ref,
+    redact_execution_error,
+    redact_run,
+)
 from qamesh.core.events.schema_v1 import (
     EVENT_SCHEMA_VERSION,
     EventSchemaV1,
@@ -48,4 +54,8 @@ __all__ = [
     "new_span_id",
     "new_trace_id",
     "parse_traceparent",
+    "redact_event",
+    "redact_evidence_ref",
+    "redact_execution_error",
+    "redact_run",
 ]

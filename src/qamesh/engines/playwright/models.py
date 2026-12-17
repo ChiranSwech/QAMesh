@@ -116,6 +116,7 @@ class PlaywrightEngineOptions(BaseModel):
     trace_propagate_origins: list[str] = Field(default_factory=list)
     trace_propagate_all: bool = False
     session_id: str | None = None
+    storage_state_path: str | None = None
 
     scenarios: list[WebScenarioSpec] = Field(default_factory=list)
     pytest_paths: list[str] = Field(default_factory=list)

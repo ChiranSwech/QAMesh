@@ -10,7 +10,8 @@ from typing import Any, Literal, cast
 
 from pydantic import Field
 
-from qamesh.core.config.loader import redact_secrets
+from qamesh.core.config.loader import redact_secrets, redact_text
+from qamesh.core.events.redaction import redact_event, redact_run
 from qamesh.core.events.schema_v1 import (
     EVENT_SCHEMA_VERSION,
     EventSchemaV1,
@@ -23,6 +24,7 @@ from qamesh.core.events.schema_v1 import (
     StrictSchemaModel,
 )
 from qamesh.core.events.trace import format_traceparent, is_valid_span_id, is_valid_trace_id
+from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.storage.base import RunStore
 
 
@@ -135,7 +137,8 @@ def _build_failure_clusters(events: Sequence[EventSchemaV1]) -> list[FailureClus
     for fingerprint, items in buckets.items():
         first_err = next((ev.error for ev in items if ev.error is not None), None)
         error_type = first_err.error_type if first_err else "Failure"
-        message = first_err.message if first_err else "Test failed without structured error"
+        raw_message = first_err.message if first_err else "Test failed without structured error"
+        message = redact_text(raw_message)
         evidence_paths = sorted({ref.path for ev in items for ref in ev.evidence})
         clusters.append(
             FailureCluster(
@@ -211,12 +214,14 @@ def _count_evidence(events: Sequence[EventSchemaV1]) -> tuple[int, dict[str, int
 
 def build_run_report(run: RunRecord, events: Sequence[EventSchemaV1]) -> RunReport:
     """Build a deterministic structured report for a single run."""
-    evidence_count, evidence_by_kind = _count_evidence(events)
+    safe_run = redact_run(run)
+    safe_events = [redact_event(ev) for ev in events]
+    evidence_count, evidence_by_kind = _count_evidence(safe_events)
     return RunReport(
-        run=run,
-        layers=_summarize_layers(events),
-        failure_clusters=_build_failure_clusters(events),
-        spans=_build_span_summaries(events),
+        run=safe_run,
+        layers=_summarize_layers(safe_events),
+        failure_clusters=_build_failure_clusters(safe_events),
+        spans=_build_span_summaries(safe_events),
         evidence_count=evidence_count,
         evidence_by_kind=evidence_by_kind,
     )
@@ -228,14 +233,16 @@ def build_trace_report(
     events: Sequence[EventSchemaV1],
 ) -> TraceReport:
     """Build a deterministic cross-layer trace correlation report."""
-    evidence_count, evidence_by_kind = _count_evidence(events)
+    safe_runs = [redact_run(r) for r in runs]
+    safe_events = [redact_event(ev) for ev in events]
+    evidence_count, evidence_by_kind = _count_evidence(safe_events)
     return TraceReport(
         trace_id=trace_id,
-        runs=list(runs),
-        total_events=len(events),
-        layers=_summarize_layers(events),
-        failure_clusters=_build_failure_clusters(events),
-        spans=_build_span_summaries(events),
+        runs=safe_runs,
+        total_events=len(safe_events),
+        layers=_summarize_layers(safe_events),
+        failure_clusters=_build_failure_clusters(safe_events),
+        spans=_build_span_summaries(safe_events),
         evidence_count=evidence_count,
         evidence_by_kind=evidence_by_kind,
     )
@@ -403,6 +410,7 @@ class EvidenceExcerpt(StrictSchemaModel):
     exists: bool
     size_bytes: int | None = None
     sha256: str | None = None
+    integrity_verified: bool | None = None
     excerpt: str | None = None
 
 
@@ -459,9 +467,18 @@ def read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceE
     path = Path(ref.path)
     exists = path.is_file()
     size_bytes = path.stat().st_size if exists else None
+    integrity_verified: bool | None = None
     excerpt: str | None = None
 
-    if exists and max_bytes > 0:
+    if exists and ref.sha256 is not None:
+        try:
+            integrity_verified = compute_file_sha256(path) == ref.sha256
+        except OSError:
+            integrity_verified = False
+
+    if exists and integrity_verified is False:
+        excerpt = f"[EVIDENCE INTEGRITY MISMATCH: expected sha256={ref.sha256}]"
+    elif exists and max_bytes > 0:
         lower_ct = ref.media_type.lower()
         lower_suffix = path.suffix.lower()
         is_json = "json" in lower_ct or lower_suffix == ".json"
@@ -475,7 +492,7 @@ def read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceE
                 excerpt = serialized[:max_bytes]
             elif is_text:
                 raw_text = path.read_text(encoding="utf-8", errors="replace")
-                excerpt = raw_text[:max_bytes]
+                excerpt = redact_text(raw_text)[:max_bytes]
         except Exception:
             excerpt = None
 
@@ -487,6 +504,7 @@ def read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceE
         exists=exists,
         size_bytes=size_bytes,
         sha256=ref.sha256,
+        integrity_verified=integrity_verified,
         excerpt=excerpt,
     )
 
@@ -527,33 +545,38 @@ def inspect_failure_event(
         raise ValueError("No matching failed or errored event found in RunStore")
 
     target = matched[0]
-    related_raw = store.list_events_by_trace(target.trace_id)
+    safe_target = redact_event(target)
+    related_raw = store.list_events_by_trace(safe_target.trace_id)
     related_spans = [
-        span for span in _build_span_summaries(related_raw) if span.event_id != target.event_id
+        span
+        for span in _build_span_summaries([redact_event(ev) for ev in related_raw])
+        if span.event_id != safe_target.event_id
     ]
-    excerpts = [_read_evidence_excerpt(ref, max_bytes=max_excerpt_bytes) for ref in target.evidence]
+    excerpts = [
+        _read_evidence_excerpt(ref, max_bytes=max_excerpt_bytes) for ref in safe_target.evidence
+    ]
 
     confirmed_facts: dict[str, Any] = {
-        "status": target.status.value,
-        "layer": target.layer.value,
-        "engine_name": target.engine_name,
-        "suite_name": target.suite_name,
-        "test_case": target.test_case,
-        "duration_ms": target.duration_ms,
-        "traceparent": _resolve_traceparent(target),
-        "correlated_traceparents": _extract_correlated_traceparents(target),
-        "error_type": target.error.error_type if target.error else None,
-        "error_message": target.error.message if target.error else None,
-        "stack_trace": target.error.stack_trace if target.error else None,
-        "error_fingerprint": target.error_fingerprint,
-        "metrics": dict(target.metrics),
-        "evidence_paths": [ref.path for ref in target.evidence],
+        "status": safe_target.status.value,
+        "layer": safe_target.layer.value,
+        "engine_name": safe_target.engine_name,
+        "suite_name": safe_target.suite_name,
+        "test_case": safe_target.test_case,
+        "duration_ms": safe_target.duration_ms,
+        "traceparent": _resolve_traceparent(safe_target),
+        "correlated_traceparents": _extract_correlated_traceparents(safe_target),
+        "error_type": safe_target.error.error_type if safe_target.error else None,
+        "error_message": safe_target.error.message if safe_target.error else None,
+        "stack_trace": safe_target.error.stack_trace if safe_target.error else None,
+        "error_fingerprint": safe_target.error_fingerprint,
+        "metrics": dict(safe_target.metrics),
+        "evidence_paths": [ref.path for ref in safe_target.evidence],
     }
 
     return FailureInspection(
-        run_id=target.run_id,
-        trace_id=target.trace_id,
-        event=target,
+        run_id=safe_target.run_id,
+        trace_id=safe_target.trace_id,
+        event=safe_target,
         confirmed_facts=confirmed_facts,
         evidence_excerpts=excerpts,
         related_events_in_trace=related_spans,

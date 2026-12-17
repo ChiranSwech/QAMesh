@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import EngineContext, EngineResult, ExecutionRequest
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
@@ -24,6 +25,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import run_managed_subprocess
 from qamesh.engines.mobilewright.models import MobilewrightEngineOptions
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[mGKHF]")
@@ -276,7 +278,7 @@ def run_mobilewright_ts_bridge(
 ) -> EngineResult:
     """Execute an existing TypeScript Mobilewright suite and normalize its JSON output."""
     project_dir = Path(opts.ts_project_dir).resolve() if opts.ts_project_dir else Path.cwd()
-    run_artifacts_dir = context.artifacts_dir / request.run_id / "mobile" / "ts_bridge"
+    run_artifacts_dir = context.artifacts_dir / "ts_bridge"
     run_artifacts_dir.mkdir(parents=True, exist_ok=True)
     json_report_path = run_artifacts_dir / "mobilewright-report.json"
 
@@ -304,21 +306,79 @@ def run_mobilewright_ts_bridge(
     env["QAMESH_TRACESTATE"] = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
 
     started_at = datetime.now(UTC)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(project_dir),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=request.timeout_seconds,
-        check=False,
+    rem_timeout = context.remaining_timeout(request.timeout_seconds)
+    effective_timeout = (
+        max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
     )
+    try:
+        proc = run_managed_subprocess(
+            cmd,
+            cwd=project_dir,
+            env=env,
+            timeout_seconds=effective_timeout,
+            context=context,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        ended_at = datetime.now(UTC)
+        log_path = run_artifacts_dir / "ts-bridge-error.log"
+        extra_stdout = getattr(exc, "stdout", "") or ""
+        extra_stderr = getattr(exc, "stderr", "") or ""
+        log_path.write_text(
+            redact_text(
+                f"Command: {' '.join(cmd)}\nError: {exc}\n"
+                f"STDOUT:\n{extra_stdout}\n\nSTDERR:\n{extra_stderr}\n"
+            ),
+            encoding="utf-8",
+        )
+        err_event = EventSchemaV1(
+            run_id=request.run_id,
+            trace_id=request.trace_id,
+            span_id=new_span_id(),
+            parent_span_id=root_span,
+            engine_name="mobile",
+            layer=LayerType.MOBILE,
+            suite_name=request.suite_name,
+            test_case="mobilewright::ts_bridge",
+            status=EventStatus.ERROR,
+            started_at=started_at,
+            ended_at=ended_at,
+            environment=request.environment,
+            evidence=[
+                EvidenceRef(
+                    kind=EvidenceKind.LOG,
+                    path=str(log_path),
+                    media_type="text/plain",
+                    sha256=compute_file_sha256(log_path),
+                    description="Mobilewright TS bridge execution error log",
+                )
+            ],
+            error=ExecutionError(error_type=type(exc).__name__, message=redact_text(str(exc))),
+            tags=["mobilewright", "ts-bridge"],
+            metadata={
+                "mode": "ts_bridge",
+                "traceparent": traceparent,
+                "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+            },
+        )
+        context.emit(err_event)
+        return EngineResult(
+            engine_name="mobile",
+            status=RunStatus.ERROR,
+            events=[err_event],
+            exit_code=2,
+            summary={
+                "mode": "ts_bridge",
+                "command": cmd,
+                "error": redact_text(str(exc)),
+                "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+            },
+        )
     ended_at = datetime.now(UTC)
 
     stdout_path = run_artifacts_dir / "ts-bridge-stdout.log"
     stderr_path = run_artifacts_dir / "ts-bridge-stderr.log"
-    stdout_path.write_text(proc.stdout, encoding="utf-8")
-    stderr_path.write_text(proc.stderr, encoding="utf-8")
+    stdout_path.write_text(redact_text(proc.stdout), encoding="utf-8")
+    stderr_path.write_text(redact_text(proc.stderr), encoding="utf-8")
 
     report_payload: dict[str, Any] | None = None
     if json_report_path.is_file():

@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from qamesh import __version__
-from qamesh.core.config import QAMeshConfig, redact_secrets
-from qamesh.core.events import EventStatus
+from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
+from qamesh.core.events import EventStatus, redact_event, redact_run
+from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.reporting import (
     analyze_flakiness,
@@ -86,7 +87,7 @@ def build_dashboard_overview(
         "environment": cfg.environment,
         "config": redacted_cfg,
         "engines": engines,
-        "runs": [r.model_dump(mode="json") for r in runs],
+        "runs": [redact_run(r).model_dump(mode="json") for r in runs],
         "trends": trends.model_dump(mode="json"),
         "flakiness": flakiness.model_dump(mode="json"),
     }
@@ -120,7 +121,7 @@ def build_run_detail_payload(
 
     return {
         "report": report.model_dump(mode="json"),
-        "events": [ev.model_dump(mode="json") for ev in events],
+        "events": [redact_event(ev).model_dump(mode="json") for ev in events],
         "evidence_excerpts": excerpts,
         "evidence_urls": urls,
     }
@@ -147,9 +148,16 @@ def _copy_evidence_safe(
     dest_path: Path,
     *,
     media_type: str,
+    expected_sha256: str | None = None,
 ) -> bool:
     if not source_path.is_file():
         return False
+    if expected_sha256 is not None:
+        try:
+            if compute_file_sha256(source_path) != expected_sha256:
+                return False
+        except OSError:
+            return False
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if "json" in media_type.lower() or source_path.suffix.lower() == ".json":
         try:
@@ -159,6 +167,17 @@ def _copy_evidence_safe(
             return True
         except Exception:
             pass
+    if media_type.lower().startswith("text/") or source_path.suffix.lower() in {
+        ".log",
+        ".txt",
+        ".md",
+        ".yaml",
+        ".yml",
+        ".ndjson",
+    }:
+        sanitized = redact_text(source_path.read_text(encoding="utf-8", errors="replace"))
+        dest_path.write_text(sanitized, encoding="utf-8")
+        return True
     shutil.copy2(source_path, dest_path)
     return True
 
@@ -259,7 +278,12 @@ def export_static_bundle(
                 ):
                     rel_name = f"{ref.evidence_id}_{_safe_filename(src.name)}"
                     dest = bundle_artifacts_dir / rel_name
-                    if _copy_evidence_safe(src, dest, media_type=ref.media_type):
+                    if _copy_evidence_safe(
+                        src,
+                        dest,
+                        media_type=ref.media_type,
+                        expected_sha256=ref.sha256,
+                    ):
                         evidence_url_map[ref.evidence_id] = f"./artifacts/{rel_name}"
                         copied_artifacts += 1
 

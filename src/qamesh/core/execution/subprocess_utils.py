@@ -1,0 +1,186 @@
+"""Managed cross-platform subprocess execution with cancellation and process-tree kill."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import IO, Any
+
+from qamesh.core.contracts.engine import EngineContext
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if *pid* refers to an active OS process (cross-platform)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        process_query_limited_info = 0x1000
+        still_active = 259
+        handle = kernel32.OpenProcess(process_query_limited_info, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return int(exit_code.value) == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float = 1.5) -> None:
+    """Terminate *proc* and any child processes cleanly across Windows and POSIX."""
+    if proc.poll() is not None:
+        return
+
+    if sys.platform == "win32":
+        with suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                check=False,
+                timeout=3.0,
+            )
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=grace_seconds)
+            except Exception:
+                with suppress(Exception):
+                    proc.kill()
+        return
+
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if proc.poll() is None:
+            os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        with suppress(Exception):
+            proc.kill()
+
+
+def _drain_stream(stream: IO[str] | None, chunks: list[str]) -> None:
+    if stream is None:
+        return
+    try:
+        data = stream.read()
+        if data:
+            chunks.append(data)
+    except Exception:
+        pass
+    finally:
+        with suppress(Exception):
+            stream.close()
+
+
+def run_managed_subprocess(
+    cmd: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout_seconds: float | None = None,
+    context: EngineContext | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess with pipe-safe streaming, tree kill, timeout, and cancel support."""
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
+    if env is not None:
+        popen_kwargs["env"] = dict(env)
+
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc: subprocess.Popen[str] = subprocess.Popen(list(cmd), **popen_kwargs)
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    unregister = (
+        context.register_cancel_hook(lambda: terminate_process_tree(proc))
+        if context is not None
+        else None
+    )
+
+    deadline: float | None = None
+    if context is not None:
+        remaining = context.remaining_timeout(timeout_seconds)
+        if remaining is not None:
+            deadline = time.monotonic() + remaining
+    elif timeout_seconds is not None:
+        deadline = time.monotonic() + timeout_seconds
+
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                return subprocess.CompletedProcess(
+                    args=list(cmd),
+                    returncode=rc,
+                    stdout="".join(stdout_chunks),
+                    stderr="".join(stderr_chunks),
+                )
+
+            if deadline is not None and time.monotonic() >= deadline:
+                terminate_process_tree(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                effective = timeout_seconds if timeout_seconds is not None else 0.0
+                raise subprocess.TimeoutExpired(
+                    cmd=list(cmd),
+                    timeout=effective,
+                    output="".join(stdout_chunks),
+                    stderr="".join(stderr_chunks),
+                )
+
+            if context is not None and context.cancel_event.is_set():
+                terminate_process_tree(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                raise InterruptedError(f"Subprocess '{cmd[0]}' cancelled")
+
+            time.sleep(0.05)
+    finally:
+        if unregister is not None:
+            unregister()
+        if proc.poll() is None:
+            terminate_process_tree(proc)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)

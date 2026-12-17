@@ -5,13 +5,21 @@ from __future__ import annotations
 import json
 import mimetypes
 import urllib.parse
+from collections.abc import Sequence
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from qamesh import __version__
-from qamesh.core.config import QAMeshConfig, redact_secrets
+from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
+from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.http_security import (
+    is_allowed_host,
+    is_allowed_origin,
+    validate_http_bind_security,
+    verify_bearer_authorization,
+)
 from qamesh.core.plugins import PluginRegistry, build_default_registry
 from qamesh.core.reporting import (
     analyze_flakiness,
@@ -83,8 +91,21 @@ def create_dashboard_server(
     assets_dir: Path | None = None,
     root_dir: Path | None = None,
     registry: PluginRegistry | None = None,
+    auth_token: str | None = None,
+    allow_insecure_remote: bool = False,
+    allowed_origins: Sequence[str] = (),
+    allowed_hosts: Sequence[str] = (),
 ) -> DashboardServer:
     """Create a ThreadingHTTPServer serving live SQLite telemetry and dashboard UI."""
+    resolved_token = validate_http_bind_security(
+        host=host,
+        auth_token=auth_token,
+        allow_insecure_remote=allow_insecure_remote,
+        service_name="QAMesh Dashboard server",
+    )
+    merged_origins = tuple([*cfg.mcp.allowed_origins, *allowed_origins])
+    merged_hosts = tuple([*cfg.mcp.allowed_hosts, *allowed_hosts])
+
     resolved_root = (root_dir or Path.cwd()).resolve()
     resolved_db = (
         cfg.storage.sqlite_path
@@ -108,13 +129,21 @@ def create_dashboard_server(
         def log_message(self, format: str, *args: Any) -> None:
             return None
 
-        def _send_json(self, payload: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
+        def _send_json(
+            self,
+            payload: Any,
+            status: HTTPStatus = HTTPStatus.OK,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(payload, indent=2, default=str).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -132,7 +161,43 @@ def create_dashboard_server(
             self.end_headers()
             self.wfile.write(data)
 
+        def _authorize_request(self) -> bool:
+            host_hdr = self.headers.get("Host")
+            if not is_allowed_host(
+                host_hdr,
+                bound_host=host,
+                extra_allowed_hosts=merged_hosts,
+            ):
+                self._send_json({"error": "Invalid Host header"}, HTTPStatus.MISDIRECTED_REQUEST)
+                return False
+
+            origin_hdr = self.headers.get("Origin")
+            if not is_allowed_origin(
+                origin_hdr,
+                host_header=host_hdr,
+                bound_host=host,
+                extra_allowed_origins=merged_origins,
+            ):
+                self._send_json({"error": "Forbidden Origin header"}, HTTPStatus.FORBIDDEN)
+                return False
+
+            if resolved_token is not None and not verify_bearer_authorization(
+                self.headers.get("Authorization"),
+                resolved_token,
+            ):
+                self._send_json(
+                    {"error": "Unauthorized"},
+                    HTTPStatus.UNAUTHORIZED,
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+                return False
+
+            return True
+
         def do_GET(self) -> None:
+            if not self._authorize_request():
+                return
+
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
@@ -247,6 +312,20 @@ def create_dashboard_server(
                             HTTPStatus.NOT_FOUND,
                         )
                         return
+                    if ref.sha256 is not None:
+                        try:
+                            if compute_file_sha256(file_path) != ref.sha256:
+                                self._send_json(
+                                    {"error": "Evidence SHA-256 integrity mismatch"},
+                                    HTTPStatus.CONFLICT,
+                                )
+                                return
+                        except OSError:
+                            self._send_json(
+                                {"error": "Unable to read evidence for integrity check"},
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                            )
+                            return
 
                     if "json" in ref.media_type.lower() or file_path.suffix.lower() == ".json":
                         try:
@@ -261,6 +340,28 @@ def create_dashboard_server(
 
                     guessed_ct, _ = mimetypes.guess_type(str(file_path))
                     content_type = ref.media_type or guessed_ct or "application/octet-stream"
+                    lower_ct = content_type.lower()
+                    if lower_ct.startswith("text/") or file_path.suffix.lower() in {
+                        ".log",
+                        ".txt",
+                        ".md",
+                        ".yaml",
+                        ".yml",
+                        ".ndjson",
+                    }:
+                        sanitized_text = redact_text(
+                            file_path.read_text(encoding="utf-8", errors="replace")
+                        )
+                        self._send_bytes(
+                            sanitized_text.encode("utf-8"),
+                            content_type=(
+                                content_type
+                                if "charset=" in lower_ct
+                                else f"{content_type}; charset=utf-8"
+                            ),
+                        )
+                        return
+
                     self._send_bytes(file_path.read_bytes(), content_type=content_type)
                     return
 

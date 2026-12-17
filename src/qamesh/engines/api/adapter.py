@@ -223,6 +223,7 @@ class ApiEngineAdapter:
 
         with httpx.Client(**client_kwargs) as client:
             for spec in specs:
+                context.check_cancelled()
                 ev = self._run_single_request(
                     client=client,
                     spec=spec,
@@ -296,9 +297,11 @@ class ApiEngineAdapter:
 
         t0 = time.perf_counter()
         try:
-            req_timeout = (
+            base_req_timeout = (
                 spec.timeout_seconds if spec.timeout_seconds is not None else opts.timeout_seconds
             )
+            rem_s = context.remaining_timeout(base_req_timeout)
+            req_timeout = max(0.001, rem_s) if rem_s is not None else base_req_timeout
             httpx_req = client.build_request(
                 method=spec.method,
                 url=resolved_url,

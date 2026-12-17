@@ -369,8 +369,17 @@ def test_engine_adapter_protocol_and_lifecycle_contract(
         assert validated.trace_id == ctx.trace_id
         assert validated.engine_name == meta.name
         for ref in validated.evidence:
-            assert Path(ref.path).is_file(), f"Evidence file missing on disk: {ref.path}"
+            ref_path = Path(ref.path).resolve()
+            assert ref_path.is_file(), f"Evidence file missing on disk: {ref.path}"
             assert ref.sha256 is not None, f"Evidence sha256 missing: {ref.path}"
+            assert ctx.run_id not in ref_path.parts, (
+                f"Unexpected run_id nesting under context.artifacts_dir: {ref.path}"
+            )
+            if artifacts_dir.resolve() in ref_path.parents:
+                rel = ref_path.relative_to(artifacts_dir.resolve())
+                assert meta.name not in rel.parts, (
+                    f"Redundant engine subfolder nesting under context.artifacts_dir: {ref.path}"
+                )
 
 
 @pytest.mark.contract

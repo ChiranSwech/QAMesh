@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-from datetime import UTC, datetime
+import os
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
 
 from qamesh.core.config.models import QAMeshConfig
 from qamesh.core.contracts.engine import (
@@ -14,6 +19,7 @@ from qamesh.core.contracts.engine import (
     ExecutionRequest,
 )
 from qamesh.core.contracts.notifier import NotificationPayload
+from qamesh.core.events.redaction import redact_event, redact_run, redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -48,14 +54,36 @@ class ExecutionRunner:
         self._config = config
         self._registry = registry
         self._store = store
-        self._session_locks = session_locks or SessionLockManager()
+        if session_locks is not None:
+            self._session_locks = session_locks
+        else:
+            lock_dir = Path(config.execution.artifacts_dir).parent / ".locks"
+            self._session_locks = SessionLockManager(lock_dir=lock_dir)
 
-    def resolve_engines(
+    @staticmethod
+    def _deep_merge_options(
+        base: Mapping[str, object],
+        override: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Recursively merge engine option dicts without clobbering nested mappings."""
+        merged: dict[str, object] = dict(base)
+        for key, value in override.items():
+            existing = merged.get(key)
+            if isinstance(existing, Mapping) and isinstance(value, Mapping):
+                merged[key] = ExecutionRunner._deep_merge_options(
+                    cast(Mapping[str, object], existing),
+                    cast(Mapping[str, object], value),
+                )
+            else:
+                merged[key] = value
+        return merged
+
+    def _resolve_engine_specs(
         self,
         requested: Sequence[str] | None = None,
         engine_options_override: dict[str, dict[str, object]] | None = None,
-    ) -> list[EngineAdapter]:
-        """Resolve and validate the ordered list of EngineAdapters to execute."""
+    ) -> list[tuple[EngineAdapter, dict[str, object]]]:
+        """Resolve enabled EngineAdapters and merge/validate options once per engine."""
         if requested:
             target_names = list(requested)
         elif self._config.engines:
@@ -71,16 +99,34 @@ class ExecutionRunner:
         if not target_names:
             raise ExecutionRunnerError("No enabled engines available for execution")
 
-        adapters: list[EngineAdapter] = []
+        specs: list[tuple[EngineAdapter, dict[str, object]]] = []
         for name in target_names:
             adapter = self._registry.get_engine(name)
             engine_cfg = self._config.engines.get(name)
-            options: dict[str, object] = dict(engine_cfg.options) if engine_cfg else {}
+            base_options: dict[str, object] = (
+                cast(dict[str, object], dict(engine_cfg.options)) if engine_cfg else {}
+            )
             if engine_options_override and name in engine_options_override:
-                options.update(engine_options_override[name])
+                options = self._deep_merge_options(base_options, engine_options_override[name])
+            else:
+                options = base_options
             adapter.validate_config(options)
-            adapters.append(adapter)
-        return adapters
+            specs.append((adapter, options))
+        return specs
+
+    def resolve_engines(
+        self,
+        requested: Sequence[str] | None = None,
+        engine_options_override: dict[str, dict[str, object]] | None = None,
+    ) -> list[EngineAdapter]:
+        """Resolve and validate the ordered list of EngineAdapters to execute."""
+        return [
+            adapter
+            for adapter, _ in self._resolve_engine_specs(
+                requested=requested,
+                engine_options_override=engine_options_override,
+            )
+        ]
 
     def run(
         self,
@@ -97,115 +143,294 @@ class ExecutionRunner:
                 f"Invalid W3C trace_id '{trace_id}': must be 32 non-zero lowercase hex chars"
             )
         self._store.initialize()
-        adapters = self.resolve_engines(
-            engines,
+        engine_specs = self._resolve_engine_specs(
+            requested=engines,
             engine_options_override=engine_options_override,
         )
         run_id = new_run_id()
         resolved_trace_id = trace_id if trace_id is not None else new_trace_id()
         started_at = datetime.now(UTC)
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self._config.execution.default_timeout_seconds
+        )
+        deadline_at = started_at + timedelta(seconds=effective_timeout)
+        deadline_monotonic = time.monotonic() + effective_timeout
         run_artifacts_dir = prepare_artifacts_dir(self._config.execution.artifacts_dir, run_id)
 
         initial_run = RunRecord(
             run_id=run_id,
             project_name=self._config.project_name,
             environment=self._config.environment,
-            engines=[adapter.metadata.name for adapter in adapters],
+            engines=[adapter.metadata.name for adapter, _ in engine_specs],
             status=RunStatus.RUNNING,
             trace_id=resolved_trace_id,
             started_at=started_at,
+            metadata={
+                "pid": os.getpid(),
+                "deadline_at": deadline_at.isoformat(),
+                "timeout_seconds": effective_timeout,
+            },
         )
         self._store.create_run(initial_run)
 
         all_events: list[EventSchemaV1] = []
         saw_engine_crash = False
 
-        for adapter in adapters:
-            name = adapter.metadata.name
-            engine_cfg = self._config.engines.get(name)
-            merged_options: dict[str, object] = dict(engine_cfg.options) if engine_cfg else {}
-            if engine_options_override and name in engine_options_override:
-                merged_options.update(engine_options_override[name])
+        try:
+            for adapter, merged_options in engine_specs:
+                name = adapter.metadata.name
+                engine_artifacts = run_artifacts_dir / name
+                engine_artifacts.mkdir(parents=True, exist_ok=True)
 
-            adapter.validate_config(merged_options)
-            engine_artifacts = run_artifacts_dir / name
-            engine_artifacts.mkdir(parents=True, exist_ok=True)
+                emit_lock = threading.Lock()
+                seen_ids: set[str] = set()
+                engine_events: list[EventSchemaV1] = []
+                closed_event = threading.Event()
 
-            emitted_ids: set[str] = set()
+                def _record_event(
+                    event: EventSchemaV1,
+                    lock: threading.Lock = emit_lock,
+                    seen: set[str] = seen_ids,
+                    target: list[EventSchemaV1] = engine_events,
+                    closed_flag: threading.Event | None = None,
+                ) -> None:
+                    safe_ev = redact_event(event)
+                    with lock:
+                        if closed_flag is not None and closed_flag.is_set():
+                            return
+                        if safe_ev.event_id in seen:
+                            return
+                        seen.add(safe_ev.event_id)
+                        target.append(safe_ev)
+                        self._store.save_events([safe_ev])
 
-            def _on_event(event: EventSchemaV1, seen: set[str] = emitted_ids) -> None:
-                seen.add(event.event_id)
-                self._store.save_events([event])
+                def _on_event(
+                    event: EventSchemaV1,
+                    rec: Callable[..., None] = _record_event,
+                    closed_flag: threading.Event = closed_event,
+                ) -> None:
+                    rec(event, closed_flag=closed_flag)
 
-            context = EngineContext(
-                run_id=run_id,
-                trace_id=resolved_trace_id,
-                project_name=self._config.project_name,
-                environment=self._config.environment,
-                artifacts_dir=engine_artifacts,
-                on_event=_on_event,
-                session_locks=self._session_locks,
-            )
-            request = ExecutionRequest(
-                run_id=run_id,
-                trace_id=resolved_trace_id,
-                suite_name=suite_name,
-                test_filters=tuple(test_filters),
-                environment=self._config.environment,
-                timeout_seconds=(
-                    timeout_seconds
-                    if timeout_seconds is not None
-                    else self._config.execution.default_timeout_seconds
-                ),
-                options=merged_options,
-            )
-
-            engine_events: list[EventSchemaV1] = []
-            try:
-                adapter.setup(context)
-                result: EngineResult = adapter.execute(request, context)
-                engine_events.extend(result.events)
-                if result.status == RunStatus.ERROR:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0.0:
                     saw_engine_crash = True
-            except Exception as exc:
-                saw_engine_crash = True
-                logger.exception("Engine '%s' raised an unhandled error", name)
-                crash_event = EventSchemaV1(
+                    timeout_event = EventSchemaV1(
+                        run_id=run_id,
+                        trace_id=resolved_trace_id,
+                        engine_name=name,
+                        layer=adapter.metadata.layer,
+                        suite_name=suite_name,
+                        test_case=f"{name}::timeout",
+                        status=EventStatus.ERROR,
+                        environment=self._config.environment,
+                        error=ExecutionError(
+                            error_type="TimeoutError",
+                            message=(
+                                f"Run timeout of {effective_timeout:.2f}s expired before "
+                                f"engine '{name}' could start"
+                            ),
+                        ),
+                    )
+                    _record_event(timeout_event)
+                    all_events.extend(engine_events)
+                    break
+
+                context = EngineContext(
                     run_id=run_id,
                     trace_id=resolved_trace_id,
-                    engine_name=name,
-                    layer=adapter.metadata.layer,
-                    suite_name=suite_name,
-                    test_case=f"{name}::lifecycle",
-                    status=EventStatus.ERROR,
+                    project_name=self._config.project_name,
                     environment=self._config.environment,
-                    error=ExecutionError(
-                        error_type=type(exc).__name__,
-                        message=str(exc) or "Unhandled engine error",
-                    ),
+                    artifacts_dir=engine_artifacts,
+                    on_event=_on_event,
+                    session_locks=self._session_locks,
+                    deadline_monotonic=deadline_monotonic,
                 )
-                engine_events.append(crash_event)
-            finally:
+                request = ExecutionRequest(
+                    run_id=run_id,
+                    trace_id=resolved_trace_id,
+                    suite_name=suite_name,
+                    test_filters=tuple(test_filters),
+                    environment=self._config.environment,
+                    timeout_seconds=max(0.001, remaining),
+                    options=merged_options,
+                )
+
+                worker_done = threading.Event()
+                result_holder: list[EngineResult] = []
+                exc_holder: list[BaseException] = []
+
+                def _run_adapter(
+                    eng: EngineAdapter = adapter,
+                    req: ExecutionRequest = request,
+                    ctx: EngineContext = context,
+                    done_evt: threading.Event = worker_done,
+                    res_out: list[EngineResult] = result_holder,
+                    exc_out: list[BaseException] = exc_holder,
+                ) -> None:
+                    try:
+                        eng.setup(ctx)
+                        ctx.check_cancelled()
+                        res = eng.execute(req, ctx)
+                        res_out.append(res)
+                    except BaseException as worker_exc:
+                        exc_out.append(worker_exc)
+                    finally:
+                        done_evt.set()
+
+                worker = threading.Thread(
+                    target=_run_adapter,
+                    name=f"qamesh-engine-{name}",
+                    daemon=True,
+                )
+                timed_out = False
+                interrupted_here = False
+                worker.start()
+
                 try:
-                    adapter.teardown(context)
-                except Exception:
-                    logger.exception("Teardown failed for engine '%s'", name)
+                    while not worker_done.wait(timeout=0.05):
+                        if time.monotonic() >= deadline_monotonic:
+                            timed_out = True
+                            context.trigger_cancel()
+                            break
 
-            unsaved = [ev for ev in engine_events if ev.event_id not in emitted_ids]
-            if unsaved:
-                self._store.save_events(unsaved)
-            all_events.extend(engine_events)
+                    if timed_out:
+                        grace_deadline = time.monotonic() + 2.0
+                        while (
+                            not worker_done.wait(timeout=0.05) and time.monotonic() < grace_deadline
+                        ):
+                            pass
+                        if result_holder:
+                            res = result_holder[0]
+                            for ev in res.events:
+                                _record_event(ev)
+                        saw_engine_crash = True
+                        if not any(ev.status == EventStatus.ERROR for ev in engine_events):
+                            timeout_event = EventSchemaV1(
+                                run_id=run_id,
+                                trace_id=resolved_trace_id,
+                                engine_name=name,
+                                layer=adapter.metadata.layer,
+                                suite_name=suite_name,
+                                test_case=f"{name}::timeout",
+                                status=EventStatus.ERROR,
+                                environment=self._config.environment,
+                                error=ExecutionError(
+                                    error_type="TimeoutError",
+                                    message=(
+                                        f"Engine '{name}' exceeded timeout of "
+                                        f"{request.timeout_seconds:.2f}s"
+                                    ),
+                                ),
+                            )
+                            _record_event(timeout_event)
+                    elif exc_holder:
+                        raised_exc = exc_holder[0]
+                        if isinstance(raised_exc, KeyboardInterrupt):
+                            raise KeyboardInterrupt from raised_exc
+                        saw_engine_crash = True
+                        logger.exception(
+                            "Engine '%s' raised an unhandled error", name, exc_info=raised_exc
+                        )
+                        crash_event = EventSchemaV1(
+                            run_id=run_id,
+                            trace_id=resolved_trace_id,
+                            engine_name=name,
+                            layer=adapter.metadata.layer,
+                            suite_name=suite_name,
+                            test_case=f"{name}::lifecycle",
+                            status=EventStatus.ERROR,
+                            environment=self._config.environment,
+                            error=ExecutionError(
+                                error_type=type(raised_exc).__name__,
+                                message=redact_text(str(raised_exc)) or "Unhandled engine error",
+                            ),
+                        )
+                        _record_event(crash_event)
+                    elif result_holder:
+                        result = result_holder[0]
+                        for ev in result.events:
+                            _record_event(ev)
+                        if result.status == RunStatus.ERROR:
+                            saw_engine_crash = True
+                except KeyboardInterrupt:
+                    interrupted_here = True
+                    saw_engine_crash = True
+                    context.trigger_cancel()
+                    worker_done.wait(timeout=0.5)
+                    interrupted_event = EventSchemaV1(
+                        run_id=run_id,
+                        trace_id=resolved_trace_id,
+                        engine_name=name,
+                        layer=adapter.metadata.layer,
+                        suite_name=suite_name,
+                        test_case=f"{name}::interrupted",
+                        status=EventStatus.ERROR,
+                        environment=self._config.environment,
+                        error=ExecutionError(
+                            error_type="KeyboardInterrupt",
+                            message=f"Execution of engine '{name}' was interrupted",
+                        ),
+                    )
+                    _record_event(interrupted_event)
+                    raise
+                finally:
+                    try:
+                        adapter.teardown(context)
+                    except Exception as teardown_exc:
+                        saw_engine_crash = True
+                        logger.exception("Teardown failed for engine '%s'", name)
+                        teardown_event = EventSchemaV1(
+                            run_id=run_id,
+                            trace_id=resolved_trace_id,
+                            engine_name=name,
+                            layer=adapter.metadata.layer,
+                            suite_name=suite_name,
+                            test_case=f"{name}::teardown",
+                            status=EventStatus.ERROR,
+                            environment=self._config.environment,
+                            error=ExecutionError(
+                                error_type=type(teardown_exc).__name__,
+                                message=redact_text(str(teardown_exc)) or "Engine teardown failed",
+                            ),
+                        )
+                        _record_event(teardown_event)
+                    finally:
+                        with emit_lock:
+                            closed_event.set()
+                            all_events.extend(engine_events)
 
-            if self._config.execution.fail_fast and any(
-                ev.status in (EventStatus.FAILED, EventStatus.ERROR) for ev in engine_events
-            ):
-                break
+                if interrupted_here or timed_out:
+                    break
+                if self._config.execution.fail_fast and any(
+                    ev.status in (EventStatus.FAILED, EventStatus.ERROR) for ev in engine_events
+                ):
+                    break
+        except KeyboardInterrupt:
+            ended_at = datetime.now(UTC)
+            safe_events = [redact_event(ev) for ev in all_events]
+            interrupted_run = redact_run(
+                self._summarize_run(
+                    initial_run,
+                    safe_events,
+                    ended_at,
+                    saw_engine_crash=True,
+                    forced_status=RunStatus.INTERRUPTED,
+                )
+            )
+            self._store.update_run(interrupted_run)
+            self._dispatch_notifications(interrupted_run, safe_events)
+            raise
 
         ended_at = datetime.now(UTC)
-        final_run = self._summarize_run(initial_run, all_events, ended_at, saw_engine_crash)
+        safe_events = [redact_event(ev) for ev in all_events]
+        final_run = redact_run(
+            self._summarize_run(initial_run, safe_events, ended_at, saw_engine_crash)
+        )
         self._store.update_run(final_run)
-        self._dispatch_notifications(final_run, all_events)
-        return final_run, all_events
+        self._dispatch_notifications(final_run, safe_events)
+        return final_run, safe_events
 
     @staticmethod
     def _summarize_run(
@@ -213,13 +438,17 @@ class ExecutionRunner:
         events: Sequence[EventSchemaV1],
         ended_at: datetime,
         saw_engine_crash: bool,
+        *,
+        forced_status: RunStatus | None = None,
     ) -> RunRecord:
         passed = sum(1 for ev in events if ev.status == EventStatus.PASSED)
         failed = sum(1 for ev in events if ev.status == EventStatus.FAILED)
         skipped = sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
         errored = sum(1 for ev in events if ev.status == EventStatus.ERROR)
 
-        if saw_engine_crash or errored > 0:
+        if forced_status is not None:
+            status = forced_status
+        elif saw_engine_crash or errored > 0:
             status = RunStatus.ERROR
         elif failed > 0:
             status = RunStatus.FAILED
@@ -227,6 +456,9 @@ class ExecutionRunner:
             status = RunStatus.PASSED
 
         duration_ms = round(max(0.0, (ended_at - initial.started_at).total_seconds() * 1000.0), 3)
+        meta = dict(initial.metadata)
+        if forced_status == RunStatus.INTERRUPTED:
+            meta["interrupted"] = True
         return initial.model_copy(
             update={
                 "status": status,
@@ -237,6 +469,7 @@ class ExecutionRunner:
                 "failed_events": failed,
                 "skipped_events": skipped,
                 "error_events": errored,
+                "metadata": meta,
             }
         )
 
@@ -245,7 +478,8 @@ class ExecutionRunner:
         run: RunRecord,
         events: Sequence[EventSchemaV1],
     ) -> None:
-        events_tuple = tuple(events)
+        safe_run = redact_run(run)
+        events_tuple = tuple(redact_event(ev) for ev in events)
         for meta in self._registry.list_notifiers():
             cfg = self._config.notifiers.get(meta.name)
             if cfg is None or not cfg.enabled:
@@ -253,7 +487,7 @@ class ExecutionRunner:
             notifier = self._registry.get_notifier(meta.name)
             options = dict(cfg.options)
             payload = NotificationPayload(
-                run=run,
+                run=safe_run,
                 events=events_tuple,
                 config=options,
             )

@@ -104,12 +104,16 @@ def run_web_persona_exploration(
                 launch_kwargs["channel"] = opts.channel
             browser = launcher.launch(**launch_kwargs)
 
+            rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+            effective_timeout_ms = (
+                max(100, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
+            )
             browser_context = browser.new_context(
                 viewport={"width": persona.viewport_width, "height": persona.viewport_height},
                 is_mobile=persona.is_mobile,
                 has_touch=persona.has_touch,
             )
-            browser_context.set_default_timeout(opts.timeout_ms)
+            browser_context.set_default_timeout(effective_timeout_ms)
             traceparent = format_traceparent(trace_id, span_id)
             browser_context.set_extra_http_headers(
                 {
@@ -126,7 +130,7 @@ def run_web_persona_exploration(
             )
             page.on("pageerror", lambda exc: console_errors.append(str(exc)))
 
-            page.goto(start_url, wait_until="load", timeout=opts.timeout_ms)
+            page.goto(start_url, wait_until="load", timeout=effective_timeout_ms)
             visited_urls.append(page.url)
 
             interacted: set[str] = set()
@@ -159,6 +163,11 @@ def run_web_persona_exploration(
                 all_visual_issues.extend(qa0["issues"])
 
             for step_num in range(1, persona.max_steps + 1):
+                context.check_cancelled()
+                step_rem = context.remaining_timeout(opts.timeout_ms / 1000.0)
+                step_timeout_ms = (
+                    max(100, round(step_rem * 1000.0)) if step_rem is not None else opts.timeout_ms
+                )
                 candidates = extract_dom_candidates(page)
                 choice = _pick_next_candidate(candidates, interacted, filled, persona.strategy)
                 if choice is None:
@@ -177,7 +186,7 @@ def run_web_persona_exploration(
                         or persona.seed_inputs.get("default")
                         or f"{persona.name}_input"
                     )
-                    page.locator(cand.selector).first.fill(fill_val, timeout=opts.timeout_ms)
+                    page.locator(cand.selector).first.fill(fill_val, timeout=step_timeout_ms)
                 else:
                     interacted.add(cand.selector)
                     # Skip external origin links so exploration stays scoped cleanly
@@ -187,7 +196,7 @@ def run_web_persona_exploration(
                         and not _same_origin(start_url, cand.href)
                     ):
                         continue
-                    page.locator(cand.selector).first.click(timeout=opts.timeout_ms)
+                    page.locator(cand.selector).first.click(timeout=step_timeout_ms)
                     with suppress(Exception):
                         page.wait_for_timeout(120)
                         page.wait_for_load_state("domcontentloaded", timeout=2000)
@@ -301,6 +310,7 @@ async def _run_mobile_persona_async(
     run_id: str,
     span_id: str,
     persona_dir: Path,
+    context: EngineContext,
 ) -> tuple[ExplorationTrace, list[EvidenceRef]]:
     evidence_refs: list[EvidenceRef] = []
     steps: list[CapturedExplorationStep] = []
@@ -322,7 +332,11 @@ async def _run_mobile_persona_async(
     traceparent = format_traceparent(trace_id, span_id)
 
     assert opts.mobile_ws_url is not None
-    async with MobileCLIRPCClient(opts.mobile_ws_url, timeout_seconds=15.0) as client:
+    rpc_timeout = context.remaining_timeout(15.0)
+    effective_rpc_timeout = max(0.1, rpc_timeout) if rpc_timeout is not None else 15.0
+    async with MobileCLIRPCClient(
+        opts.mobile_ws_url, timeout_seconds=effective_rpc_timeout
+    ) as client:
         sess = await client.start_session(profile, traceparent=traceparent)
         session_id = str(sess.get("session_id") or "default")
         try:
@@ -357,6 +371,7 @@ async def _run_mobile_persona_async(
                             break
 
             for idx, act in enumerate(actions[: persona.max_steps], start=1):
+                context.check_cancelled()
                 await client.execute_action(session_id, act, traceparent=traceparent)
                 shot_bytes = (
                     await client.capture_screenshot(session_id)
@@ -444,6 +459,7 @@ def run_mobile_persona_exploration(
                 run_id=run_id,
                 span_id=span_id,
                 persona_dir=persona_dir,
+                context=context,
             )
         )
 
@@ -489,12 +505,19 @@ def replay_exploration_trace(
             if opts.channel:
                 launch_kwargs["channel"] = opts.channel
             browser = launcher.launch(**launch_kwargs)
+            rem_replay_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+            replay_timeout_ms = (
+                max(100, round(rem_replay_s * 1000.0))
+                if rem_replay_s is not None
+                else opts.timeout_ms
+            )
             browser_context = browser.new_context(viewport={"width": vp_w, "height": vp_h})
-            browser_context.set_default_timeout(min(opts.timeout_ms, 2500))
+            browser_context.set_default_timeout(min(replay_timeout_ms, 2500))
             page = browser_context.new_page()
-            page.goto(trace.target_url, wait_until="load", timeout=opts.timeout_ms)
+            page.goto(trace.target_url, wait_until="load", timeout=replay_timeout_ms)
 
             for step in trace.steps:
+                context.check_cancelled()
                 try:
                     locator = page.locator(step.selector).first
                     locator.wait_for(state="visible", timeout=2000)
@@ -503,8 +526,10 @@ def replay_exploration_trace(
                     elif step.action in {"click", "tap"}:
                         locator.click(timeout=2000)
                     elif step.action == "goto":
-                        page.goto(step.url_after, wait_until="load", timeout=opts.timeout_ms)
+                        page.goto(step.url_after, wait_until="load", timeout=replay_timeout_ms)
                     steps_replayed += 1
+                except (TimeoutError, InterruptedError):
+                    raise
                 except Exception as exc:
                     # Non-silent rule: record original selector failure cleanly AND propose healing.
                     failed_step = {

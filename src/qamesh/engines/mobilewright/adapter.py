@@ -5,11 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
 import subprocess
+import sys
+import threading
+import time
+import urllib.parse
 from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from qamesh.core.config import redact_secrets
 from qamesh.core.contracts.engine import (
@@ -20,6 +25,7 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     ExecutionRequest,
 )
+from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -32,6 +38,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import TRACESTATE_HEADER, format_traceparent
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.subprocess_utils import terminate_process_tree
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.mobilewright.models import (
     MobileDeviceProfile,
@@ -125,20 +132,30 @@ class MobilewrightEngineAdapter:
             return run_mobilewright_ts_bridge(opts, request, context)
 
         daemon_proc: subprocess.Popen[bytes] | None = None
+        daemon_drain: threading.Thread | None = None
+        daemon_chunks: list[bytes] = []
+        unregister_cancel = None
         if opts.auto_start_daemon:
-            daemon_proc = subprocess.Popen(
-                [opts.mobilecli_binary, *opts.daemon_args],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            started_proc, daemon_drain, daemon_chunks = self._start_daemon_and_wait(
+                opts=opts,
+                context=context,
+            )
+            daemon_proc = started_proc
+            unregister_cancel = context.register_cancel_hook(
+                lambda: terminate_process_tree(started_proc)
             )
 
         try:
             events = asyncio.run(self._execute_native_matrix(opts, request, context))
         finally:
-            if daemon_proc is not None and daemon_proc.poll() is None:
-                daemon_proc.terminate()
-                with suppress(Exception):
-                    daemon_proc.wait(timeout=3.0)
+            if unregister_cancel is not None:
+                unregister_cancel()
+            if daemon_proc is not None:
+                terminate_process_tree(daemon_proc)
+            if daemon_drain is not None:
+                daemon_drain.join(timeout=1.0)
+            if daemon_chunks:
+                self._write_daemon_log(context.artifacts_dir, daemon_chunks)
 
         for ev in events:
             context.emit(ev)
@@ -165,6 +182,111 @@ class MobilewrightEngineAdapter:
             },
         )
 
+    @staticmethod
+    def _drain_stream(stream: IO[bytes] | None, chunks: list[bytes]) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                data = stream.read(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        except Exception:
+            pass
+        finally:
+            with suppress(Exception):
+                stream.close()
+
+    @staticmethod
+    def _write_daemon_log(artifacts_dir: Path, chunks: list[bytes]) -> Path | None:
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        if not raw.strip():
+            return None
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        log_path = artifacts_dir / "mobilecli-daemon.log"
+        log_path.write_text(redact_text(raw), encoding="utf-8")
+        return log_path
+
+    def _start_daemon_and_wait(
+        self,
+        *,
+        opts: MobilewrightEngineOptions,
+        context: EngineContext,
+    ) -> tuple[subprocess.Popen[bytes], threading.Thread, list[bytes]]:
+        daemon_cmd = [opts.mobilecli_binary, *opts.daemon_args]
+        if sys.platform == "win32":
+            daemon_proc = subprocess.Popen(
+                daemon_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+        else:
+            daemon_proc = subprocess.Popen(
+                daemon_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        chunks: list[bytes] = []
+        drain_thread = threading.Thread(
+            target=self._drain_stream,
+            args=(daemon_proc.stdout, chunks),
+            daemon=True,
+        )
+        drain_thread.start()
+
+        parsed = urllib.parse.urlparse(opts.ws_url)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+
+        max_wait = context.remaining_timeout(min(opts.rpc_timeout_seconds, 10.0))
+        effective_wait = (
+            max(0.1, max_wait) if max_wait is not None else min(opts.rpc_timeout_seconds, 10.0)
+        )
+        ready_deadline = time.monotonic() + effective_wait
+        delay = 0.05
+
+        while True:
+            try:
+                context.check_cancelled()
+            except Exception:
+                terminate_process_tree(daemon_proc)
+                drain_thread.join(timeout=1.0)
+                self._write_daemon_log(context.artifacts_dir, chunks)
+                raise
+
+            rc = daemon_proc.poll()
+            if rc is not None:
+                drain_thread.join(timeout=1.0)
+                self._write_daemon_log(context.artifacts_dir, chunks)
+                tail = redact_text(b"".join(chunks).decode("utf-8", errors="replace")[-1000:])
+                raise RuntimeError(
+                    f"mobilecli daemon exited prematurely with code {rc}"
+                    + (f": {tail}" if tail.strip() else "")
+                )
+
+            if host and port:
+                try:
+                    with socket.create_connection((host, port), timeout=0.25):
+                        return daemon_proc, drain_thread, chunks
+                except OSError:
+                    pass
+
+            remaining = ready_deadline - time.monotonic()
+            if remaining <= 0.0:
+                terminate_process_tree(daemon_proc)
+                drain_thread.join(timeout=1.0)
+                self._write_daemon_log(context.artifacts_dir, chunks)
+                raise TimeoutError(
+                    f"mobilecli daemon did not become ready on {host}:{port} within "
+                    f"{effective_wait:.2f}s"
+                )
+
+            time.sleep(min(delay, remaining))
+            delay = min(0.5, delay * 2.0)
+
     def _resolve_mode(self, opts: MobilewrightEngineOptions) -> str:
         if opts.mode != "auto":
             return opts.mode
@@ -185,10 +307,14 @@ class MobilewrightEngineAdapter:
         profiles = _resolve_device_profiles(opts)
         events: list[EventSchemaV1] = []
 
+        rpc_rem = context.remaining_timeout(opts.rpc_timeout_seconds)
+        effective_rpc_timeout = (
+            max(0.1, rpc_rem) if rpc_rem is not None else opts.rpc_timeout_seconds
+        )
         async with MobileCLIRPCClient(
             opts.ws_url,
             headers=opts.ws_headers,
-            timeout_seconds=opts.rpc_timeout_seconds,
+            timeout_seconds=effective_rpc_timeout,
         ) as client:
             if not opts.scenarios:
                 events.append(
@@ -197,6 +323,7 @@ class MobilewrightEngineAdapter:
                 return events
 
             for profile in profiles:
+                context.check_cancelled()
                 matched = _resolve_scenarios_for_profile(
                     opts.scenarios,
                     profile,
@@ -213,6 +340,7 @@ class MobilewrightEngineAdapter:
                 )
                 with lock_ctx:
                     for scenario in matched:
+                        context.check_cancelled()
                         events.append(
                             await self._run_single_scenario(
                                 client=client,
@@ -242,7 +370,7 @@ class MobilewrightEngineAdapter:
         devices = await client.list_devices()
         ended_at = datetime.now(UTC)
 
-        artifacts_root = context.artifacts_dir / request.run_id / "mobile"
+        artifacts_root = context.artifacts_dir
         artifacts_root.mkdir(parents=True, exist_ok=True)
         inventory_path = artifacts_root / "device-inventory.json"
         inventory_path.write_text(
@@ -298,7 +426,7 @@ class MobilewrightEngineAdapter:
         tracestate = f"{TRACESTATE_HEADER}=qamesh={request.run_id}"
 
         case_slug = _safe_slug(f"{scenario.name}_{profile.name}")
-        artifacts_root = context.artifacts_dir / request.run_id / "mobile" / case_slug
+        artifacts_root = context.artifacts_dir / case_slug
         artifacts_root.mkdir(parents=True, exist_ok=True)
 
         step_records: list[dict[str, Any]] = []
@@ -321,6 +449,7 @@ class MobilewrightEngineAdapter:
                 device_info = {**device_info, **session_info["device_info"]}
 
             for idx, action in enumerate(scenario.actions):
+                context.check_cancelled()
                 if action.action == "screenshot":
                     shot_bytes = await client.capture_screenshot(session_id)
                     if shot_bytes is not None:
@@ -349,6 +478,8 @@ class MobilewrightEngineAdapter:
                 echoed_tp = res.get("traceparent")
                 if isinstance(echoed_tp, str) and echoed_tp:
                     correlated_traceparents.append(echoed_tp)
+        except (TimeoutError, InterruptedError):
+            raise
         except Exception as exc:
             status = EventStatus.FAILED
             error = ExecutionError(

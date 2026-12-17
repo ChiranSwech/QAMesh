@@ -16,6 +16,7 @@ from qamesh.core.config import (
     find_config_file,
     load_config,
     redact_secrets,
+    redact_text,
 )
 from qamesh.core.discovery import (
     create_test_plan,
@@ -23,7 +24,14 @@ from qamesh.core.discovery import (
     identify_test_gaps,
     inspect_project,
 )
-from qamesh.core.events import EventSchemaV1, EventStatus, LayerType, RunRecord, RunStatus
+from qamesh.core.events import (
+    EventSchemaV1,
+    EventStatus,
+    LayerType,
+    RunRecord,
+    RunStatus,
+    redact_event,
+)
 from qamesh.core.execution import (
     ExecutionPolicy,
     ExecutionRunner,
@@ -53,7 +61,8 @@ def _exit_code_for_run(run: RunRecord) -> int:
 
 def _summarize_executed_events(events: list[EventSchemaV1]) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
-    for ev in events:
+    for raw_ev in events:
+        ev = redact_event(raw_ev)
         summaries.append(
             {
                 "event_id": ev.event_id,
@@ -113,6 +122,7 @@ class QAMeshMCPService:
         policy = ExecutionPolicy(
             permission_profile=profile,
             default_timeout_seconds=cfg.execution.default_timeout_seconds,
+            allow_command_overrides=cfg.mcp.allow_command_overrides,
         )
         return cfg, policy, resolved_cfg_file
 
@@ -127,8 +137,29 @@ class QAMeshMCPService:
 
     def _resolve_path(self, raw: Path) -> Path:
         if raw.is_absolute():
-            return raw
+            return raw.resolve()
         return (self._root_dir / raw).resolve()
+
+    def _resolve_confined_path(
+        self,
+        raw_path: str | Path,
+        *,
+        allowed_roots: tuple[Path, ...],
+        label: str,
+    ) -> Path:
+        candidate = Path(raw_path)
+        resolved = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (self._root_dir / candidate).resolve()
+        )
+        resolved_bases = tuple(base.resolve() for base in allowed_roots)
+        if not any(resolved == base or base in resolved.parents for base in resolved_bases):
+            raise ValueError(
+                f"{label} must remain inside the allowed workspace or artifacts directory: "
+                f"{raw_path}"
+            )
+        return resolved
 
     def _with_resolved_storage(self, cfg: QAMeshConfig) -> QAMeshConfig:
         return cfg.model_copy(
@@ -273,6 +304,7 @@ class QAMeshMCPService:
         cfg, policy, _, registry, store = self._open_runtime()
         try:
             policy.require_execute("run_suite")
+            policy.validate_options_override(options_override, operation="run_suite")
             resolved_timeout = policy.resolve_timeout(timeout_seconds)
             resolved_cfg = self._with_resolved_storage(cfg)
             runner = ExecutionRunner(
@@ -311,6 +343,7 @@ class QAMeshMCPService:
         cfg, policy, _, registry, store = self._open_runtime()
         try:
             policy.require_execute("run_test")
+            policy.validate_options_override(options_override, operation="run_test")
             if not test_filter.strip():
                 raise ValueError("test_filter must be a non-empty string")
             resolved_timeout = policy.resolve_timeout(timeout_seconds)
@@ -321,6 +354,7 @@ class QAMeshMCPService:
                 if engine is None:
                     raise ValueError("Specify 'engine' when supplying options_override to run_test")
                 scoped_overrides = {engine: cast(dict[str, object], options_override)}
+                policy.validate_options_override(scoped_overrides, operation="run_test")
 
             runner = ExecutionRunner(
                 config=resolved_cfg,
@@ -362,8 +396,18 @@ class QAMeshMCPService:
                 api_options["mode"] = "httpx"
                 api_options["requests"] = requests
             elif pytest_paths is not None:
+                confined_pytest_paths = [
+                    str(
+                        self._resolve_confined_path(
+                            path_item,
+                            allowed_roots=(self._root_dir,),
+                            label="pytest_paths",
+                        )
+                    )
+                    for path_item in pytest_paths
+                ]
                 api_options["mode"] = "pytest"
-                api_options["pytest_paths"] = pytest_paths
+                api_options["pytest_paths"] = confined_pytest_paths
             if base_url is not None:
                 api_options["base_url"] = base_url
 
@@ -512,7 +556,22 @@ class QAMeshMCPService:
 
             k6_opts: dict[str, object] = {}
             if profiles is not None:
-                k6_opts["profiles"] = profiles
+                artifacts_root = resolved_cfg.execution.artifacts_dir
+                safe_profiles: list[dict[str, Any]] = []
+                for prof in profiles:
+                    if isinstance(prof, dict) and prof.get("script_path") is not None:
+                        updated = dict(prof)
+                        updated["script_path"] = str(
+                            self._resolve_confined_path(
+                                str(prof["script_path"]),
+                                allowed_roots=(self._root_dir, artifacts_root),
+                                label="script_path",
+                            )
+                        )
+                        safe_profiles.append(updated)
+                    else:
+                        safe_profiles.append(prof)
+                k6_opts["profiles"] = safe_profiles
             if base_url is not None:
                 k6_opts["base_url"] = base_url
             if global_thresholds is not None:
@@ -669,12 +728,12 @@ class QAMeshMCPService:
             policy.require_execute("replay_exploration")
             resolved_timeout = policy.resolve_timeout(timeout_seconds)
             resolved_cfg = self._with_resolved_storage(cfg)
+            artifacts_root = resolved_cfg.execution.artifacts_dir
 
-            candidate = Path(trace_path)
-            resolved_trace = (
-                candidate.resolve()
-                if candidate.is_absolute()
-                else (self._root_dir / candidate).resolve()
+            resolved_trace = self._resolve_confined_path(
+                trace_path,
+                allowed_roots=(self._root_dir, artifacts_root),
+                label="trace_path",
             )
             runner = ExecutionRunner(
                 config=resolved_cfg,
@@ -721,12 +780,12 @@ class QAMeshMCPService:
             compile_trace_to_yaml,
         )
 
-        _, policy, _ = self.load_config_and_policy()
-        candidate = Path(trace_path)
-        resolved_trace = (
-            candidate.resolve()
-            if candidate.is_absolute()
-            else (self._root_dir / candidate).resolve()
+        cfg, policy, _ = self.load_config_and_policy()
+        artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
+        resolved_trace = self._resolve_confined_path(
+            trace_path,
+            allowed_roots=(self._root_dir, artifacts_root),
+            label="trace_path",
         )
         if not resolved_trace.is_file():
             raise ValueError(f"Exploration trace not found: {resolved_trace}")
@@ -751,14 +810,11 @@ class QAMeshMCPService:
                 raise ValueError(
                     "Writing generated test files requires explicit approval (approved=True)."
                 )
-            out_cand = Path(output_path)
-            resolved_out = (
-                out_cand.resolve()
-                if out_cand.is_absolute()
-                else (self._root_dir / out_cand).resolve()
+            resolved_out = self._resolve_confined_path(
+                output_path,
+                allowed_roots=(self._root_dir,),
+                label="output_path",
             )
-            if not (resolved_out == self._root_dir or self._root_dir in resolved_out.parents):
-                raise ValueError("output_path must reside inside the workspace root directory")
             resolved_out.parent.mkdir(parents=True, exist_ok=True)
             resolved_out.write_text(rendered, encoding="utf-8")
             written_to = str(resolved_out)
@@ -1085,20 +1141,14 @@ class QAMeshMCPService:
             written_to: str | None = None
             if output_path is not None:
                 policy.require_execute("open_report(output_path=...)")
-                candidate = Path(output_path)
-                resolved_out = (
-                    candidate.resolve()
-                    if candidate.is_absolute()
-                    else (self._root_dir / candidate).resolve()
-                )
                 artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
-                allowed_roots = (self._root_dir, artifacts_root)
-                if not any(resolved_out == r or r in resolved_out.parents for r in allowed_roots):
-                    raise ValueError(
-                        "output_path must stay inside the workspace root or artifacts directory"
-                    )
+                resolved_out = self._resolve_confined_path(
+                    output_path,
+                    allowed_roots=(self._root_dir, artifacts_root),
+                    label="output_path",
+                )
                 resolved_out.parent.mkdir(parents=True, exist_ok=True)
-                resolved_out.write_text(content, encoding="utf-8")
+                resolved_out.write_text(redact_text(content), encoding="utf-8")
                 written_to = str(resolved_out)
 
             return {
@@ -1106,7 +1156,7 @@ class QAMeshMCPService:
                 "trace_id": target_run.trace_id,
                 "format": fmt,
                 "written_to": written_to,
-                "content": content,
+                "content": redact_text(content),
             }
         finally:
             store.close()

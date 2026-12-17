@@ -5,7 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import urllib.parse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import (
+    Future,
+    ThreadPoolExecutor,
+    as_completed,
+)
+from concurrent.futures import (
+    TimeoutError as FuturesTimeoutError,
+)
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -86,7 +93,7 @@ class ExplorationEngineAdapter:
 
         opts = ExploreEngineOptions.model_validate(request.options)
         mode = self._resolve_mode(opts)
-        explore_root = context.artifacts_dir / request.run_id / "explore"
+        explore_root = context.artifacts_dir
         explore_root.mkdir(parents=True, exist_ok=True)
         root_span = new_span_id()
 
@@ -239,6 +246,7 @@ class ExplorationEngineAdapter:
         )
 
         def _run_one(item: tuple[PersonaSpec, str]) -> EventSchemaV1:
+            context.check_cancelled()
             persona, target_url = item
             span_id = new_span_id()
             started_at = datetime.now(UTC)
@@ -334,8 +342,24 @@ class ExplorationEngineAdapter:
 
         if len(tasks) > 1 and opts.max_workers > 1:
             workers = min(opts.max_workers, len(tasks))
+            ordered_events: list[EventSchemaV1 | None] = [None] * len(tasks)
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                return list(pool.map(_run_one, tasks))
+                fut_to_idx: dict[Future[EventSchemaV1], int] = {
+                    pool.submit(_run_one, task): idx for idx, task in enumerate(tasks)
+                }
+                pool_timeout = context.remaining_timeout()
+                try:
+                    for fut in as_completed(fut_to_idx, timeout=pool_timeout):
+                        idx = fut_to_idx[fut]
+                        ordered_events[idx] = fut.result()
+                except FuturesTimeoutError as exc:
+                    context.trigger_cancel()
+                    for pending_fut in fut_to_idx:
+                        pending_fut.cancel()
+                    raise TimeoutError(
+                        "Parallel exploratory execution exceeded remaining run deadline"
+                    ) from exc
+            return [ev for ev in ordered_events if ev is not None]
 
         return [_run_one(t) for t in tasks]
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +15,12 @@ from qamesh.core.execution import (
     PermissionDeniedError,
     SessionLockError,
     SessionLockManager,
+)
+from qamesh.core.http_security import (
+    is_allowed_host,
+    is_allowed_origin,
+    validate_http_bind_security,
+    verify_bearer_authorization,
 )
 from qamesh.core.plugins import PluginRegistryError
 from qamesh.core.storage import StorageError
@@ -86,6 +93,12 @@ def create_mcp_server(
         destructive_hint=False,
         idempotent_hint=False,
         open_world_hint=True,
+    )
+    write_ann = ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     )
     author_ann = ToolAnnotations(
         read_only_hint=False,
@@ -635,7 +648,7 @@ def create_mcp_server(
             "Render a deterministic Markdown, text, or JSON report for a stored run "
             "(optionally writing within workspace when execution profile permits)."
         ),
-        annotations=read_only_ann,
+        annotations=write_ann,
     )
     async def open_report_tool(
         run_id: str | None = None,
@@ -868,7 +881,115 @@ def create_mcp_server(
             "3. Report confirmed metric scores and failed thresholds with evidence JSON paths."
         )
 
+    server._qamesh_service = service  # type: ignore[attr-defined]
     return server
+
+
+class _MCPHttpSecurityMiddleware:
+    """ASGI middleware enforcing Host, Origin, and optional Bearer authentication."""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        bound_host: str,
+        auth_token: str | None,
+        allowed_hosts: Sequence[str],
+        allowed_origins: Sequence[str],
+    ) -> None:
+        self.app = app
+        self.bound_host = bound_host
+        self.auth_token = auth_token
+        self.allowed_hosts = tuple(allowed_hosts)
+        self.allowed_origins = tuple(allowed_origins)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        from starlette.datastructures import Headers
+        from starlette.responses import JSONResponse
+
+        headers = Headers(scope=scope)
+        host_hdr = headers.get("host")
+        if not is_allowed_host(
+            host_hdr,
+            bound_host=self.bound_host,
+            extra_allowed_hosts=self.allowed_hosts,
+        ):
+            resp = JSONResponse({"error": "Invalid Host header"}, status_code=421)
+            await resp(scope, receive, send)
+            return
+
+        origin_hdr = headers.get("origin")
+        if not is_allowed_origin(
+            origin_hdr,
+            host_header=host_hdr,
+            bound_host=self.bound_host,
+            extra_allowed_origins=self.allowed_origins,
+        ):
+            resp = JSONResponse({"error": "Forbidden Origin header"}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        if self.auth_token is not None and not verify_bearer_authorization(
+            headers.get("authorization"),
+            self.auth_token,
+        ):
+            resp = JSONResponse(
+                {"error": "Unauthorized"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def create_mcp_http_app(
+    server: Any,
+    *,
+    host: str = "127.0.0.1",
+    streamable_http_path: str = "/mcp",
+    auth_token: str | None = None,
+    allow_insecure_remote: bool = False,
+    allowed_origins: Sequence[str] = (),
+    allowed_hosts: Sequence[str] = (),
+) -> Any:
+    """Wrap MCP streamable-http ASGI app with bind validation, Host/Origin checks, and auth."""
+    cfg_allow_insecure = False
+    cfg_origins: list[str] = []
+    cfg_hosts: list[str] = []
+    svc = getattr(server, "_qamesh_service", None)
+    if svc is not None:
+        cfg, _, _ = svc.load_config_and_policy()
+        cfg_allow_insecure = cfg.mcp.allow_insecure_remote
+        cfg_origins = list(cfg.mcp.allowed_origins)
+        cfg_hosts = list(cfg.mcp.allowed_hosts)
+
+    effective_allow_insecure = allow_insecure_remote or cfg_allow_insecure
+    resolved_token = validate_http_bind_security(
+        host=host,
+        auth_token=auth_token,
+        allow_insecure_remote=effective_allow_insecure,
+        service_name="QAMesh MCP server",
+    )
+
+    merged_origins = tuple([*cfg_origins, *allowed_origins])
+    merged_hosts = tuple([*cfg_hosts, *allowed_hosts])
+    starlette_app = server.streamable_http_app(
+        host=host,
+        streamable_http_path=streamable_http_path,
+    )
+    return _MCPHttpSecurityMiddleware(
+        starlette_app,
+        bound_host=host,
+        auth_token=resolved_token,
+        allowed_hosts=merged_hosts,
+        allowed_origins=merged_origins,
+    )
 
 
 def run_mcp_server(
@@ -879,6 +1000,10 @@ def run_mcp_server(
     config_path: Path | None = None,
     root_dir: Path | None = None,
     permission_profile: PermissionProfile | None = None,
+    auth_token: str | None = None,
+    allow_insecure_remote: bool = False,
+    allowed_origins: Sequence[str] = (),
+    allowed_hosts: Sequence[str] = (),
     debug: bool = False,
 ) -> None:
     """Create and run the QAMesh MCP server over stdio or streamable-http."""
@@ -889,6 +1014,21 @@ def run_mcp_server(
         debug=debug,
     )
     if transport == "streamable-http":
-        server.run(transport="streamable-http", host=host, port=port)
+        import uvicorn
+
+        app = create_mcp_http_app(
+            server,
+            host=host,
+            auth_token=auth_token,
+            allow_insecure_remote=allow_insecure_remote,
+            allowed_origins=allowed_origins,
+            allowed_hosts=allowed_hosts,
+        )
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level=str(server.settings.log_level).lower(),
+        )
     else:
         server.run(transport="stdio")

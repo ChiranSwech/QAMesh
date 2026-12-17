@@ -72,6 +72,10 @@ class MCPConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
     max_evidence_bytes: int = Field(default=65536, ge=1024, le=1048576)
+    allow_command_overrides: bool = False
+    allow_insecure_remote: bool = False
+    allowed_origins: list[str] = Field(default_factory=list)
+    allowed_hosts: list[str] = Field(default_factory=list)
 
 
 class QAMeshConfig(BaseModel):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from qamesh.core.config.loader import REDACTED_VALUE, is_sensitive_key, redact_secrets
+from qamesh.core.config.loader import REDACTED_VALUE, is_sensitive_key, redact_secrets, redact_text
 from qamesh.core.events.trace import (
     TRACEPARENT_HEADER,
     TRACESTATE_HEADER,
@@ -76,13 +76,13 @@ def summarize_httpx_exchange(
         try:
             body_preview = redact_secrets(response.json())
         except Exception:
-            body_preview = response.text[:body_preview_limit]
+            body_preview = redact_text(response.text[:body_preview_limit])
     elif content_type.startswith("text/"):
-        body_preview = response.text[:body_preview_limit]
+        body_preview = redact_text(response.text[:body_preview_limit])
 
     return {
         "method": request.method,
-        "url": str(request.url),
+        "url": redact_text(str(request.url)),
         "request_headers": req_headers,
         "request_traceparent": req_trace.traceparent if req_trace else None,
         "status_code": response.status_code,

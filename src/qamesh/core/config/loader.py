@@ -28,7 +28,36 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "private_key",
     "webhook",
 )
-_INLINE_BEARER_RE = re.compile(r"(\bBearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
+_INLINE_BEARER_RE = re.compile(
+    r"(\bBearer\s+)(?!\*{3}REDACTED\*{3})[A-Za-z0-9._~+/=-]{4,}",
+    re.IGNORECASE,
+)
+_INLINE_BASIC_RE = re.compile(
+    r"(\bBasic\s+)(?!\*{3}REDACTED\*{3})[A-Za-z0-9+/]{8,}={0,2}",
+    re.IGNORECASE,
+)
+_INLINE_HEADER_SECRET_RE = re.compile(
+    r"(?i)(\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token)"
+    r"\s*[:=]\s*)(?!Bearer\b|Basic\b|\*{3}REDACTED\*{3})[^\s\r\n\"'`,;}{]{4,}"
+)
+_INLINE_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\b(?:set-)?cookie\s*[:=]\s*)(?!\*{3}REDACTED\*{3})"
+    r"(?:[^\s;=\"'\r\n]+=[^\s;\"'\r\n]+(?:\s*;\s*[^\s;=\"'\r\n]+(?:=[^\s;\"'\r\n]+)?)*"
+    r"|[^\s;\"'\r\n]{4,})"
+)
+_INLINE_URL_CREDENTIALS_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@?#]+:)(?!\*{3}REDACTED\*{3})([^/\s@?#]+)(@)"
+)
+_INLINE_URL_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:token|access_token|id_token|refresh_token|auth|api_key|apikey|"
+    r"secret|client_secret|password|passwd|private_key|signature|sig|"
+    r"x-amz-signature|x-amz-credential)=)(?!\*{3}REDACTED\*{3})([^&\s\"'<>]+)"
+)
+_INLINE_ASSIGNMENT_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|passwd|api_key|apikey|secret|client_secret|auth_token|"
+    r"access_token|refresh_token|private_key)\s*[:=]\s*[\"']?)"
+    r"(?!\*{3}REDACTED\*{3})([^\"',\s\}\]\r\n]{4,})([\"']?)"
+)
 
 
 class ConfigError(Exception):
@@ -41,8 +70,20 @@ def is_sensitive_key(key: str) -> bool:
     return any(marker in normalized for marker in SENSITIVE_KEY_MARKERS)
 
 
+def redact_text(text: str) -> str:
+    """Mask inline tokens, credentials, URL secrets, and cookie values in freeform text."""
+    sanitized = _INLINE_BEARER_RE.sub(rf"\1{REDACTED_VALUE}", text)
+    sanitized = _INLINE_BASIC_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)
+    sanitized = _INLINE_HEADER_SECRET_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)
+    sanitized = _INLINE_COOKIE_HEADER_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)
+    sanitized = _INLINE_URL_CREDENTIALS_RE.sub(rf"\1{REDACTED_VALUE}\3", sanitized)
+    sanitized = _INLINE_URL_QUERY_SECRET_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)
+    sanitized = _INLINE_ASSIGNMENT_SECRET_RE.sub(rf"\1{REDACTED_VALUE}\3", sanitized)
+    return sanitized
+
+
 def redact_secrets(value: Any) -> Any:
-    """Recursively mask sensitive fields in dictionaries and lists."""
+    """Recursively mask sensitive fields and inline secrets in structures and text."""
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
         redacted: dict[str, Any] = {}
@@ -60,7 +101,7 @@ def redact_secrets(value: Any) -> Any:
         items_tuple = cast(tuple[object, ...], value)
         return tuple(redact_secrets(item) for item in items_tuple)
     if isinstance(value, str):
-        return _INLINE_BEARER_RE.sub(rf"\1{REDACTED_VALUE}", value)
+        return redact_text(value)
     return value
 
 
