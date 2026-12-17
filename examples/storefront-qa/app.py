@@ -126,9 +126,13 @@ def _home_html() -> bytes:
     }
     nav a {
       display: inline-block;
-      padding: 12px 16px 12px 0;
+      min-width: 48px;
+      min-height: 44px;
+      line-height: 20px;
+      padding: 12px 16px;
       color: #1d4ed8;
       font-weight: 600;
+      box-sizing: border-box;
     }
   </style>
 </head>
@@ -198,7 +202,16 @@ def _details_html() -> bytes:
   <style>
     body { margin: 0; padding: 24px; background: #fff; color: #111827; font-family: sans-serif; }
     main { max-width: 820px; margin: 0 auto; }
-    a { display: inline-block; padding: 12px 0; color: #1d4ed8; font-weight: 600; }
+    a {
+      display: inline-block;
+      min-width: 48px;
+      min-height: 44px;
+      line-height: 20px;
+      padding: 12px 16px;
+      color: #1d4ed8;
+      font-weight: 600;
+      box-sizing: border-box;
+    }
   </style>
 </head>
 <body>

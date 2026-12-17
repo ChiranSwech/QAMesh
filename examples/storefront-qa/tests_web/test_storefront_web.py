@@ -9,13 +9,14 @@ def test_storefront_ui_checkout_and_in_session_a11y(
     qamesh_page: Any,
     qamesh_audit_accessibility: Any,
 ) -> None:
+    from playwright.sync_api import expect
+
     qamesh_page.goto("/", wait_until="networkidle")
-    assert "QAMesh Storefront Demo" in qamesh_page.title()
+    expect(qamesh_page).to_have_title("QAMesh Storefront Demo")
 
     qamesh_page.fill("#coupon-input", "SAVE20")
     qamesh_page.click("#add-cart-btn")
-    qamesh_page.locator("#cart-status").wait_for(state="visible")
-    assert "confirmed ($119.2)" in qamesh_page.locator("#cart-status").inner_text()
+    expect(qamesh_page.locator("#cart-status")).to_contain_text("confirmed ($119.2)")
 
     report = qamesh_audit_accessibility(qamesh_page, assert_clean=True)
     assert report["counts"]["violations"] == 0

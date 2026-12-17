@@ -189,7 +189,9 @@ def run_web_persona_exploration(
                         continue
                     page.locator(cand.selector).first.click(timeout=opts.timeout_ms)
                     with suppress(Exception):
+                        page.wait_for_timeout(120)
                         page.wait_for_load_state("domcontentloaded", timeout=2000)
+                        page.wait_for_load_state("networkidle", timeout=1500)
 
                 url_after = page.url
                 if url_after not in visited_urls:
@@ -217,12 +219,22 @@ def run_web_persona_exploration(
 
                 step_visual_issues: list[dict[str, Any]] = []
                 if opts.run_visual_qa:
-                    qa_res = analyze_page_visual_qa(
-                        page,
-                        screenshot_bytes=step_shot_bytes,
-                        rtl=persona.rtl,
-                        min_touch_target_px=44 if persona.is_mobile else 24,
-                    )
+                    try:
+                        qa_res = analyze_page_visual_qa(
+                            page,
+                            screenshot_bytes=step_shot_bytes,
+                            rtl=persona.rtl,
+                            min_touch_target_px=44 if persona.is_mobile else 24,
+                        )
+                    except Exception:
+                        with suppress(Exception):
+                            page.wait_for_load_state("domcontentloaded", timeout=2000)
+                        qa_res = analyze_page_visual_qa(
+                            page,
+                            screenshot_bytes=step_shot_bytes,
+                            rtl=persona.rtl,
+                            min_touch_target_px=44 if persona.is_mobile else 24,
+                        )
                     step_visual_issues = list(qa_res["issues"])
                     all_visual_issues.extend(step_visual_issues)
 
