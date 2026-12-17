@@ -169,6 +169,32 @@ export interface EngineMetadata {
   capabilities: string[];
 }
 
+export interface FlakyTestInsight {
+  test_key: string;
+  engine_name: string;
+  layer: LayerType;
+  suite_name: string;
+  test_case: string;
+  total_executions: number;
+  passed_count: number;
+  failed_count: number;
+  error_count: number;
+  transitions: number;
+  flake_rate: number;
+  classification: "stable" | "flaky" | "consistently_failing";
+  last_status: EventStatus;
+  last_run_id: string;
+}
+
+export interface FlakinessReport {
+  runs_analyzed: number;
+  total_unique_tests: number;
+  flaky_tests: number;
+  consistently_failing_tests: number;
+  stable_tests: number;
+  insights: FlakyTestInsight[];
+}
+
 export interface DashboardOverview {
   qamesh_version: string;
   project_name: string;
@@ -177,6 +203,7 @@ export interface DashboardOverview {
   engines: EngineMetadata[];
   runs: RunRecord[];
   trends: QualityTrends;
+  flakiness?: FlakinessReport;
   static_mode?: boolean;
 }
 

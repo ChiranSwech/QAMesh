@@ -87,6 +87,12 @@ def create_mcp_server(
         idempotent_hint=False,
         open_world_hint=True,
     )
+    author_ann = ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    )
 
     async def _run_sync(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -159,6 +165,18 @@ def create_mcp_server(
             test_filter=test_filter,
             suite_name=suite_name,
         )
+
+    @server.tool(
+        name="identify_test_gaps",
+        title="Identify Test Coverage Gaps",
+        description=(
+            "Compare statically discovered routes and tests against recent SQLite run "
+            "history to highlight uncovered surfaces."
+        ),
+        annotations=read_only_ann,
+    )
+    async def identify_test_gaps_tool(recent_run_limit: int = 20) -> dict[str, Any]:
+        return await _run_sync(service.identify_test_gaps, recent_run_limit=recent_run_limit)
 
     # ------------------------------------------------------------------
     # Execution Tools (Permission-gated & SessionLock-guarded)
@@ -315,6 +333,168 @@ def create_mcp_server(
             timeout_seconds=timeout_seconds,
         )
 
+    @server.tool(
+        name="run_k6_profile",
+        title="Run k6 Performance Profile",
+        description=(
+            "Execute Grafana k6 load/performance profiles with --summary-export, time-series "
+            "aggregation, W3C traceparent injection, and SLA threshold gates."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_k6_profile_tool(
+        profiles: list[dict[str, Any]] | None = None,
+        base_url: str | None = None,
+        global_thresholds: list[dict[str, Any]] | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "perf",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_k6_profile,
+            profiles=profiles,
+            base_url=base_url,
+            global_thresholds=global_thresholds,
+            test_filters=test_filters,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @server.tool(
+        name="run_llm_evals",
+        title="Run Unified AI Evals",
+        description=(
+            "Execute or normalize AI/LLM evaluations across DeepEval, Ragas, Promptfoo CLI, "
+            "and deterministic scoring into unified EvalResult events."
+        ),
+        annotations=execute_ann,
+    )
+    async def run_llm_evals_tool(
+        cases: list[dict[str, Any]] | None = None,
+        mode: str | None = None,
+        pass_threshold: float | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "evals",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.run_llm_evals,
+            cases=cases,
+            mode=mode,
+            pass_threshold=pass_threshold,
+            test_filters=test_filters,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @server.tool(
+        name="explore_device",
+        title="Explore Web or Mobile Device Swarm",
+        description=(
+            "Run autonomous Explore -> Capture persona exploration across browser viewports "
+            "or mobilecli device profiles with Visual QA and SessionLock."
+        ),
+        annotations=execute_ann,
+    )
+    async def explore_device_tool(
+        start_urls: list[str] | None = None,
+        personas: list[dict[str, Any]] | None = None,
+        mobile_ws_url: str | None = None,
+        mode: str | None = None,
+        compile_draft: bool = False,
+        fail_on_visual_issues: bool | None = None,
+        suite_name: str = "explore",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.explore_device,
+            start_urls=start_urls,
+            personas=personas,
+            mobile_ws_url=mobile_ws_url,
+            mode=mode,
+            compile_draft=compile_draft,
+            fail_on_visual_issues=fail_on_visual_issues,
+            suite_name=suite_name,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @server.tool(
+        name="analyse_visual_accessibility",
+        title="Analyse Visual & Accessibility Quality",
+        description=(
+            "Perform bounding-box geometry, broken/occluded UI detection, and WCAG rules on "
+            "a live page viewport."
+        ),
+        annotations=execute_ann,
+    )
+    async def analyse_visual_accessibility_tool(
+        url: str,
+        viewport_width: int = 1280,
+        viewport_height: int = 720,
+        rtl: bool = False,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.analyse_visual_accessibility,
+            url=url,
+            viewport_width=viewport_width,
+            viewport_height=viewport_height,
+            rtl=rtl,
+            trace_id=trace_id,
+        )
+
+    @server.tool(
+        name="replay_exploration",
+        title="Replay Exploration with Non-Silent Healing",
+        description=(
+            "Replay a captured ExplorationTrace deterministically. Broken selectors stay FAILED "
+            "while emitting pending HealingProposals with unified diffs."
+        ),
+        annotations=execute_ann,
+    )
+    async def replay_exploration_tool(
+        trace_path: str,
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.replay_exploration,
+            trace_path=trace_path,
+            trace_id=trace_id,
+            timeout_seconds=timeout_seconds,
+        )
+
+    @server.tool(
+        name="generate_test_draft",
+        title="Generate Test Draft from Exploration",
+        description=(
+            "Compile an ExplorationTrace into a pytest or YAML test draft. Writing files to "
+            "disk requires permission profile 'author' and approved=True."
+        ),
+        annotations=author_ann,
+    )
+    async def generate_test_draft_tool(
+        trace_path: str,
+        draft_format: str = "pytest",
+        test_name: str | None = None,
+        output_path: str | None = None,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.generate_test_draft,
+            trace_path=trace_path,
+            draft_format=draft_format,
+            test_name=test_name,
+            output_path=output_path,
+            approved=approved,
+        )
+
     # ------------------------------------------------------------------
     # Investigation & Reporting Tools
     # ------------------------------------------------------------------
@@ -403,6 +583,52 @@ def create_mcp_server(
         return await _run_sync(service.compare_devices, run_id=run_id, limit=limit)
 
     @server.tool(
+        name="analyze_flakiness",
+        title="Analyze Test Flakiness",
+        description=(
+            "Detect chronologically flaky vs consistently failing tests across recent runs."
+        ),
+        annotations=read_only_ann,
+    )
+    async def analyze_flakiness_tool(
+        limit: int = 30,
+        engine: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(service.analyze_flakiness, limit=limit, engine=engine)
+
+    @server.tool(
+        name="select_risk_tests",
+        title="Select Risk-Based Tests",
+        description=(
+            "Rank and prioritize candidate tests using changed-file proximity, recent failures, "
+            "and historical flakiness."
+        ),
+        annotations=read_only_ann,
+    )
+    async def select_risk_tests_tool(
+        changed_files: list[str] | None = None,
+        history_limit: int = 30,
+        max_tests: int | None = None,
+        min_risk_score: float = 0.0,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            service.select_risk_tests,
+            changed_files=changed_files,
+            history_limit=history_limit,
+            max_tests=max_tests,
+            min_risk_score=min_risk_score,
+        )
+
+    @server.tool(
+        name="list_notifiers",
+        title="List Registered Notifiers",
+        description="List discovered NotifierPlugins (Slack, Teams, Jira, GitHub) and status.",
+        annotations=read_only_ann,
+    )
+    async def list_notifiers_tool() -> dict[str, Any]:
+        return await _run_sync(service.list_notifiers)
+
+    @server.tool(
         name="open_report",
         title="Open Run Report",
         description=(
@@ -484,6 +710,36 @@ def create_mcp_server(
     )
     async def devices_resource() -> str:
         return await anyio.to_thread.run_sync(service.read_devices_resource)
+
+    @server.resource(
+        "qamesh://coverage",
+        name="qamesh_coverage",
+        title="Static Route vs Execution Coverage",
+        description="Discovered routes compared against recent persisted execution history.",
+        mime_type="application/json",
+    )
+    async def coverage_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_coverage_resource)
+
+    @server.resource(
+        "qamesh://trends",
+        name="qamesh_trends",
+        title="QAMesh Historical Quality Trends",
+        description="Aggregated pass rates, layer stability, and top error fingerprints.",
+        mime_type="application/json",
+    )
+    async def trends_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_trends_resource)
+
+    @server.resource(
+        "qamesh://flakiness",
+        name="qamesh_flakiness",
+        title="QAMesh Flakiness Intelligence",
+        description="Chronological test transition counts and stability classifications.",
+        mime_type="application/json",
+    )
+    async def flakiness_resource() -> str:
+        return await anyio.to_thread.run_sync(service.read_flakiness_resource)
 
     # ------------------------------------------------------------------
     # MCP Prompts
@@ -574,6 +830,42 @@ def create_mcp_server(
             "violations, overlap/clipping/touch-target/RTL issues, and device regressions.\n"
             "3. Cite exact rule IDs, element selectors, and `accessibility-audit.json` evidence "
             "paths; never claim full WCAG compliance from screenshot inspection alone."
+        )
+
+    @server.prompt(
+        name="exploratory-charter",
+        title="Exploratory Swarm & Visual QA Charter",
+        description="Structured workflow for persona exploration, visual QA, and draft generation.",
+    )
+    def exploratory_charter_prompt(
+        target_url: str = "",
+        persona_goal: str = "Verify primary navigation and forms across desktop and mobile",
+    ) -> str:
+        scope = target_url or "configured start URLs"
+        return (
+            f"Run an exploratory charter on {scope} (goal: '{persona_goal}'):\n"
+            "1. Call `identify_test_gaps` to see untested routes.\n"
+            "2. Call `explore_device` with desktop and mobile personas to capture traces, "
+            "screenshots, and Visual QA findings.\n"
+            "3. Call `generate_test_draft` to produce a reviewable pytest/YAML draft (writing "
+            "only under `author` profile with explicit approval).\n"
+            "4. If replaying an existing trace (`replay_exploration`), inspect any failing "
+            "selectors alongside pending `HealingProposal` diffs without hiding failures."
+        )
+
+    @server.prompt(
+        name="eval-regression-review",
+        title="AI Eval Regression Review",
+        description="Assess DeepEval/Ragas/Promptfoo EvalResult trends and threshold failures.",
+    )
+    def eval_regression_review_prompt(run_id: str = "") -> str:
+        scope = f"run_id='{run_id}'" if run_id else "recent eval runs"
+        return (
+            f"Review AI/LLM evaluation quality for {scope}:\n"
+            "1. Call `get_run_summary` and `inspect_failure` to examine normalized EvalResult "
+            "metrics (faithfulness, token_f1, context_groundedness, latency, cost).\n"
+            "2. Call `get_quality_trends` to spot score regressions across runs.\n"
+            "3. Report confirmed metric scores and failed thresholds with evidence JSON paths."
         )
 
     return server

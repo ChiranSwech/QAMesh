@@ -17,7 +17,12 @@ from qamesh.core.config import (
     load_config,
     redact_secrets,
 )
-from qamesh.core.discovery import create_test_plan, discover_routes, inspect_project
+from qamesh.core.discovery import (
+    create_test_plan,
+    discover_routes,
+    identify_test_gaps,
+    inspect_project,
+)
 from qamesh.core.events import EventSchemaV1, EventStatus, LayerType, RunRecord, RunStatus
 from qamesh.core.execution import (
     ExecutionPolicy,
@@ -26,12 +31,14 @@ from qamesh.core.execution import (
 )
 from qamesh.core.plugins import PluginRegistry, build_default_registry
 from qamesh.core.reporting import (
+    analyze_flakiness,
     build_run_report,
     compute_quality_trends,
     correlate_trace_evidence,
     format_run_report_markdown,
     format_run_report_text,
     inspect_failure_event,
+    select_risk_based_tests,
 )
 from qamesh.core.storage import SQLiteStore
 
@@ -170,6 +177,10 @@ class QAMeshMCPService:
                 "mcp": importlib.util.find_spec("mcp") is not None,
                 "mobilecli": shutil.which("mobilecli") is not None,
                 "pa11y": shutil.which("pa11y") is not None,
+                "k6": shutil.which("k6") is not None,
+                "promptfoo": shutil.which("promptfoo") is not None,
+                "deepeval": importlib.util.find_spec("deepeval") is not None,
+                "ragas": importlib.util.find_spec("ragas") is not None,
                 "axe_core": (
                     importlib.util.find_spec("axe_playwright_python") is not None
                     or (self._root_dir / "node_modules" / "axe-core" / "axe.min.js").is_file()
@@ -230,6 +241,18 @@ class QAMeshMCPService:
                 suite_name=suite_name,
             )
             return plan.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def identify_test_gaps(self, *, recent_run_limit: int = 20) -> dict[str, Any]:
+        cfg, _, _, _, store = self._open_runtime()
+        try:
+            return identify_test_gaps(
+                config=cfg,
+                store=store,
+                root_dir=self._root_dir,
+                recent_run_limit=recent_run_limit,
+            )
         finally:
             store.close()
 
@@ -470,6 +493,284 @@ class QAMeshMCPService:
         finally:
             store.close()
 
+    def run_k6_profile(
+        self,
+        *,
+        profiles: list[dict[str, Any]] | None = None,
+        base_url: str | None = None,
+        global_thresholds: list[dict[str, Any]] | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "perf",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_k6_profile")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            k6_opts: dict[str, object] = {}
+            if profiles is not None:
+                k6_opts["profiles"] = profiles
+            if base_url is not None:
+                k6_opts["base_url"] = base_url
+            if global_thresholds is not None:
+                k6_opts["global_thresholds"] = global_thresholds
+            overrides = {"k6": k6_opts} if k6_opts else None
+
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["k6"],
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def run_llm_evals(
+        self,
+        *,
+        cases: list[dict[str, Any]] | None = None,
+        mode: str | None = None,
+        pass_threshold: float | None = None,
+        test_filters: list[str] | None = None,
+        suite_name: str = "evals",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("run_llm_evals")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            eval_opts: dict[str, object] = {}
+            if cases is not None:
+                eval_opts["cases"] = cases
+            if mode is not None:
+                eval_opts["mode"] = mode
+            if pass_threshold is not None:
+                eval_opts["pass_threshold"] = pass_threshold
+            overrides = {"evals": eval_opts} if eval_opts else None
+
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["evals"],
+                suite_name=suite_name,
+                test_filters=tuple(test_filters or ()),
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def explore_device(
+        self,
+        *,
+        start_urls: list[str] | None = None,
+        personas: list[dict[str, Any]] | None = None,
+        mobile_ws_url: str | None = None,
+        mode: str | None = None,
+        compile_draft: bool = False,
+        fail_on_visual_issues: bool | None = None,
+        suite_name: str = "explore",
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("explore_device")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            exp_opts: dict[str, object] = {}
+            if mode is not None:
+                exp_opts["mode"] = mode
+            if start_urls is not None:
+                exp_opts["start_urls"] = start_urls
+            if personas is not None:
+                exp_opts["personas"] = personas
+            if mobile_ws_url is not None:
+                exp_opts["mobile_ws_url"] = mobile_ws_url
+            if compile_draft:
+                exp_opts["compile_draft"] = True
+            if fail_on_visual_issues is not None:
+                exp_opts["fail_on_visual_issues"] = fail_on_visual_issues
+            overrides = {"explore": exp_opts} if exp_opts else None
+
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["explore"],
+                suite_name=suite_name,
+                timeout_seconds=resolved_timeout,
+                engine_options_override=overrides,
+                trace_id=trace_id,
+            )
+            return self._format_execution_fact_response(run_record, events)
+        finally:
+            store.close()
+
+    def analyse_visual_accessibility(
+        self,
+        *,
+        url: str,
+        viewport_width: int = 1280,
+        viewport_height: int = 720,
+        rtl: bool = False,
+        trace_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.scan_accessibility(
+            targets=[{"name": "visual_audit", "url": url}],
+            device_profiles=[
+                {
+                    "name": f"viewport_{viewport_width}x{viewport_height}",
+                    "viewport_width": viewport_width,
+                    "viewport_height": viewport_height,
+                    "rtl": rtl,
+                    "is_mobile": viewport_width < 600,
+                    "has_touch": viewport_width < 600,
+                }
+            ],
+            suite_name="visual-accessibility",
+            trace_id=trace_id,
+        )
+
+    def replay_exploration(
+        self,
+        *,
+        trace_path: str,
+        trace_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            policy.require_execute("replay_exploration")
+            resolved_timeout = policy.resolve_timeout(timeout_seconds)
+            resolved_cfg = self._with_resolved_storage(cfg)
+
+            candidate = Path(trace_path)
+            resolved_trace = (
+                candidate.resolve()
+                if candidate.is_absolute()
+                else (self._root_dir / candidate).resolve()
+            )
+            runner = ExecutionRunner(
+                config=resolved_cfg,
+                registry=registry,
+                store=store,
+                session_locks=self._session_locks,
+            )
+            run_record, events = runner.run(
+                engines=["explore"],
+                suite_name="replay",
+                timeout_seconds=resolved_timeout,
+                engine_options_override={
+                    "explore": {
+                        "mode": "replay",
+                        "replay_trace_path": str(resolved_trace),
+                    }
+                },
+                trace_id=trace_id,
+            )
+            summary = self._format_execution_fact_response(run_record, events)
+            proposals: list[dict[str, Any]] = []
+            for ev in events:
+                raw_props = ev.metadata.get("healing_proposals")
+                if isinstance(raw_props, list):
+                    proposals.extend(raw_props)
+            summary["healing_proposals"] = proposals
+            summary["original_failure_preserved"] = True
+            return summary
+        finally:
+            store.close()
+
+    def generate_test_draft(
+        self,
+        *,
+        trace_path: str,
+        draft_format: str = "pytest",
+        test_name: str | None = None,
+        output_path: str | None = None,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        from qamesh.engines.explore import (
+            ExplorationTrace,
+            compile_trace_to_pytest,
+            compile_trace_to_yaml,
+        )
+
+        _, policy, _ = self.load_config_and_policy()
+        candidate = Path(trace_path)
+        resolved_trace = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (self._root_dir / candidate).resolve()
+        )
+        if not resolved_trace.is_file():
+            raise ValueError(f"Exploration trace not found: {resolved_trace}")
+
+        fmt = draft_format.lower()
+        if fmt not in {"pytest", "yaml"}:
+            raise ValueError("draft_format must be 'pytest' or 'yaml'")
+
+        trace = ExplorationTrace.model_validate(
+            json.loads(resolved_trace.read_text(encoding="utf-8"))
+        )
+        rendered = (
+            compile_trace_to_pytest(trace, test_name=test_name)
+            if fmt == "pytest"
+            else compile_trace_to_yaml(trace, scenario_name=test_name)
+        )
+
+        written_to: str | None = None
+        if output_path is not None:
+            policy.require_author("generate_test_draft(output_path=...)")
+            if not approved:
+                raise ValueError(
+                    "Writing generated test files requires explicit approval (approved=True)."
+                )
+            out_cand = Path(output_path)
+            resolved_out = (
+                out_cand.resolve()
+                if out_cand.is_absolute()
+                else (self._root_dir / out_cand).resolve()
+            )
+            if not (resolved_out == self._root_dir or self._root_dir in resolved_out.parents):
+                raise ValueError("output_path must reside inside the workspace root directory")
+            resolved_out.parent.mkdir(parents=True, exist_ok=True)
+            resolved_out.write_text(rendered, encoding="utf-8")
+            written_to = str(resolved_out)
+
+        return {
+            "exploration_id": trace.exploration_id,
+            "draft_format": fmt,
+            "written_to": written_to,
+            "requires_approval": True,
+            "content": rendered,
+        }
+
     @staticmethod
     def _format_execution_fact_response(
         run_record: RunRecord,
@@ -694,6 +995,60 @@ class QAMeshMCPService:
         finally:
             store.close()
 
+    def analyze_flakiness(
+        self,
+        *,
+        limit: int = 30,
+        engine: str | None = None,
+    ) -> dict[str, Any]:
+        _, _, _, _, store = self._open_runtime()
+        try:
+            report = analyze_flakiness(store, limit=limit, engine=engine)
+            return report.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def select_risk_tests(
+        self,
+        *,
+        changed_files: list[str] | None = None,
+        history_limit: int = 30,
+        max_tests: int | None = None,
+        min_risk_score: float = 0.0,
+    ) -> dict[str, Any]:
+        cfg, _, _, registry, store = self._open_runtime()
+        try:
+            plan = select_risk_based_tests(
+                config=cfg,
+                registry=registry,
+                store=store,
+                root_dir=self._root_dir,
+                changed_files=changed_files or [],
+                history_limit=history_limit,
+                max_tests=max_tests,
+                min_risk_score=min_risk_score,
+            )
+            return plan.model_dump(mode="json")
+        finally:
+            store.close()
+
+    def list_notifiers(self) -> dict[str, Any]:
+        cfg, policy, _, registry, store = self._open_runtime()
+        try:
+            notifiers_out: list[dict[str, Any]] = []
+            for meta in registry.list_notifiers():
+                cfg_entry = cfg.notifiers.get(meta.name)
+                entry = meta.model_dump(mode="json")
+                entry["configured"] = cfg_entry is not None
+                entry["enabled"] = cfg_entry.enabled if cfg_entry is not None else False
+                notifiers_out.append(entry)
+            return {
+                "permission_profile": policy.permission_profile.value,
+                "notifiers": notifiers_out,
+            }
+        finally:
+            store.close()
+
     def open_report(
         self,
         *,
@@ -816,3 +1171,12 @@ class QAMeshMCPService:
             )
         finally:
             store.close()
+
+    def read_coverage_resource(self) -> str:
+        return json.dumps(self.identify_test_gaps(recent_run_limit=20), indent=2, default=str)
+
+    def read_trends_resource(self) -> str:
+        return json.dumps(self.get_quality_trends(limit=20), indent=2, default=str)
+
+    def read_flakiness_resource(self) -> str:
+        return json.dumps(self.analyze_flakiness(limit=30), indent=2, default=str)

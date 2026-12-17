@@ -175,6 +175,57 @@ export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewP
               </div>
             </section>
           )}
+
+          {overview.flakiness &&
+            overview.flakiness.insights.some((i) => i.classification !== "stable") && (
+              <section className="panel">
+                <div className="panel-header">
+                  <h3>Flakiness &amp; Stability Intelligence</h3>
+                  <span className="muted">
+                    {overview.flakiness.flaky_tests} flaky ·{" "}
+                    {overview.flakiness.consistently_failing_tests} failing across{" "}
+                    {overview.flakiness.runs_analyzed} run(s)
+                  </span>
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Test Key</th>
+                        <th>Classification</th>
+                        <th>Flake Rate</th>
+                        <th>Flips</th>
+                        <th>Pass / Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {overview.flakiness.insights
+                        .filter((ins) => ins.classification !== "stable")
+                        .slice(0, 15)
+                        .map((ins) => (
+                          <tr key={ins.test_key}>
+                            <td className="mono">{ins.test_key}</td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  ins.classification === "flaky" ? "badge-error" : "badge-failed"
+                                }`}
+                              >
+                                {ins.classification}
+                              </span>
+                            </td>
+                            <td className="mono">{(ins.flake_rate * 100).toFixed(0)}%</td>
+                            <td className="mono">{ins.transitions}</td>
+                            <td className="mono">
+                              {ins.passed_count}/{ins.total_executions}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
         </>
       )}
     </div>

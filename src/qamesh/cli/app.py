@@ -9,7 +9,7 @@ import shutil
 import sys
 import webbrowser
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import typer
 import yaml
@@ -28,11 +28,13 @@ from qamesh.core.execution import ExecutionRunner, ExecutionRunnerError
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
 from qamesh.core.reporting import (
+    analyze_flakiness,
     build_run_report,
     build_trace_report,
     format_run_report_markdown,
     format_run_report_text,
     format_trace_report_text,
+    select_risk_based_tests,
 )
 from qamesh.core.storage import SQLiteStore, StorageError
 
@@ -43,7 +45,10 @@ app = typer.Typer(
     add_completion=False,
 )
 engines_app = typer.Typer(help="Discover and inspect registered QAMesh engine adapters.")
+notifiers_app = typer.Typer(help="Discover and inspect registered QAMesh notification plugins.")
 runs_app = typer.Typer(help="Inspect persisted test runs, reports, and cross-layer traces.")
+plan_app = typer.Typer(help="Generate deterministic and risk-based execution plans.")
+plugin_app = typer.Typer(help="Scaffold and inspect external QAMesh plugins.")
 mcp_app = typer.Typer(
     help="Serve the QAMesh MCP control plane for IDE AI assistants.",
     no_args_is_help=True,
@@ -53,7 +58,10 @@ report_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(engines_app, name="engines")
+app.add_typer(notifiers_app, name="notifiers")
 app.add_typer(runs_app, name="runs")
+app.add_typer(plan_app, name="plan")
+app.add_typer(plugin_app, name="plugin")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(report_app, name="report")
 
@@ -86,6 +94,10 @@ def _optional_dependency_status() -> dict[str, bool]:
         "mcp": importlib.util.find_spec("mcp") is not None,
         "mobilecli": shutil.which("mobilecli") is not None,
         "pa11y": shutil.which("pa11y") is not None,
+        "k6": shutil.which("k6") is not None,
+        "promptfoo": shutil.which("promptfoo") is not None,
+        "deepeval": importlib.util.find_spec("deepeval") is not None,
+        "ragas": importlib.util.find_spec("ragas") is not None,
         "axe_core": has_axe,
         "npx": shutil.which("npx") is not None,
     }
@@ -169,6 +181,7 @@ def doctor(
         checks["storage_ready"] = True
         checks["sqlite_path"] = str(cfg.storage.sqlite_path)
         checks["registered_engines"] = [meta.name for meta in registry.list_engines()]
+        checks["registered_notifiers"] = [meta.name for meta in registry.list_notifiers()]
     except (ConfigError, PluginRegistryError, StorageError) as exc:
         healthy = False
         checks["error"] = str(exc)
@@ -253,6 +266,33 @@ def list_engines_cmd(
             f"{meta.name} (v{meta.version}) [layer={meta.layer.value}] "
             f"- {meta.description} (capabilities: {caps})"
         )
+
+
+@notifiers_app.command("list")
+def list_notifiers_cmd(
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit registered notifiers as JSON."),
+    ] = False,
+) -> None:
+    """List all discovered notification plugins."""
+    try:
+        registry = build_default_registry(load_entrypoints=True)
+    except PluginRegistryError as exc:
+        typer.echo(f"Plugin discovery error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    notifiers = registry.list_notifiers()
+    if json_output:
+        _print_json([meta.model_dump(mode="json") for meta in notifiers])
+        return
+
+    if not notifiers:
+        typer.echo("No notifiers registered.")
+        return
+
+    for meta in notifiers:
+        typer.echo(f"{meta.name} (v{meta.version}) - {meta.description}")
 
 
 @app.command()
@@ -570,6 +610,163 @@ def trace_runs_cmd(
         _print_json(report.model_dump(mode="json"))
     else:
         typer.echo(format_trace_report_text(report))
+
+
+@runs_app.command("flakes")
+def runs_flakes_cmd(
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", min=1, max=500, help="Recent runs to analyze."),
+    ] = 30,
+    engine: Annotated[
+        str | None,
+        typer.Option("--engine", "-e", help="Filter flakiness report by engine."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit flakiness report as JSON."),
+    ] = False,
+) -> None:
+    """Analyze chronological pass/fail transitions to detect flaky tests."""
+    store: SQLiteStore | None = None
+    try:
+        _, _, store = _load_runtime(config)
+        report = analyze_flakiness(store, limit=limit, engine=engine)
+    except (ConfigError, StorageError) as exc:
+        typer.echo(f"Failed to analyze flakiness: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    if json_output:
+        _print_json(report.model_dump(mode="json"))
+        return
+
+    typer.echo(
+        f"Flakiness Summary (runs={report.runs_analyzed}, flaky={report.flaky_tests}, "
+        f"failing={report.consistently_failing_tests}, stable={report.stable_tests})"
+    )
+    for ins in report.insights:
+        typer.echo(
+            f"  [{ins.classification}] {ins.test_key} "
+            f"(rate={ins.flake_rate:.2f}, flips={ins.transitions}, "
+            f"pass={ins.passed_count}/total={ins.total_executions})"
+        )
+
+
+@plan_app.command("risk")
+def plan_risk_cmd(
+    changed: Annotated[
+        list[str] | None,
+        typer.Option("--changed", help="Changed file paths to weight risk scoring."),
+    ] = None,
+    max_tests: Annotated[
+        int | None,
+        typer.Option("--max-tests", min=1, help="Limit number of prioritized tests."),
+    ] = None,
+    min_score: Annotated[
+        float,
+        typer.Option("--min-score", min=0.0, max=100.0, help="Minimum risk score threshold."),
+    ] = 0.0,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit risk selection plan as JSON."),
+    ] = False,
+) -> None:
+    """Rank and select tests by changed-file proximity, recent failures, and flakiness."""
+    store: SQLiteStore | None = None
+    try:
+        cfg, registry, store = _load_runtime(config)
+        root_dir = config.resolve().parent if config is not None else Path.cwd()
+        plan = select_risk_based_tests(
+            config=cfg,
+            registry=registry,
+            store=store,
+            root_dir=root_dir,
+            changed_files=changed or [],
+            max_tests=max_tests,
+            min_risk_score=min_score,
+        )
+    except (ConfigError, PluginRegistryError, StorageError) as exc:
+        typer.echo(f"Failed to compute risk plan: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    if json_output:
+        _print_json(plan.model_dump(mode="json"))
+        return
+
+    typer.echo(
+        f"Risk Selection Plan for {plan.project_name} "
+        f"({plan.selected_count}/{plan.total_candidates} selected)"
+    )
+    for item in plan.selected[:20]:
+        typer.echo(
+            f"  [{item.priority.upper():8s} {item.risk_score:5.1f}] "
+            f"{item.test_key} — {', '.join(item.reasons) or 'baseline'}"
+        )
+
+
+@plugin_app.command("scaffold")
+def plugin_scaffold_cmd(
+    name: Annotated[str, typer.Argument(help="Plugin slug (lowercase, e.g. 'my_engine').")],
+    kind: Annotated[
+        str,
+        typer.Option("--kind", "-k", help="Plugin type: engine, notifier, or both."),
+    ] = "engine",
+    layer: Annotated[
+        str,
+        typer.Option("--layer", help="Default LayerType for engine plugins."),
+    ] = "api",
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Parent directory for generated plugin package."),
+    ] = Path("."),
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit scaffolded file list as JSON."),
+    ] = False,
+) -> None:
+    """Scaffold an external QAMesh engine or notifier plugin package using qamesh.sdk."""
+    from qamesh.sdk import scaffold_plugin_project
+
+    cleaned_kind = kind.lower()
+    if cleaned_kind not in {"engine", "notifier", "both"}:
+        typer.echo("Invalid --kind. Choose from: engine, notifier, both.", err=True)
+        raise typer.Exit(code=2)
+    typed_kind: Literal["engine", "notifier", "both"] = (
+        "engine"
+        if cleaned_kind == "engine"
+        else ("notifier" if cleaned_kind == "notifier" else "both")
+    )
+    try:
+        res = scaffold_plugin_project(
+            name,
+            output_dir=out,
+            kind=typed_kind,
+            layer=layer,
+        )
+    except ValueError as exc:
+        typer.echo(f"Plugin scaffold error: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        _print_json(res)
+    else:
+        typer.echo(f"Scaffolded plugin '{res['distribution']}' in {res['project_root']}")
+        for fpath in res["files"]:
+            typer.echo(f"  + {fpath}")
 
 
 @mcp_app.command("serve")

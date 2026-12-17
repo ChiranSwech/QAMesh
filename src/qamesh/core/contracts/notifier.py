@@ -27,6 +27,7 @@ class NotificationPayload(BaseModel):
     run: RunRecord
     events: tuple[EventSchemaV1, ...]
     trigger: str = "run_completed"
+    config: dict[str, Any] = Field(default_factory=dict[str, Any])
 
 
 @runtime_checkable

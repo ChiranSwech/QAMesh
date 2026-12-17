@@ -13,6 +13,7 @@ from qamesh.core.config import QAMeshConfig, redact_secrets
 from qamesh.core.events import EventStatus
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.reporting import (
+    analyze_flakiness,
     build_run_report,
     build_trace_report,
     compute_quality_trends,
@@ -74,6 +75,7 @@ def build_dashboard_overview(
     store.initialize()
     runs = store.list_runs(limit=limit)
     trends = compute_quality_trends(store, limit=limit)
+    flakiness = analyze_flakiness(store, limit=limit)
     redacted_cfg = redact_secrets(cfg.model_dump(mode="json"))
     engines = [meta.model_dump(mode="json") for meta in registry.list_engines()]
 
@@ -85,6 +87,7 @@ def build_dashboard_overview(
         "engines": engines,
         "runs": [r.model_dump(mode="json") for r in runs],
         "trends": trends.model_dump(mode="json"),
+        "flakiness": flakiness.model_dump(mode="json"),
     }
 
 

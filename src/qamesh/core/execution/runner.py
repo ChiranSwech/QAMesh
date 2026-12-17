@@ -245,14 +245,20 @@ class ExecutionRunner:
         run: RunRecord,
         events: Sequence[EventSchemaV1],
     ) -> None:
-        payload = NotificationPayload(run=run, events=tuple(events))
+        events_tuple = tuple(events)
         for meta in self._registry.list_notifiers():
             cfg = self._config.notifiers.get(meta.name)
             if cfg is None or not cfg.enabled:
                 continue
             notifier = self._registry.get_notifier(meta.name)
+            options = dict(cfg.options)
+            payload = NotificationPayload(
+                run=run,
+                events=events_tuple,
+                config=options,
+            )
             try:
-                notifier.validate_config(dict(cfg.options))
+                notifier.validate_config(options)
                 notifier.notify(payload)
             except Exception:
                 logger.exception("Notifier '%s' failed; continuing cleanly", meta.name)

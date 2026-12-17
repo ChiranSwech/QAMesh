@@ -152,6 +152,12 @@ def _is_ts_test_file(path: Path) -> bool:
 def _infer_python_layer(rel_path: str, source: str) -> LayerType:
     lower_path = rel_path.lower()
     lower_src = source.lower()
+    if "deepeval" in lower_src or "ragas" in lower_src or "/evals/" in f"/{lower_path}":
+        return LayerType.AI_EVAL
+    if "k6" in lower_src or "/perf/" in f"/{lower_path}":
+        return LayerType.PERFORMANCE
+    if "explorationtrace" in lower_src or "/explore/" in f"/{lower_path}":
+        return LayerType.EXPLORATORY
     if (
         "qamesh_audit_accessibility" in lower_src
         or "axe_playwright" in lower_src
@@ -364,6 +370,42 @@ def _routes_from_config(config: QAMeshConfig) -> list[DiscoveredRoute]:
                                     test_case=sc_name,
                                 )
                             )
+
+    k6_cfg = config.engines.get("k6")
+    if k6_cfg is not None:
+        raw_profiles = k6_cfg.options.get("profiles")
+        if isinstance(raw_profiles, list):
+            for raw_prof in cast(list[object], raw_profiles):
+                if not isinstance(raw_prof, dict):
+                    continue
+                prof = cast(dict[str, Any], raw_prof)
+                t_url = prof.get("target_url")
+                if isinstance(t_url, str) and t_url:
+                    routes.append(
+                        DiscoveredRoute(
+                            route=t_url,
+                            method="LOAD",
+                            layer=LayerType.PERFORMANCE,
+                            source="qamesh.yaml:engines.k6",
+                            test_case=str(prof.get("name") or t_url),
+                        )
+                    )
+
+    explore_cfg = config.engines.get("explore")
+    if explore_cfg is not None:
+        raw_starts = explore_cfg.options.get("start_urls")
+        if isinstance(raw_starts, list):
+            for raw_u in cast(list[object], raw_starts):
+                if isinstance(raw_u, str) and raw_u:
+                    routes.append(
+                        DiscoveredRoute(
+                            route=raw_u,
+                            method="EXPLORE",
+                            layer=LayerType.EXPLORATORY,
+                            source="qamesh.yaml:engines.explore",
+                            test_case=raw_u,
+                        )
+                    )
     return routes
 
 
@@ -602,3 +644,54 @@ def create_test_plan(
         matched_tests=sorted(matched_tests),
         warnings=warnings,
     )
+
+
+def identify_test_gaps(
+    *,
+    config: QAMeshConfig,
+    store: RunStore,
+    root_dir: Path | None = None,
+    recent_run_limit: int = 20,
+) -> dict[str, Any]:
+    """Compare statically discovered routes against recent stored execution records."""
+    resolved_root = (root_dir or Path.cwd()).resolve()
+    discovery = discover_routes(config=config, root_dir=resolved_root)
+
+    store.initialize()
+    runs = store.list_runs(limit=recent_run_limit)
+    executed_cases: set[str] = set()
+    executed_urls: set[str] = set()
+    covered_layers: set[str] = set()
+
+    for r in runs:
+        for ev in store.list_events(r.run_id):
+            executed_cases.add(ev.test_case)
+            covered_layers.add(ev.layer.value)
+            url_meta = ev.metadata.get("url")
+            if isinstance(url_meta, str) and url_meta:
+                executed_urls.add(url_meta)
+
+    untested_routes: list[dict[str, Any]] = []
+    covered_routes: list[dict[str, Any]] = []
+    for item in discovery.routes:
+        is_covered = (
+            (item.test_case is not None and item.test_case in executed_cases)
+            or item.route in executed_cases
+            or any(item.route in url for url in executed_urls)
+        )
+        entry = item.model_dump(mode="json")
+        if is_covered:
+            covered_routes.append(entry)
+        else:
+            untested_routes.append(entry)
+
+    return {
+        "root_dir": str(resolved_root),
+        "runs_inspected": len(runs),
+        "discovered_routes": discovery.total_routes,
+        "covered_count": len(covered_routes),
+        "gap_count": len(untested_routes),
+        "covered_layers": sorted(covered_layers),
+        "untested_routes": untested_routes,
+        "covered_routes": covered_routes,
+    }

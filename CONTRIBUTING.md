@@ -30,7 +30,21 @@ QAMesh discovers engines via `pluggy` hooks and Python entry points (`qamesh.eng
 my_engine = "my_package.adapter:MyEnginePlugin"
 ```
 
-4. Add your adapter factory to `tests/contract/test_engine_adapter_contract.py` (or run the contract assertions in your plugin package) to confirm strict `EventSchemaV1` compliance and teardown guarantees.
+4. Verify your adapter or notifier with the built-in **QAMesh Plugin SDK (`qamesh.sdk`)**:
+
+```bash
+# Generate an external plugin package (engine, notifier, or both)
+uv run qamesh plugin scaffold my_plugin --kind engine --out ./plugins
+```
+
+```python
+from qamesh.sdk import verify_engine_adapter_contract, verify_notifier_plugin_contract
+
+verify_engine_adapter_contract(MyEngineAdapter(), sample_options={...}, invalid_options={...})
+verify_notifier_plugin_contract(MyNotifier(), sample_config={...}, invalid_config={...})
+```
+
+You can also add your adapter factory to `tests/contract/test_engine_adapter_contract.py` to confirm strict `EventSchemaV1` compliance and teardown guarantees.
 
 ## Coding Standards
 

@@ -13,7 +13,11 @@ from typing import Any
 from qamesh import __version__
 from qamesh.core.config import QAMeshConfig, redact_secrets
 from qamesh.core.plugins import PluginRegistry, build_default_registry
-from qamesh.core.reporting import compute_quality_trends, inspect_failure_event
+from qamesh.core.reporting import (
+    analyze_flakiness,
+    compute_quality_trends,
+    inspect_failure_event,
+)
 from qamesh.core.storage import SQLiteStore
 from qamesh.dashboard.exporter import (
     build_dashboard_overview,
@@ -174,6 +178,11 @@ def create_dashboard_server(
                 if path == "/api/trends":
                     trends = compute_quality_trends(store, limit=limit)
                     self._send_json(trends.model_dump(mode="json"))
+                    return
+
+                if path == "/api/flakiness":
+                    flakiness = analyze_flakiness(store, limit=limit)
+                    self._send_json(flakiness.model_dump(mode="json"))
                     return
 
                 if path.startswith("/api/runs/"):

@@ -18,6 +18,9 @@ from qamesh.core.storage import SQLiteStore
 from qamesh.engines.accessibility import AccessibilityEnginePlugin
 from qamesh.engines.api import ApiEnginePlugin
 from qamesh.engines.dummy import DummyEnginePlugin
+from qamesh.engines.evals import EvalsEnginePlugin
+from qamesh.engines.explore import ExplorationEnginePlugin
+from qamesh.engines.k6 import K6EnginePlugin
 from qamesh.engines.mobilewright import MobilewrightEnginePlugin
 from qamesh.engines.playwright import PlaywrightEnginePlugin
 
@@ -71,6 +74,21 @@ def phase4_registry() -> PluginRegistry:
     registry.register_plugin(PlaywrightEnginePlugin(), name="playwright")
     registry.register_plugin(MobilewrightEnginePlugin(), name="mobile")
     registry.register_plugin(AccessibilityEnginePlugin(), name="accessibility")
+    return registry
+
+
+@pytest.fixture()
+def phase6_registry() -> PluginRegistry:
+    """Provide an isolated PluginRegistry with Phase 0-6 built-in engine plugins."""
+    registry = PluginRegistry()
+    registry.register_plugin(DummyEnginePlugin(), name="dummy")
+    registry.register_plugin(ApiEnginePlugin(), name="api")
+    registry.register_plugin(PlaywrightEnginePlugin(), name="playwright")
+    registry.register_plugin(MobilewrightEnginePlugin(), name="mobile")
+    registry.register_plugin(AccessibilityEnginePlugin(), name="accessibility")
+    registry.register_plugin(K6EnginePlugin(), name="k6")
+    registry.register_plugin(EvalsEnginePlugin(), name="evals")
+    registry.register_plugin(ExplorationEnginePlugin(), name="explore")
     return registry
 
 
@@ -234,6 +252,94 @@ def local_test_server() -> Iterator[LocalTestServer]:
     Sign In
   </button>
   <div id="auth-status">anonymous</div>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/explore-home":
+                html = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Explore Storefront</title></head>
+<body style="background:#fff;color:#111827;margin:16px;font-family:sans-serif;">
+  <h1>Explore Storefront</h1>
+  <label for="coupon-input">Coupon</label>
+  <input id="coupon-input" type="text" style="min-height:44px;padding:6px 10px;" />
+  <button id="legacy-checkout" type="button"
+    style="min-width:120px;min-height:44px;"
+    onclick="document.getElementById('explore-result').textContent='checkout-started';">
+    Continue Checkout
+  </button>
+  <a id="details-link" href="/explore-details" style="display:inline-block;padding:12px;">
+    View Details
+  </a>
+  <div id="explore-result">idle</div>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/explore-details":
+                html = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Explore Details</title></head>
+<body style="background:#fff;color:#111827;margin:16px;font-family:sans-serif;">
+  <h1>Product Details</h1>
+  <p>Clean detail view.</p>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/explore-drifted":
+                html = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Drifted Storefront</title></head>
+<body style="background:#fff;color:#111827;margin:16px;font-family:sans-serif;">
+  <h1>Explore Storefront v2</h1>
+  <label for="coupon-input">Coupon</label>
+  <input id="coupon-input" type="text" style="min-height:44px;padding:6px 10px;" />
+  <button id="renamed-checkout-v2" data-testid="submit-action" type="button"
+    style="min-width:120px;min-height:44px;"
+    onclick="document.getElementById('explore-result').textContent='checkout-started';">
+    Continue Checkout
+  </button>
+  <div id="explore-result">idle</div>
+</body>
+</html>"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+                return
+
+            if self.path == "/visual-qa-broken":
+                html = b"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Visual Defect Page</title></head>
+<body style="background:#fff;color:#111827;margin:0;padding:16px;">
+  <h1>Visual QA Test</h1>
+  <img id="missing-img" src="/does-not-exist.png" alt="Broken asset" />
+  <button id="covered-btn" type="button" style="position:relative;width:120px;height:40px;">
+    Pay Now
+  </button>
+  <div id="modal-blocker"
+    style="position:relative;margin-top:-40px;width:140px;height:44px;background:rgba(0,0,0,0.4);">
+    Banner
+  </div>
 </body>
 </html>"""
                 self.send_response(200)

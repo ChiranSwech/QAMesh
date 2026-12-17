@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qamesh"
-version = "0.4.0"
+version = "0.7.0"
 description = "AI-first hybrid quality engineering platform with a unified execution and evidence model."
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
@@ -19,6 +19,8 @@ keywords = [
     "playwright",
     "mobilewright",
     "accessibility",
+    "k6",
+    "llm-evals",
     "mcp",
     "observability",
 ]
@@ -57,8 +59,13 @@ mobile = []
 accessibility = [
     "qamesh[web]",
 ]
+perf = []
+evals = []
+ai = [
+    "qamesh[web,evals]",
+]
 all = [
-    "qamesh[web,api,mcp,mobile,accessibility]",
+    "qamesh[web,api,mcp,mobile,accessibility,perf,evals,ai]",
 ]
 
 [project.scripts]
@@ -73,8 +80,17 @@ Issues = "https://github.com/ChiranSwech/QAMesh/issues"
 accessibility = "qamesh.engines.accessibility.adapter:AccessibilityEnginePlugin"
 api = "qamesh.engines.api.adapter:ApiEnginePlugin"
 dummy = "qamesh.engines.dummy.adapter:DummyEnginePlugin"
+evals = "qamesh.engines.evals.adapter:EvalsEnginePlugin"
+explore = "qamesh.engines.explore.adapter:ExplorationEnginePlugin"
+k6 = "qamesh.engines.k6.adapter:K6EnginePlugin"
 mobile = "qamesh.engines.mobilewright.adapter:MobilewrightEnginePlugin"
 playwright = "qamesh.engines.playwright.adapter:PlaywrightEnginePlugin"
+
+[project.entry-points."qamesh.notifiers"]
+github = "qamesh.notifiers.github:GitHubPRNotifierPlugin"
+jira = "qamesh.notifiers.jira:JiraNotifierPlugin"
+slack = "qamesh.notifiers.slack:SlackNotifierPlugin"
+teams = "qamesh.notifiers.teams:TeamsNotifierPlugin"
 
 [dependency-groups]
 dev = [

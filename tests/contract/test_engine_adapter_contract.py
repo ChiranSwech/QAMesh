@@ -30,6 +30,9 @@ from qamesh.core.storage import SQLiteStore
 from qamesh.engines.accessibility import AccessibilityEngineAdapter
 from qamesh.engines.api import ApiEngineAdapter
 from qamesh.engines.dummy import DummyEngineAdapter
+from qamesh.engines.evals import EvalsEngineAdapter
+from qamesh.engines.explore import ExplorationEngineAdapter
+from qamesh.engines.k6 import K6EngineAdapter
 from qamesh.engines.mobilewright import MobilewrightEngineAdapter
 from qamesh.engines.playwright import PlaywrightEngineAdapter
 
@@ -227,6 +230,73 @@ print(json.dumps([]))
     )
 
 
+def _k6_subprocess_case(
+    tmp_path: Path,
+    base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    stub = tmp_path / "stub_k6.py"
+    stub.write_text(
+        """
+import json, os, pathlib
+summary = {
+  "metrics": {
+    "http_req_duration": {"values": {"avg": 18.2, "p(95)": 35.4, "p(99)": 44.1}},
+    "http_req_failed": {"values": {"rate": 0.0}},
+    "http_reqs": {"values": {"count": 25, "rate": 12.5}},
+    "checks": {"values": {"rate": 1.0}}
+  }
+}
+out_file = pathlib.Path(os.environ["QAMESH_K6_SUMMARY_EXPORT"])
+out_file.write_text(json.dumps(summary), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    return (
+        K6EngineAdapter(),
+        {
+            "k6_command": [sys.executable, str(stub)],
+            "base_url": base_url,
+            "profiles": [{"name": "health_load", "target_url": "/api/health"}],
+        },
+    )
+
+
+def _evals_deterministic_case(
+    _tmp_path: Path,
+    _base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    return (
+        EvalsEngineAdapter(),
+        {
+            "mode": "deterministic",
+            "cases": [
+                {
+                    "name": "rag_answer_quality",
+                    "prompt": "What is QAMesh?",
+                    "actual_output": "QAMesh unifies execution and evidence across test engines.",
+                    "expected_output": "QAMesh unifies execution and evidence across test engines.",
+                    "retrieval_context": ["QAMesh unifies execution and evidence across engines."],
+                }
+            ],
+        },
+    )
+
+
+def _explore_web_case(
+    _tmp_path: Path,
+    base_url: str,
+) -> tuple[EngineAdapter, dict[str, Any]]:
+    return (
+        ExplorationEngineAdapter(),
+        {
+            "mode": "web_explore",
+            "base_url": base_url,
+            "start_urls": ["/explore-home"],
+            "personas": [{"name": "smoke_explorer", "max_steps": 2}],
+        },
+    )
+
+
 CaseFactory = Callable[[Path, str], tuple[EngineAdapter, dict[str, Any]]]
 
 
@@ -242,6 +312,9 @@ CaseFactory = Callable[[Path, str], tuple[EngineAdapter, dict[str, Any]]]
         pytest.param(_mobile_ts_bridge_case, id="mobile-ts-bridge"),
         pytest.param(_accessibility_axe_case, id="accessibility-axe"),
         pytest.param(_accessibility_pa11y_case, id="accessibility-pa11y"),
+        pytest.param(_k6_subprocess_case, id="k6-subprocess"),
+        pytest.param(_evals_deterministic_case, id="evals-deterministic"),
+        pytest.param(_explore_web_case, id="explore-web-persona"),
     ],
 )
 def test_engine_adapter_protocol_and_lifecycle_contract(
@@ -304,31 +377,43 @@ def test_engine_adapter_protocol_and_lifecycle_contract(
 def test_engine_invalid_config_and_crash_teardown(
     tmp_config: QAMeshConfig,
     sqlite_store: SQLiteStore,
-    phase4_registry: PluginRegistry,
+    phase6_registry: PluginRegistry,
 ) -> None:
-    dummy = phase4_registry.get_engine("dummy")
+    dummy = phase6_registry.get_engine("dummy")
     with pytest.raises(ValueError):
         dummy.validate_config({"scenario": "nonexistent"})
     with pytest.raises(ValueError):
         dummy.validate_config({"count": 0})
 
-    api = phase4_registry.get_engine("api")
+    api = phase6_registry.get_engine("api")
     with pytest.raises(ValueError):
         api.validate_config({"mode": "invalid"})
 
-    playwright = phase4_registry.get_engine("playwright")
+    playwright = phase6_registry.get_engine("playwright")
     with pytest.raises(ValueError):
         playwright.validate_config({"browser": "invalid_browser"})
 
-    mobile = phase4_registry.get_engine("mobile")
+    mobile = phase6_registry.get_engine("mobile")
     with pytest.raises(ValueError):
         mobile.validate_config({"mode": "invalid_mode"})
 
-    accessibility = phase4_registry.get_engine("accessibility")
+    accessibility = phase6_registry.get_engine("accessibility")
     with pytest.raises(ValueError):
         accessibility.validate_config({"mode": "invalid_mode"})
 
-    runner = ExecutionRunner(config=tmp_config, registry=phase4_registry, store=sqlite_store)
+    k6 = phase6_registry.get_engine("k6")
+    with pytest.raises(ValueError):
+        k6.validate_config({"profiles": [{"name": "bad", "vus": 0}]})
+
+    evals = phase6_registry.get_engine("evals")
+    with pytest.raises(ValueError):
+        evals.validate_config({"mode": "invalid"})
+
+    explore = phase6_registry.get_engine("explore")
+    with pytest.raises(ValueError):
+        explore.validate_config({"mode": "invalid"})
+
+    runner = ExecutionRunner(config=tmp_config, registry=phase6_registry, store=sqlite_store)
     run_record, events = runner.run(
         engines=["dummy"],
         engine_options_override={"dummy": {"scenario": "error"}},

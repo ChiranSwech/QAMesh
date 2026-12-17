@@ -9,6 +9,7 @@ from qamesh.core.discovery.project import (
     TestPlan,
     create_test_plan,
     discover_routes,
+    identify_test_gaps,
     inspect_project,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "TestPlan",
     "create_test_plan",
     "discover_routes",
+    "identify_test_gaps",
     "inspect_project",
 ]

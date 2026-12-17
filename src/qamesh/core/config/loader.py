@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +28,7 @@ SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "private_key",
     "webhook",
 )
+_INLINE_BEARER_RE = re.compile(r"(\bBearer\s+)[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 
 
 class ConfigError(Exception):
@@ -57,6 +59,8 @@ def redact_secrets(value: Any) -> Any:
     if isinstance(value, tuple):
         items_tuple = cast(tuple[object, ...], value)
         return tuple(redact_secrets(item) for item in items_tuple)
+    if isinstance(value, str):
+        return _INLINE_BEARER_RE.sub(rf"\1{REDACTED_VALUE}", value)
     return value
 
 

@@ -250,6 +250,11 @@ def test_dashboard_server_api_evidence_and_live_ui(
             page.locator("tr:has-text('demo_home_ui')").click()
             img = page.locator(".shot-preview img")
             img.wait_for(state="visible")
+            page.wait_for_function(
+                "() => { const el = document.querySelector('.shot-preview img'); "
+                "return Boolean(el && el.complete && el.naturalWidth > 0); }",
+                timeout=5000,
+            )
             natural_w = img.evaluate("el => el.naturalWidth")
             assert natural_w > 0
             browser.close()

@@ -1,5 +1,14 @@
 """Deterministic execution reporting and cross-layer trace correlation."""
 
+from qamesh.core.reporting.analytics import (
+    FlakinessReport,
+    FlakyTestInsight,
+    RiskPriority,
+    RiskScoredCandidate,
+    RiskSelectionPlan,
+    analyze_flakiness,
+    select_risk_based_tests,
+)
 from qamesh.core.reporting.reports import (
     CorrelatedEvidence,
     EvidenceExcerpt,
@@ -26,12 +35,18 @@ __all__ = [
     "EvidenceExcerpt",
     "FailureCluster",
     "FailureInspection",
+    "FlakinessReport",
+    "FlakyTestInsight",
     "LayerSummary",
     "QualityTrends",
+    "RiskPriority",
+    "RiskScoredCandidate",
+    "RiskSelectionPlan",
     "RunReport",
     "RunTrendPoint",
     "TraceReport",
     "TraceSpanSummary",
+    "analyze_flakiness",
     "build_run_report",
     "build_trace_report",
     "compute_quality_trends",
@@ -40,4 +55,5 @@ __all__ = [
     "format_run_report_text",
     "format_trace_report_text",
     "inspect_failure_event",
+    "select_risk_based_tests",
 ]
