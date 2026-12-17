@@ -52,37 +52,18 @@ Modern engineering teams already rely on specialized tools—Playwright for brow
 
 ```mermaid
 flowchart TB
-    subgraph Entry["1. Control Interfaces"]
-        direction LR
-        User["QA Engineer / CI"] --> CLI["qamesh CLI"]
-        IDE["IDE AI Assistant"] --> MCP["qamesh MCP Server"]
-    end
+    CLI["qamesh CLI - Zero-AI Core"] --> Runner["ExecutionRunner and SessionLock"]
+    MCP["qamesh MCP Server - IDE AI"] --> Runner
+    Config["Pydantic Config and Redactor"] --> Runner
 
-    subgraph Kernel["2. Core Execution Microkernel"]
-        direction LR
-        Config["YAML Config & Redactor"] --> Runner["ExecutionRunner & SessionLock"]
-        Registry["pluggy Plugin Registry"] --> Runner
-    end
+    Runner --> App["Web & Mobile: Playwright, Mobilewright, HTTPX"]
+    Runner --> Qual["Quality & Load: axe-core, k6, AI Evals, Explore"]
 
-    subgraph Adapters["3. Pluggable Engine Adapters"]
-        direction LR
-        AppStack["Functional: Playwright · Mobilewright · HTTPX / pytest"]
-        QualStack["Quality & Load: axe-core · Grafana k6 · AI Evals · Explore"]
-    end
-
-    subgraph Outputs["4. Evidence Pipeline, Reports & Notifiers"]
-        direction LR
-        Schema["EventSchemaV1 & Fingerprint"] --> Store["SQLite WAL Store"]
-        Store --> Reports["Single-File HTML & Live Dashboard"]
-        Store --> Notify["Slack · MS Teams · Jira · GitHub PR"]
-    end
-
-    CLI --> Runner
-    MCP --> Runner
-    Runner --> AppStack
-    Runner --> QualStack
-    AppStack --> Schema
-    QualStack --> Schema
+    App --> Schema["EventSchemaV1 and Error Fingerprint"]
+    Qual --> Schema
+    Schema --> Store["SQLite WAL Store - qamesh.db"]
+    Store --> Reports["Standalone HTML and Live Dashboard"]
+    Store --> Notifiers["Slack, MS Teams, Jira, GitHub PR"]
 ```
 
 ### Cross-Layer W3C Trace Correlation
@@ -92,19 +73,19 @@ Instead of guessing which mobile tap or browser click triggered a backend error 
 ```mermaid
 sequenceDiagram
     participant Runner as ExecutionRunner
-    participant WebMob as Web & Mobilewright
-    participant APIPerf as API & k6 Load
+    participant WebMob as Web and Mobilewright
+    participant APIPerf as API and k6 Load
     participant App as Target App
     participant DB as SQLite Store
 
-    Runner->>Runner: Allocate trace_id & span_id
-    Runner->>WebMob: Run Playwright & Mobilewright actions
+    Runner->>Runner: Allocate trace_id and span_id
+    Runner->>WebMob: Run Playwright and Mobilewright actions
     WebMob->>App: Forward traceparent header
-    App-->>WebMob: Echo traceparent + response
-    Runner->>APIPerf: Run HTTPX / pytest & k6 traffic
+    App-->>WebMob: Echo traceparent and response
+    Runner->>APIPerf: Run HTTPX, pytest, and k6 traffic
     APIPerf->>App: Send same trace_id
-    WebMob-->>DB: Save EventSchemaV1 + UI tree + PNG
-    APIPerf-->>DB: Save EventSchemaV1 + HTTP & k6 data
+    WebMob-->>DB: Save EventSchemaV1, UI tree, PNG
+    APIPerf-->>DB: Save EventSchemaV1, HTTP and k6 data
     DB-->>Runner: Unified cross-layer TraceReport
 ```
 
@@ -114,21 +95,9 @@ Every engine executes inside an isolated lifecycle guarded by `finally` cleanup 
 
 ```mermaid
 flowchart LR
-    subgraph Prep["Prepare & Isolate"]
-        direction TB
-        S1["1. Load & Redact YAML"] --> S2["2. Validate Schema"]
-        S2 --> S3["3. Hold SessionLock"]
-        S3 --> S4["4. adapter.setup"]
-    end
-
-    subgraph Exec["Execute & Persist"]
-        direction TB
-        S5["5. adapter.execute"] --> S6["6. SHA-256 Hash & Fingerprint"]
-        S6 --> S7["7. finally teardown"]
-        S7 --> S8["8. Store SQLite & Notify"]
-    end
-
-    Prep --> Exec
+    S1["1. Config and Redact"] --> S2["2. Schema and SessionLock"]
+    S2 --> S3["3. Execute and Teardown"]
+    S3 --> S4["4. Store SQLite and Notify"]
 ```
 
 ---
@@ -535,10 +504,10 @@ All runs persist automatically to SQLite (`.qamesh/qamesh.db` by default) and wr
 
 ```mermaid
 flowchart LR
-    Store["SQLite DB and Hashed Artifacts"] --> HTML["Single-File HTML · file:// ready"]
-    Store --> Live["Live Dashboard · qamesh report serve"]
-    Store --> Bundle["Static Bundle · qamesh report export"]
-    Store --> CLI["Terminal & CI · text, markdown, json"]
+    Store["SQLite DB and Hashed Artifacts"] --> HTML["Single-File HTML Report - offline browser ready"]
+    Store --> Live["Live Dashboard - qamesh report serve"]
+    Store --> Bundle["Static Bundle - qamesh report export"]
+    Store --> CLI["Terminal and CI - text, markdown, json"]
 ```
 
 ### 1. Standalone Single-File HTML Report (`file://` Ready)
