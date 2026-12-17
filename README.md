@@ -48,23 +48,25 @@ uv run playwright install --only-shell chromium
 uv run qamesh doctor
 uv run qamesh engines list
 
-# Execute the deterministic dummy engine
+# Execute the deterministic dummy engine (and optionally write a standalone HTML report)
 uv run qamesh run --engine dummy
-uv run qamesh run --engine dummy --scenario mixed
+uv run qamesh run --engine dummy --scenario mixed --report-format html --report-out .qamesh/run-report.html
 
 # Retrieve stored runs, reports, and cross-layer traces from SQLite
 uv run qamesh runs list
 uv run qamesh runs show <run_id>
 uv run qamesh runs report <run_id> --format markdown
+uv run qamesh runs report <run_id> --format html --output .qamesh/run-report.html
 uv run qamesh runs trace <trace_id>
 
 # Start the QAMesh MCP Server for IDE AI assistants
 uv run qamesh mcp serve
 uv run qamesh mcp serve --transport streamable-http --port 8765
 
-# Serve the live local Unified Dashboard or export a self-contained static bundle
+# Serve the live local Unified Dashboard or export standalone HTML / bundle reports
 uv run qamesh report serve --port 8780
 uv run qamesh report export --out .qamesh/report-export
+uv run qamesh report export --single-file --out .qamesh/standalone-report.html
 
 # Analyze flaky tests, compute risk-based test plans, and scaffold plugins
 uv run qamesh notifiers list
@@ -99,3 +101,13 @@ pnpm --dir dashboard run build
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on writing and verifying external `EngineAdapter` plugins.
+
+---
+
+## Example Storefront Workspace
+
+See [examples/storefront-qa/README.md](examples/storefront-qa/README.md) for a runnable multi-layer demo workspace (local HTML/REST storefront app + Playwright + HTTPX/pytest + Accessibility + Grafana `k6` + Evals + Exploration + MCP + Unified Dashboard):
+
+```bash
+uv run python examples/storefront-qa/run_demo.py --export-report
+```

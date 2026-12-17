@@ -455,7 +455,7 @@ class QualityTrends(StrictSchemaModel):
     top_failure_fingerprints: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
 
 
-def _read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceExcerpt:
+def read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceExcerpt:
     path = Path(ref.path)
     exists = path.is_file()
     size_bytes = path.stat().st_size if exists else None
@@ -489,6 +489,9 @@ def _read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> Evidence
         sha256=ref.sha256,
         excerpt=excerpt,
     )
+
+
+_read_evidence_excerpt = read_evidence_excerpt
 
 
 def inspect_failure_event(

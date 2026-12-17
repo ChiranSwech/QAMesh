@@ -30,6 +30,7 @@ from qamesh.engines.k6 import (
     K6SLAThreshold,
     evaluate_k6_sla_gates,
     extract_k6_metrics,
+    extract_k6_native_threshold_failures,
     summarize_k6_timeseries,
 )
 
@@ -74,6 +75,32 @@ def test_k6_parsers_and_sla_gate_evaluation(tmp_path: Path) -> None:
     )
     assert len(violations) == 1
     assert violations[0]["metric"] == "http_req_duration_p95"
+
+    # Real k6 CLI --summary-export payload: top-level Rate 'value' + boolean thresholds
+    real_k6_summary = {
+        "metrics": {
+            "http_req_duration": {"p(95)": 4.2, "thresholds": {"p(95)<500": False}},
+            "http_req_failed": {
+                "passes": 0,
+                "fails": 200,
+                "value": 0.0,
+                "thresholds": {"rate<0.05": False},
+            },
+            "iteration_duration": {"p(95)": 12.5, "thresholds": {"p(95)<5": True}},
+        }
+    }
+    real_metrics = extract_k6_metrics(real_k6_summary)
+    assert real_metrics["http_req_failed_value"] == 0.0
+    assert real_metrics["http_req_failed_rate"] == 0.0
+    assert (
+        evaluate_k6_sla_gates(
+            real_metrics,
+            [K6SLAThreshold(metric="http_req_failed_rate", op="lte", target=0.05)],
+        )
+        == []
+    )
+    native_failures = extract_k6_native_threshold_failures(real_k6_summary)
+    assert native_failures == ["iteration_duration: threshold 'p(95)<5' failed"]
 
 
 def test_evals_normalizers_across_deepeval_ragas_promptfoo_and_deterministic() -> None:

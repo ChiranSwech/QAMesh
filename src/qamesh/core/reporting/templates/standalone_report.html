@@ -1,0 +1,2361 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QAMesh Standalone Quality Report</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b14;
+      --bg-glow: radial-gradient(circle at 82% -10%, rgba(99, 102, 241, 0.16), transparent 45%),
+                 radial-gradient(circle at 12% 10%, rgba(6, 182, 212, 0.10), transparent 40%);
+      --surface: #0e1628;
+      --surface-elevated: #142038;
+      --surface-subtle: #0a1020;
+      --border: #1e2d4a;
+      --border-strong: #2d4269;
+      --text: #e2e8f0;
+      --text-strong: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.15);
+      --rose: #f43f5e;
+      --rose-soft: rgba(244, 63, 94, 0.15);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --slate: #64748b;
+      --slate-soft: rgba(100, 116, 139, 0.18);
+      --shadow: 0 12px 30px rgba(2, 6, 23, 0.45);
+      --code-bg: #060a13;
+      --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f1f5f9;
+      --bg-glow: radial-gradient(circle at 85% -10%, rgba(99, 102, 241, 0.08), transparent 45%);
+      --surface: #ffffff;
+      --surface-elevated: #f8fafc;
+      --surface-subtle: #f1f5f9;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --text: #1e293b;
+      --text-strong: #0f172a;
+      --muted: #475569;
+      --accent: #4f46e5;
+      --accent-soft: rgba(79, 70, 229, 0.10);
+      --cyan: #0891b2;
+      --emerald: #059669;
+      --emerald-soft: rgba(5, 150, 105, 0.12);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.11);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --slate: #475569;
+      --slate-soft: rgba(71, 85, 105, 0.12);
+      --shadow: 0 6px 20px rgba(15, 23, 42, 0.07);
+      --code-bg: #0f172a;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background-color: var(--bg);
+      background-image: var(--bg-glow);
+      background-attachment: fixed;
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.48;
+      font-size: 14px;
+      min-height: 100vh;
+    }
+
+    .mono { font-family: var(--font-mono); }
+    .strong { font-weight: 600; color: var(--text-strong); }
+    .muted { color: var(--muted); }
+    .small { font-size: 0.8rem; }
+    .xs { font-size: 0.72rem; }
+    .emerald { color: var(--emerald); }
+    .rose { color: var(--rose); }
+    .amber { color: var(--amber); }
+    .cyan { color: var(--cyan); }
+    .wrap-break { word-break: break-word; overflow-wrap: anywhere; }
+
+    /* Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.85rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), #06b6d4);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: var(--text-strong);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .brand-sub {
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .run-select {
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.42rem 0.65rem;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      max-width: 280px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      border: 1px solid var(--border);
+      background: var(--surface-elevated);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 0.42rem 0.72rem;
+      font-size: 0.78rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, transform 0.1s;
+    }
+    .btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { filter: brightness(1.1); background: var(--accent); }
+    .btn-xs { padding: 0.2rem 0.5rem; font-size: 0.72rem; border-radius: 6px; }
+
+    /* Nav Tabs */
+    .nav-bar {
+      border-top: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+    .nav-inner {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 0 1.25rem;
+      display: flex;
+      overflow-x: auto;
+      gap: 0.25rem;
+    }
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 0.65rem 0.95rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      white-space: nowrap;
+      transition: color 0.15s, border-color 0.15s;
+    }
+    .nav-tab:hover { color: var(--text-strong); }
+    .nav-tab.active {
+      color: var(--text-strong);
+      border-bottom-color: var(--accent);
+    }
+    .count-chip {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      padding: 0.08rem 0.45rem;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .nav-tab.active .count-chip {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--text-strong);
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 1.15rem 1.25rem 2.5rem;
+    }
+    .stack { display: flex; flex-direction: column; gap: 1rem; }
+
+    /* Badges & Status Pills */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.14rem 0.52rem;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+      border: 1px solid transparent;
+    }
+    .badge-passed { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(16,185,129,0.3); }
+    .badge-failed { background: var(--rose-soft); color: var(--rose); border-color: rgba(244,63,94,0.35); }
+    .badge-error, .badge-interrupted { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,158,11,0.35); }
+    .badge-skipped { background: var(--slate-soft); color: var(--muted); border-color: var(--border); }
+    .badge-warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,158,11,0.3); }
+    .badge-neutral { background: var(--surface-elevated); color: var(--text); border-color: var(--border); }
+    .badge-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(99,102,241,0.35); }
+
+    /* Panels & Cards */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem 1.15rem;
+      box-shadow: var(--shadow);
+    }
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      margin-bottom: 0.85rem;
+    }
+    .panel-header h3 {
+      margin: 0;
+      font-size: 0.96rem;
+      font-weight: 700;
+      color: var(--text-strong);
+      display: flex;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.85rem;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.9rem 1rem;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 0.28rem;
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto auto 0;
+      width: 100%;
+      height: 2px;
+      background: linear-gradient(90deg, var(--accent), transparent);
+      opacity: 0.65;
+    }
+    .kpi-label { font-size: 0.75rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 1.65rem; font-weight: 800; color: var(--text-strong); letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 0.75rem; color: var(--muted); }
+    .split-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      overflow: hidden;
+      display: flex;
+      margin-top: 0.35rem;
+    }
+    .split-seg-passed { background: var(--emerald); }
+    .split-seg-failed { background: var(--rose); }
+    .split-seg-error { background: var(--amber); }
+    .split-seg-skipped { background: var(--slate); }
+
+    /* Chart Grids */
+    .charts-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 1rem;
+    }
+    .chart-box {
+      width: 100%;
+      min-height: 220px;
+      position: relative;
+    }
+    svg.q-svg { width: 100%; height: auto; display: block; overflow: visible; }
+    .svg-clickable { cursor: pointer; transition: opacity 0.15s; }
+    .svg-clickable:hover { opacity: 0.85; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+    }
+    th, td {
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: middle;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--surface-subtle);
+    }
+    tr:hover td { background: var(--surface-elevated); }
+    tr.selected td { background: var(--accent-soft); }
+    .link-btn {
+      background: none;
+      border: none;
+      color: var(--accent);
+      cursor: pointer;
+      padding: 0;
+      font: inherit;
+      text-align: left;
+      text-decoration: underline;
+      text-decoration-color: rgba(99, 102, 241, 0.35);
+      text-underline-offset: 2px;
+    }
+    .link-btn:hover { color: var(--cyan); }
+
+    /* Explorer Two-Column Workbench */
+    .workbench {
+      display: grid;
+      grid-template-columns: minmax(340px, 1.05fr) minmax(420px, 1.35fr);
+      gap: 1rem;
+      align-items: start;
+    }
+    @media (max-width: 1080px) {
+      .workbench { grid-template-columns: 1fr; }
+    }
+    .filter-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-bottom: 0.75rem;
+    }
+    .search-input, .select-input {
+      background: var(--surface-subtle);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.4rem 0.65rem;
+      font-size: 0.8rem;
+    }
+    .search-input { flex: 1 1 200px; }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.65rem; }
+    .filter-pill {
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 0.22rem 0.62rem;
+      font-size: 0.73rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-pill.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text-strong);
+    }
+
+    /* Tree Navigation */
+    .tree-scroll {
+      max-height: 760px;
+      overflow-y: auto;
+      padding-right: 0.2rem;
+    }
+    .tree-layer {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 0.6rem;
+      overflow: hidden;
+      background: var(--surface-subtle);
+    }
+    .tree-layer-head {
+      padding: 0.5rem 0.7rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.8rem;
+      color: var(--text-strong);
+      background: var(--surface-elevated);
+    }
+    .tree-suite-head {
+      padding: 0.38rem 0.7rem 0.38rem 1.2rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      background: var(--surface);
+      font-weight: 600;
+    }
+    .tree-event-row {
+      width: 100%;
+      border: none;
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0.48rem 0.7rem 0.48rem 1.55rem;
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 0.5rem;
+      cursor: pointer;
+      text-align: left;
+      font-size: 0.8rem;
+    }
+    .tree-event-row:hover { background: var(--surface-elevated); }
+    .tree-event-row.active {
+      background: var(--accent-soft);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .tree-event-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+
+    /* Sticky Inspector */
+    .inspector-sticky {
+      position: sticky;
+      top: 106px;
+      max-height: calc(100vh - 122px);
+      overflow-y: auto;
+    }
+    @media (max-width: 1080px) {
+      .inspector-sticky { position: static; max-height: none; }
+    }
+    .facts-grid {
+      display: grid;
+      grid-template-columns: minmax(115px, auto) 1fr;
+      gap: 0.35rem 0.8rem;
+      font-size: 0.8rem;
+      margin: 0.75rem 0;
+      padding: 0.65rem 0.75rem;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .facts-grid dt { color: var(--muted); font-weight: 600; }
+    .facts-grid dd { margin: 0; }
+    .subbox {
+      margin-top: 0.85rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--border);
+    }
+    .subbox-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      margin-bottom: 0.45rem;
+    }
+    .subbox-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+    .error-box {
+      margin-top: 0.75rem;
+      border: 1px solid rgba(244, 63, 94, 0.4);
+      background: var(--rose-soft);
+      border-radius: 10px;
+      padding: 0.75rem;
+    }
+    .error-head { font-weight: 700; color: var(--rose); font-size: 0.86rem; }
+    pre.code-block {
+      margin: 0.45rem 0 0;
+      padding: 0.65rem 0.8rem;
+      background: var(--code-bg);
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      max-height: 300px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .pills-wrap { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+    .metric-pill {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.22rem 0.5rem;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+    }
+
+    /* Evidence & HTTP Cards */
+    .evidence-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.7rem;
+      margin-bottom: 0.65rem;
+    }
+    .shot-thumb {
+      margin-top: 0.5rem;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      cursor: zoom-in;
+      background: #020617;
+      max-height: 340px;
+    }
+    .shot-thumb img {
+      display: block;
+      width: 100%;
+      max-height: 340px;
+      object-fit: contain;
+    }
+    .http-box {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.75rem;
+      margin-top: 0.5rem;
+    }
+    .http-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin-bottom: 0.55rem;
+    }
+    .method-badge {
+      padding: 0.16rem 0.48rem;
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    /* Gantt & Swimlane */
+    .gantt-row {
+      display: grid;
+      grid-template-columns: 240px 1fr 78px;
+      gap: 0.6rem;
+      align-items: center;
+      padding: 0.34rem 0.45rem;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.78rem;
+    }
+    .gantt-row:hover { background: var(--surface-elevated); }
+    .gantt-track {
+      position: relative;
+      height: 18px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .gantt-bar {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      border-radius: 3px;
+      min-width: 4px;
+    }
+    @media (max-width: 720px) {
+      .gantt-row { grid-template-columns: 140px 1fr 64px; }
+    }
+
+    /* Domain Scorecards Grid */
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 0.9rem;
+    }
+    .domain-card {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem;
+    }
+    .score-meter {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--surface-elevated);
+      overflow: hidden;
+      margin: 0.4rem 0;
+    }
+    .score-fill { height: 100%; border-radius: 999px; }
+
+    /* Flakiness Spark-Dots */
+    .spark-dots { display: inline-flex; gap: 3px; align-items: center; }
+    .spark-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+
+    /* Floating SVG Tooltip */
+    .tooltip {
+      position: fixed;
+      pointer-events: none;
+      z-index: 90;
+      background: #0f172a;
+      color: #f8fafc;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 0.45rem 0.65rem;
+      font-size: 0.75rem;
+      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+      display: none;
+      max-width: 300px;
+    }
+
+    /* Modal / Lightbox */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(2, 6, 23, 0.84);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      max-width: 94vw;
+      max-height: 92vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 25px 60px rgba(0, 0, 0, 0.6);
+    }
+    .modal-head {
+      padding: 0.75rem 1rem;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .modal-body {
+      padding: 1rem;
+      overflow: auto;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+    .modal-body img {
+      max-width: 88vw;
+      max-height: 78vh;
+      object-fit: contain;
+      border-radius: 6px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 1.25rem;
+      right: 1.25rem;
+      z-index: 110;
+      background: var(--surface-elevated);
+      border: 1px solid var(--accent);
+      color: var(--text-strong);
+      padding: 0.55rem 0.9rem;
+      border-radius: 9px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+      opacity: 0;
+      transform: translateY(8px);
+      transition: opacity 0.2s, transform 0.2s;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* Print Mode */
+    @media print {
+      .topbar, .nav-bar, .filter-strip, .pill-row, .btn, .tooltip, .toast, .modal-backdrop {
+        display: none !important;
+      }
+      body { background: #fff !important; color: #000 !important; }
+      .panel, .kpi-card { box-shadow: none !important; border: 1px solid #cbd5e1 !important; break-inside: avoid; }
+      .workbench { grid-template-columns: 1fr !important; }
+      .inspector-sticky { position: static !important; max-height: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">QM</div>
+        <div>
+          <div class="brand-title">
+            <span id="hdr-project">QAMesh Quality Report</span>
+            <span id="hdr-verdict" class="badge badge-neutral">READY</span>
+          </div>
+          <div id="hdr-sub" class="brand-sub">Standalone Hybrid Execution &amp; Evidence Report</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <select id="run-selector" class="run-select" aria-label="Select execution run"></select>
+        <button id="btn-theme" class="btn" type="button" title="Toggle Dark/Light Theme">Theme</button>
+        <button id="btn-print" class="btn" type="button" title="Print or Export PDF">Print / PDF</button>
+        <button id="btn-download-json" class="btn" type="button" title="Download Redacted Telemetry JSON">JSON</button>
+        <button id="btn-shortcuts" class="btn" type="button" title="Keyboard Shortcuts">?</button>
+      </div>
+    </div>
+    <nav class="nav-bar" aria-label="Report sections">
+      <div id="nav-tabs" class="nav-inner"></div>
+    </nav>
+  </header>
+
+  <main id="app-root" class="container"></main>
+
+  <div id="svg-tooltip" class="tooltip"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="lightbox-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span id="lightbox-title" class="strong mono small">Screenshot</span>
+        <div class="toolbar">
+          <button id="lb-prev" class="btn btn-xs" type="button">Prev</button>
+          <button id="lb-next" class="btn btn-xs" type="button">Next</button>
+          <a id="lb-download" class="btn btn-xs" download="screenshot.png">Download</a>
+          <button id="lb-close" class="btn btn-xs btn-primary" type="button">Close (Esc)</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <img id="lightbox-img" alt="Expanded evidence preview" />
+      </div>
+    </div>
+  </div>
+
+  <div id="shortcuts-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width: 480px; width: 100%;">
+      <div class="modal-head">
+        <span class="strong">Keyboard Shortcuts</span>
+        <button id="sc-close" class="btn btn-xs btn-primary" type="button">Close</button>
+      </div>
+      <div class="modal-body" style="display: block;">
+        <table>
+          <tbody>
+            <tr><td class="mono strong">/</td><td>Focus test search in Explorer</td></tr>
+            <tr><td class="mono strong">j / k</td><td>Next / previous event in filtered list</td></tr>
+            <tr><td class="mono strong">1 - 5</td><td>Switch top report tabs</td></tr>
+            <tr><td class="mono strong">t</td><td>Toggle Dark / Light theme</td></tr>
+            <tr><td class="mono strong">Esc</td><td>Close modal / lightbox</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script id="qamesh-report-payload" type="application/json">__QAMESH_REPORT_JSON__</script>
+  <script>
+    (() => {
+      "use strict";
+
+      function readPayload() {
+        const node = document.getElementById("qamesh-report-payload");
+        if (!node) return null;
+        try {
+          return JSON.parse(node.textContent || "{}");
+        } catch (err) {
+          return { _parse_error: String(err) };
+        }
+      }
+
+      const DATA = readPayload() || {};
+      const state = {
+        tab: "overview",
+        activeRunId: DATA.active_run_id || (DATA.runs && DATA.runs[0] && DATA.runs[0].run_id) || null,
+        selectedEventId: null,
+        selectedTraceId: null,
+        domainSubTab: "all",
+        filters: {
+          status: "all",
+          layer: "all",
+          engine: "all",
+          tag: "all",
+          device: "all",
+          query: "",
+          sort: "order",
+        },
+        collapsedLayers: {},
+        diffRunA: null,
+        diffRunB: null,
+        lightboxShots: [],
+        lightboxIndex: 0,
+      };
+
+      const STATUS_COLOR = {
+        passed: "#10b981",
+        failed: "#f43f5e",
+        error: "#f59e0b",
+        interrupted: "#f59e0b",
+        skipped: "#64748b",
+        warn: "#eab308",
+      };
+
+      function esc(v) {
+        return String(v ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function fmtMs(ms) {
+        if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "0 ms";
+        const n = Number(ms);
+        if (n < 1000) return `${n < 10 ? n.toFixed(2) : Math.round(n)} ms`;
+        if (n < 60000) return `${(n / 1000).toFixed(2)} s`;
+        const mins = Math.floor(n / 60000);
+        const rem = ((n % 60000) / 1000).toFixed(1);
+        return `${mins}m ${rem}s`;
+      }
+
+      function fmtPct(ratio) {
+        return `${(Number(ratio || 0) * 100).toFixed(1)}%`;
+      }
+
+      function showToast(msg) {
+        const el = document.getElementById("toast");
+        if (!el) return;
+        el.textContent = msg;
+        el.classList.add("show");
+        window.clearTimeout(el._timer);
+        el._timer = window.setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      function copyText(txt, label) {
+        const text = String(txt ?? "");
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => showToast(`Copied ${label}`)).catch(() => fallbackCopy(text, label));
+        } else {
+          fallbackCopy(text, label);
+        }
+      }
+
+      function fallbackCopy(text, label) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          showToast(`Copied ${label}`);
+        } catch {
+          showToast(`Copy failed`);
+        }
+        document.body.removeChild(ta);
+      }
+
+      function activeDetail() {
+        if (!state.activeRunId || !DATA.run_details) return null;
+        return DATA.run_details[state.activeRunId] || null;
+      }
+
+      function parseJsonExcerpt(detail, evId) {
+        const ex = detail && detail.evidence_excerpts && detail.evidence_excerpts[evId];
+        if (!ex || typeof ex.excerpt !== "string") return null;
+        try {
+          return JSON.parse(ex.excerpt);
+        } catch {
+          return null;
+        }
+      }
+
+      function extractEventHttpExchanges(detail, ev) {
+        const list = [];
+        for (const ref of ev.evidence || []) {
+          if (ref.kind !== "network") continue;
+          const parsed = parseJsonExcerpt(detail, ref.evidence_id);
+          if (!parsed) continue;
+          if (parsed.method && parsed.url) {
+            list.push({ ref, exchange: parsed });
+          } else if (Array.isArray(parsed.requests)) {
+            for (const req of parsed.requests) {
+              list.push({
+                ref,
+                exchange: {
+                  method: req.method || "GET",
+                  url: req.url || "",
+                  status_code: req.status_code ?? req.status ?? 0,
+                  request_traceparent: req.request_traceparent || null,
+                  response_traceparent: req.response_traceparent || null,
+                  request_headers: req.request_headers || {},
+                  response_headers: req.response_headers || {},
+                  response_body: req.response_body ?? null,
+                  elapsed_ms: req.elapsed_ms ?? null,
+                },
+              });
+            }
+          }
+        }
+        return list;
+      }
+
+      function buildCurl(ex) {
+        const method = String(ex.method || "GET").toUpperCase();
+        const lines = [`curl -X ${method} '${String(ex.url || "").replace(/'/g, "'\\''")}'`];
+        const hdrs = ex.request_headers || {};
+        for (const [k, v] of Object.entries(hdrs)) {
+          if (k.toLowerCase() === "host" || k.toLowerCase() === "content-length") continue;
+          lines.push(`  -H '${k}: ${String(v).replace(/'/g, "'\\''")}'`);
+        }
+        return lines.join(" \\\n");
+      }
+
+      function parseA11yPayloads(detail, ev) {
+        const out = [];
+        for (const ref of ev.evidence || []) {
+          if (ref.kind !== "accessibility_tree") continue;
+          const parsed = parseJsonExcerpt(detail, ref.evidence_id);
+          if (!parsed) continue;
+          const audits = Array.isArray(parsed.audits) ? parsed.audits : [parsed];
+          for (const a of audits) {
+            if (a && (a.violations || a.geometry || a.issues || a.scanner)) {
+              out.push({ ref, audit: a });
+            }
+          }
+        }
+        return out;
+      }
+
+      function parseK6Summary(detail, ev) {
+        if (ev.engine_name !== "k6" && ev.layer !== "performance") return null;
+        let summary = null;
+        let ts = null;
+        for (const ref of ev.evidence || []) {
+          const parsed = parseJsonExcerpt(detail, ref.evidence_id);
+          if (!parsed) continue;
+          if (ref.path.includes("summary-export")) summary = parsed;
+          if (ref.path.includes("timeseries-summary")) ts = parsed;
+        }
+        return { summary, ts };
+      }
+
+      function parseEvalRecords(detail, ev) {
+        if (ev.engine_name !== "evals" && ev.layer !== "ai_eval") return [];
+        const recs = [];
+        for (const ref of ev.evidence || []) {
+          if (ref.kind !== "report") continue;
+          const parsed = parseJsonExcerpt(detail, ref.evidence_id);
+          if (parsed && parsed.case_name && parsed.framework) {
+            recs.push(parsed);
+          }
+        }
+        return recs;
+      }
+
+      function parseExploreData(detail, ev) {
+        if (ev.engine_name !== "explore" && ev.layer !== "exploratory") return null;
+        let trace = null;
+        let draftCode = null;
+        for (const ref of ev.evidence || []) {
+          if (ref.kind === "report" && ref.path.includes("exploration-trace")) {
+            trace = parseJsonExcerpt(detail, ref.evidence_id);
+          } else if (ref.kind === "artifact") {
+            const ex = detail.evidence_excerpts && detail.evidence_excerpts[ref.evidence_id];
+            if (ex && ex.excerpt) draftCode = { path: ref.path, content: ex.excerpt };
+          }
+        }
+        const proposals = Array.isArray(ev.metadata && ev.metadata.healing_proposals)
+          ? ev.metadata.healing_proposals
+          : [];
+        return { trace, draftCode, proposals };
+      }
+
+      function getFilteredEvents(detail) {
+        if (!detail) return [];
+        const q = state.filters.query.trim().toLowerCase();
+        const filtered = (detail.events || []).filter((ev) => {
+          if (state.filters.status !== "all" && ev.status !== state.filters.status) return false;
+          if (state.filters.layer !== "all" && ev.layer !== state.filters.layer) return false;
+          if (state.filters.engine !== "all" && ev.engine_name !== state.filters.engine) return false;
+          if (state.filters.tag !== "all" && !(ev.tags || []).includes(state.filters.tag)) return false;
+          if (state.filters.device !== "all") {
+            const prof = String((ev.device_info && (ev.device_info.profile_name || ev.device_info.browser)) || "");
+            if (prof !== state.filters.device) return false;
+          }
+          if (q) {
+            const blob = [
+              ev.test_case,
+              ev.suite_name,
+              ev.engine_name,
+              ev.layer,
+              ev.error_fingerprint || "",
+              ev.error && ev.error.message || "",
+              (ev.metadata && ev.metadata.traceparent) || "",
+              (ev.metadata && ev.metadata.url) || "",
+              ...(ev.tags || []),
+            ].join(" ").toLowerCase();
+            if (!blob.includes(q)) return false;
+          }
+          return true;
+        });
+
+        const sort = state.filters.sort;
+        if (sort === "slowest") {
+          filtered.sort((a, b) => Number(b.duration_ms || 0) - Number(a.duration_ms || 0));
+        } else if (sort === "failures") {
+          const rank = { failed: 0, error: 1, warn: 2, skipped: 3, passed: 4 };
+          filtered.sort((a, b) => (rank[a.status] ?? 5) - (rank[b.status] ?? 5));
+        } else if (sort === "name") {
+          filtered.sort((a, b) => a.test_case.localeCompare(b.test_case));
+        }
+        return filtered;
+      }
+
+      /* SVG Chart Builders */
+      function buildDonutSvg(events) {
+        const counts = { passed: 0, failed: 0, error: 0, skipped: 0, warn: 0 };
+        for (const ev of events) {
+          counts[ev.status] = (counts[ev.status] || 0) + 1;
+        }
+        const total = events.length || 1;
+        const passRate = ((counts.passed / total) * 100).toFixed(1);
+        const cx = 92;
+        const cy = 92;
+        const r = 68;
+        const circ = 2 * Math.PI * r;
+        let offset = 0;
+        const segments = Object.entries(counts).filter(([, c]) => c > 0);
+        const arcs = segments.map(([st, c]) => {
+          const frac = c / total;
+          const len = frac * circ;
+          const dash = `${len.toFixed(2)} ${(circ - len).toFixed(2)}`;
+          const rot = (offset / total) * 360 - 90;
+          offset += c;
+          const pct = (frac * 100).toFixed(1);
+          return `<circle class="svg-clickable" data-filter-status="${st}" data-tip="${esc(st.toUpperCase())}: ${c} (${pct}%)"
+            cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${STATUS_COLOR[st] || "#6366f1"}"
+            stroke-width="18" stroke-dasharray="${dash}" transform="rotate(${rot.toFixed(2)} ${cx} ${cy})" />`;
+        });
+        const legend = Object.entries(counts).map(([st, c]) => {
+          const pct = events.length ? ((c / events.length) * 100).toFixed(0) : "0";
+          return `<button class="btn btn-xs" data-jump-status="${st}">
+            <span style="width:9px;height:9px;border-radius:99px;background:${STATUS_COLOR[st]}"></span>
+            <span>${esc(st)}</span>
+            <span class="mono strong">${c}</span>
+            <span class="muted">(${pct}%)</span>
+          </button>`;
+        }).join("");
+
+        return `<div style="display:flex;flex-wrap:wrap;align-items:center;gap:1.25rem;">
+          <svg class="q-svg" style="width:184px;height:184px;flex-shrink:0;" viewBox="0 0 184 184">
+            <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--surface-elevated)" stroke-width="18" />
+            ${arcs.join("")}
+            <text x="${cx}" y="${cy - 4}" text-anchor="middle" fill="var(--text-strong)" font-size="22" font-weight="800">${events.length ? passRate + "%" : "0%"}</text>
+            <text x="${cx}" y="${cy + 16}" text-anchor="middle" fill="var(--muted)" font-size="11" font-weight="600">PASS RATE</text>
+          </svg>
+          <div style="display:flex;flex-direction:column;gap:0.45rem;flex:1;min-width:160px;">
+            <div class="small muted">Click any status below to filter Explorer</div>
+            <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">${legend}</div>
+          </div>
+        </div>`;
+      }
+
+      function buildRunHistorySvg(trends) {
+        const runs = [...(trends.recent_runs || [])].reverse();
+        if (!runs.length) return '<p class="muted small">No historical run series recorded.</p>';
+        const W = 540;
+        const H = 200;
+        const padL = 36;
+        const padR = 36;
+        const padT = 18;
+        const padB = 34;
+        const plotW = W - padL - padR;
+        const plotH = H - padT - padB;
+        const maxEv = Math.max(1, ...runs.map((r) => r.total_events || 1));
+        const slot = plotW / runs.length;
+        const barW = Math.min(34, Math.max(12, slot * 0.58));
+
+        const bars = runs.map((r, i) => {
+          const x = padL + i * slot + (slot - barW) / 2;
+          const pH = (r.passed_events / maxEv) * plotH;
+          const fH = (r.failed_events / maxEv) * plotH;
+          const eH = (r.error_events / maxEv) * plotH;
+          const pY = padT + plotH - pH;
+          const fY = pY - fH;
+          const eY = fY - eH;
+          const pct = (r.pass_rate * 100).toFixed(1);
+          const tip = `Run ${r.run_id}: ${pct}% pass (${r.passed_events}p/${r.failed_events}f/${r.error_events}e)`;
+          const activeMark = r.run_id === state.activeRunId
+            ? `<rect x="${x - 2}" y="${padT}" width="${barW + 4}" height="${plotH}" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="3 2" rx="3" />`
+            : "";
+          return `<g class="svg-clickable" data-select-run="${esc(r.run_id)}" data-tip="${esc(tip)}">
+            ${activeMark}
+            <rect x="${x}" y="${pY}" width="${barW}" height="${pH}" fill="${STATUS_COLOR.passed}" rx="2" />
+            <rect x="${x}" y="${fY}" width="${barW}" height="${fH}" fill="${STATUS_COLOR.failed}" />
+            <rect x="${x}" y="${eY}" width="${barW}" height="${eH}" fill="${STATUS_COLOR.error}" />
+            <text x="${x + barW / 2}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="9" font-family="monospace">${esc(r.run_id.slice(0, 6))}</text>
+          </g>`;
+        }).join("");
+
+        const pts = runs.map((r, i) => {
+          const x = padL + i * slot + slot / 2;
+          const y = padT + plotH - r.pass_rate * plotH;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(" ");
+
+        const dots = runs.map((r, i) => {
+          const x = padL + i * slot + slot / 2;
+          const y = padT + plotH - r.pass_rate * plotH;
+          return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="var(--cyan)" stroke="var(--surface)" stroke-width="1.5" />`;
+        }).join("");
+
+        return `<svg class="q-svg" viewBox="0 0 ${W} ${H}">
+          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--border-strong)" />
+          <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3" />
+          <text x="4" y="${padT + 8}" fill="var(--muted)" font-size="9">${maxEv}</text>
+          <text x="4" y="${padT + plotH}" fill="var(--muted)" font-size="9">0</text>
+          <text x="${W - 4}" y="${padT + 8}" text-anchor="end" fill="var(--cyan)" font-size="9">100%</text>
+          ${bars}
+          <polyline fill="none" stroke="var(--cyan)" stroke-width="2" points="${pts}" />
+          ${dots}
+        </svg>`;
+      }
+
+      function buildLayerBarsHtml(layers) {
+        if (!layers.length) return '<p class="muted small">No layer metrics available.</p>';
+        return layers.map((ls) => {
+          const tot = Math.max(1, ls.total);
+          const pPct = (ls.passed / tot) * 100;
+          const fPct = (ls.failed / tot) * 100;
+          const ePct = (ls.error / tot) * 100;
+          const sPct = Math.max(0, 100 - pPct - fPct - ePct);
+          return `<div class="svg-clickable" data-jump-layer="${esc(ls.layer)}" style="margin-bottom:0.65rem;">
+            <div style="display:flex;justify-content:space-between;font-size:0.78rem;margin-bottom:0.2rem;">
+              <span class="strong">${esc(ls.layer.toUpperCase())} <span class="muted mono xs">(${ls.total} tests)</span></span>
+              <span class="mono xs"><span class="emerald">${ls.passed}p</span> / <span class="rose">${ls.failed}f</span> / <span class="amber">${ls.error}e</span> · ${fmtMs(ls.duration_ms)}</span>
+            </div>
+            <div class="split-bar" style="height:9px;">
+              <div class="split-seg-passed" style="width:${pPct.toFixed(1)}%"></div>
+              <div class="split-seg-failed" style="width:${fPct.toFixed(1)}%"></div>
+              <div class="split-seg-error" style="width:${ePct.toFixed(1)}%"></div>
+              <div class="split-seg-skipped" style="width:${sPct.toFixed(1)}%"></div>
+            </div>
+          </div>`;
+        }).join("");
+      }
+
+      function buildSlowestTestsHtml(events) {
+        const sorted = [...events].sort((a, b) => Number(b.duration_ms || 0) - Number(a.duration_ms || 0)).slice(0, 8);
+        if (!sorted.length) return '<p class="muted small">No timed events.</p>';
+        const maxMs = Math.max(1, ...sorted.map((e) => Number(e.duration_ms || 0)));
+        return sorted.map((ev) => {
+          const ms = Number(ev.duration_ms || 0);
+          const w = Math.max(2, (ms / maxMs) * 100);
+          return `<div class="gantt-row" data-open-event="${esc(ev.event_id)}">
+            <div class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(ev.test_case)}">${esc(ev.test_case)}</div>
+            <div class="gantt-track"><div class="gantt-bar" style="left:0;width:${w.toFixed(1)}%;background:${STATUS_COLOR[ev.status] || "#6366f1"};"></div></div>
+            <div class="mono xs" style="text-align:right;">${fmtMs(ms)}</div>
+          </div>`;
+        }).join("");
+      }
+
+      function buildBottleneckStats(events) {
+        const durs = events.map((e) => Number(e.duration_ms || 0)).sort((a, b) => a - b);
+        if (!durs.length) return { avg: 0, p95: 0, max: 0 };
+        const sum = durs.reduce((acc, v) => acc + v, 0);
+        const p95Idx = Math.min(durs.length - 1, Math.floor(durs.length * 0.95));
+        return { avg: sum / durs.length, p95: durs[p95Idx], max: durs[durs.length - 1] };
+      }
+
+      /* Render Overview */
+      function renderOverview(detail) {
+        const trends = DATA.trends || {};
+        const flakiness = DATA.flakiness || {};
+        const events = detail ? (detail.events || []) : [];
+        const report = detail ? detail.report : null;
+        const run = report ? report.run : null;
+        const layers = report ? (report.layers || []) : [];
+        const clusters = report ? (report.failure_clusters || []) : [];
+        const durStats = buildBottleneckStats(events);
+
+        const totalEv = run ? run.total_events : 0;
+        const pW = totalEv ? (run.passed_events / totalEv) * 100 : 0;
+        const fW = totalEv ? (run.failed_events / totalEv) * 100 : 0;
+        const eW = totalEv ? (run.error_events / totalEv) * 100 : 0;
+        const sW = Math.max(0, 100 - pW - fW - eW);
+
+        const nonStable = (flakiness.insights || []).filter((i) => i.classification !== "stable");
+        const allFlakeRows = (nonStable.length ? nonStable : (flakiness.insights || [])).slice(0, 15);
+
+        return `<div class="stack">
+          <section class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Active Run Verdict</div>
+              <div class="kpi-value ${run && run.status === "passed" ? "emerald" : run && run.status === "failed" ? "rose" : ""}">${run ? esc(run.status.toUpperCase()) : "N/A"}</div>
+              <div class="kpi-sub mono">${run ? esc(run.run_id) : "No runs"} · ${run ? fmtMs(run.duration_ms) : "0 ms"}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Events Outcome</div>
+              <div class="kpi-value">${run ? run.passed_events : 0}<span class="muted" style="font-size:1rem;"> / ${totalEv}</span></div>
+              <div class="kpi-sub">${run ? run.failed_events : 0} failed · ${run ? run.error_events : 0} error · ${run ? run.skipped_events : 0} skipped</div>
+              <div class="split-bar">
+                <div class="split-seg-passed" style="width:${pW.toFixed(1)}%"></div>
+                <div class="split-seg-failed" style="width:${fW.toFixed(1)}%"></div>
+                <div class="split-seg-error" style="width:${eW.toFixed(1)}%"></div>
+                <div class="split-seg-skipped" style="width:${sW.toFixed(1)}%"></div>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">History Pass Rate</div>
+              <div class="kpi-value emerald">${fmtPct(trends.overall_pass_rate)}</div>
+              <div class="kpi-sub">${trends.total_runs || 0} stored run(s) · avg ${fmtMs(trends.average_duration_ms)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Latency P95 / Max</div>
+              <div class="kpi-value cyan">${fmtMs(durStats.p95)}</div>
+              <div class="kpi-sub">avg ${fmtMs(durStats.avg)} · peak ${fmtMs(durStats.max)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Quality Layers</div>
+              <div class="kpi-value">${layers.length}</div>
+              <div class="kpi-sub">${layers.map((l) => l.layer).join(", ") || "none"}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Clusters &amp; Stability</div>
+              <div class="kpi-value ${clusters.length ? "rose" : "emerald"}">${clusters.length}</div>
+              <div class="kpi-sub">${flakiness.flaky_tests || 0} flaky · ${report ? report.evidence_count : 0} evidence refs</div>
+            </div>
+          </section>
+
+          <section class="charts-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Execution Breakdown</h3>
+                <span class="muted small">Interactive status filter</span>
+              </div>
+              ${buildDonutSvg(events)}
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Historical Run Trend</h3>
+                <span class="muted small">Click bar to inspect run</span>
+              </div>
+              <div class="chart-box">${buildRunHistorySvg(trends)}</div>
+            </div>
+          </section>
+
+          <section class="charts-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Layer Reliability &amp; Latency</h3>
+                <span class="muted small">Click layer to filter Explorer</span>
+              </div>
+              ${buildLayerBarsHtml(layers)}
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h3>Slowest Tests (Latency Bottlenecks)</h3>
+                <span class="muted small">Click row to inspect</span>
+              </div>
+              ${buildSlowestTestsHtml(events)}
+            </div>
+          </section>
+
+          ${clusters.length ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Failure Clusters (Grouped by Fingerprint)</h3>
+              <span class="muted small">${clusters.length} unique root cause(s)</span>
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Fingerprint</th><th>Error Type</th><th>Message</th><th>Count</th><th>Layers / Engines</th><th>Cases</th></tr></thead>
+              <tbody>${clusters.map((cl) => `<tr>
+                <td><button class="link-btn mono" data-jump-query="${esc(cl.fingerprint)}">${esc(cl.fingerprint)}</button></td>
+                <td class="mono amber">${esc(cl.error_type)}</td>
+                <td>${esc(cl.message)}</td>
+                <td class="mono strong">${cl.count}</td>
+                <td class="mono xs">${esc(cl.layers.join(", "))} / ${esc(cl.engines.join(", "))}</td>
+                <td class="mono xs">${esc(cl.test_cases.join(", "))}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          ${allFlakeRows.length ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Stability &amp; Transition History</h3>
+              <span class="muted small">${flakiness.runs_analyzed || 1} run(s) analyzed</span>
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Key</th><th>State</th><th>Flake Rate</th><th>Flips</th><th>Recent Sequence</th><th>Pass / Total</th></tr></thead>
+              <tbody>${allFlakeRows.map((ins) => {
+                const hist = Array.isArray(ins.history) ? ins.history : [ins.last_status];
+                const dots = hist.map((st) => `<span class="spark-dot" title="${esc(st)}" style="background:${STATUS_COLOR[st] || "#64748b"}"></span>`).join("");
+                const badgeCls = ins.classification === "stable" ? "badge-passed" : ins.classification === "flaky" ? "badge-error" : "badge-failed";
+                return `<tr>
+                  <td><button class="link-btn mono" data-jump-query="${esc(ins.test_case)}">${esc(ins.test_key)}</button></td>
+                  <td><span class="badge ${badgeCls}">${esc(ins.classification)}</span></td>
+                  <td class="mono">${(Number(ins.flake_rate || 0) * 100).toFixed(0)}%</td>
+                  <td class="mono">${ins.transitions}</td>
+                  <td><div class="spark-dots">${dots}</div></td>
+                  <td class="mono">${ins.passed_count}/${ins.total_executions}</td>
+                </tr>`;
+              }).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+        </div>`;
+      }
+
+      /* Render Right Event Inspector */
+      function renderHttpExchangeCard(item) {
+        const ex = item.exchange;
+        const st = Number(ex.status_code || 0);
+        const stClass = st >= 200 && st < 300 ? "badge-passed" : st >= 400 ? "badge-failed" : "badge-neutral";
+        const curlCmd = buildCurl(ex);
+        const reqHdrStr = JSON.stringify(ex.request_headers || {}, null, 2);
+        const respHdrStr = JSON.stringify(ex.response_headers || {}, null, 2);
+        const bodyStr = typeof ex.response_body === "string"
+          ? ex.response_body
+          : ex.response_body !== null && ex.response_body !== undefined
+            ? JSON.stringify(ex.response_body, null, 2)
+            : "(empty body)";
+        return `<div class="http-box">
+          <div class="http-bar">
+            <span class="method-badge">${esc(ex.method || "GET")}</span>
+            <span class="badge ${stClass}">HTTP ${st || "?"}</span>
+            ${ex.elapsed_ms != null ? `<span class="mono xs muted">${fmtMs(ex.elapsed_ms)}</span>` : ""}
+            <span class="mono small wrap-break" style="flex:1;">${esc(ex.url)}</span>
+            <button class="btn btn-xs" data-copy="${esc(curlCmd)}" data-copy-label="cURL">Copy cURL</button>
+          </div>
+          ${(ex.request_traceparent || ex.response_traceparent) ? `<div class="pills-wrap" style="margin-bottom:0.45rem;">
+            ${ex.request_traceparent ? `<span class="metric-pill xs">req traceparent: ${esc(ex.request_traceparent)}</span>` : ""}
+            ${ex.response_traceparent ? `<span class="metric-pill xs emerald">echoed traceparent: ${esc(ex.response_traceparent)}</span>` : ""}
+          </div>` : ""}
+          <details>
+            <summary class="small strong" style="cursor:pointer;">Headers &amp; Response Body</summary>
+            <div class="small muted" style="margin-top:0.4rem;">Request Headers</div>
+            <pre class="code-block">${esc(reqHdrStr)}</pre>
+            <div class="small muted" style="margin-top:0.4rem;">Response Headers</div>
+            <pre class="code-block">${esc(respHdrStr)}</pre>
+            <div class="small muted" style="margin-top:0.4rem;">Response Body</div>
+            <pre class="code-block">${esc(bodyStr)}</pre>
+          </details>
+        </div>`;
+      }
+
+      function renderInspector(detail, ev) {
+        if (!detail || !ev) {
+          return `<aside class="panel inspector-sticky">
+            <h3>Event &amp; Evidence Inspector</h3>
+            <p class="muted">Select any event on the left to inspect logs, HTTP requests/responses, screenshots, accessibility audits, metrics, and trace correlation.</p>
+          </aside>`;
+        }
+
+        const tp = (ev.metadata && ev.metadata.traceparent) || `00-${ev.trace_id}-${ev.span_id}-01`;
+        const echoed = Array.isArray(ev.metadata && ev.metadata.correlated_traceparents)
+          ? ev.metadata.correlated_traceparents
+          : [];
+        const httpItems = extractEventHttpExchanges(detail, ev);
+        const a11yItems = parseA11yPayloads(detail, ev);
+        const evalRecs = parseEvalRecords(detail, ev);
+        const exploreData = parseExploreData(detail, ev);
+        const k6Data = parseK6Summary(detail, ev);
+        const metricsEntries = Object.entries(ev.metrics || {});
+
+        const evidenceCards = (ev.evidence || []).map((ref) => {
+          const mediaUrl = detail.evidence_urls && detail.evidence_urls[ref.evidence_id];
+          const excerptObj = detail.evidence_excerpts && detail.evidence_excerpts[ref.evidence_id];
+          const excerptText = excerptObj && excerptObj.excerpt;
+          const isImg = ref.kind === "screenshot" || String(ref.media_type || "").startsWith("image/");
+          return `<div class="evidence-card">
+            <div class="subbox-header">
+              <div class="pills-wrap">
+                <span class="badge badge-neutral">${esc(ref.kind)}</span>
+                ${ref.sha256 ? `<span class="mono xs muted" title="${esc(ref.sha256)}">sha256:${esc(ref.sha256.slice(0, 12))}</span>` : ""}
+              </div>
+              <div class="pills-wrap">
+                ${excerptText ? `<button class="btn btn-xs" data-copy="${esc(excerptText)}" data-copy-label="artifact content">Copy</button>` : ""}
+                ${mediaUrl ? `<a class="btn btn-xs" href="${esc(mediaUrl)}" download="${esc((ref.path || "artifact").split(/[\\/]/).pop())}">Download</a>` : ""}
+              </div>
+            </div>
+            <div class="mono xs muted wrap-break">${esc(ref.path)}</div>
+            ${isImg && mediaUrl ? `<div class="shot-thumb" data-open-shot="${esc(mediaUrl)}" data-shot-title="${esc(ev.test_case + " · " + ref.kind)}">
+              <img src="${esc(mediaUrl)}" alt="${esc(ref.description || ref.path)}" loading="lazy" />
+            </div>` : isImg ? `<p class="xs muted" style="margin:0.4rem 0 0;">Image stored on disk (not inline-embedded): ${esc(ref.path)}</p>` : ""}
+            ${excerptText ? `<pre class="code-block">${esc(excerptText)}</pre>` : ""}
+            ${ref.kind === "trace" ? `<div class="xs muted" style="margin-top:0.35rem;">Open interactive trace locally: <code>npx playwright show-trace ${esc(ref.path)}</code></div>` : ""}
+          </div>`;
+        }).join("");
+
+        return `<aside class="panel inspector-sticky">
+          <div class="subbox-header">
+            <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+              <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+              <span class="strong" style="font-size:1rem;">${esc(ev.test_case)}</span>
+            </div>
+            <span class="mono strong cyan">${fmtMs(ev.duration_ms)}</span>
+          </div>
+          <div class="pills-wrap">
+            <span class="badge badge-accent">${esc(ev.layer)}</span>
+            <span class="badge badge-neutral">${esc(ev.engine_name)}</span>
+            <span class="badge badge-neutral">${esc(ev.suite_name)}</span>
+            ${(ev.tags || []).map((t) => `<span class="badge badge-neutral">#${esc(t)}</span>`).join("")}
+          </div>
+
+          <dl class="facts-grid">
+            <dt>Traceparent</dt>
+            <dd class="mono wrap-break">${esc(tp)} <button class="btn btn-xs" data-copy="${esc(tp)}" data-copy-label="traceparent">Copy</button></dd>
+            ${ev.parent_span_id ? `<dt>Parent Span</dt><dd class="mono">${esc(ev.parent_span_id)}</dd>` : ""}
+            <dt>Timestamps</dt>
+            <dd class="mono xs">${esc(ev.started_at)} → ${esc(ev.ended_at)}</dd>
+            ${Object.keys(ev.device_info || {}).length ? `<dt>Device Profile</dt><dd class="mono xs wrap-break">${esc(JSON.stringify(ev.device_info))}</dd>` : ""}
+            ${ev.error_fingerprint ? `<dt>Fingerprint</dt><dd class="mono rose">${esc(ev.error_fingerprint)} <button class="btn btn-xs" data-copy="${esc(ev.error_fingerprint)}" data-copy-label="fingerprint">Copy</button></dd>` : ""}
+          </dl>
+
+          ${echoed.length ? `<div class="subbox">
+            <div class="subbox-title">Backend Echoed Traceparents (${echoed.length})</div>
+            <div class="pills-wrap" style="margin-top:0.35rem;">${echoed.map((e) => `<span class="metric-pill emerald xs">${esc(e)}</span>`).join("")}</div>
+          </div>` : ""}
+
+          ${ev.error ? `<div class="error-box">
+            <div class="error-head">${esc(ev.error.error_type)}: ${esc(ev.error.message)}</div>
+            ${ev.error.stack_trace ? `<details open><summary class="xs muted" style="cursor:pointer;margin-top:0.35rem;">Stack Trace</summary><pre class="code-block">${esc(ev.error.stack_trace)}</pre></details>` : ""}
+            ${Object.keys(ev.error.details || {}).length ? `<pre class="code-block">${esc(JSON.stringify(ev.error.details, null, 2))}</pre>` : ""}
+          </div>` : ""}
+
+          ${httpItems.length ? `<div class="subbox">
+            <div class="subbox-title">HTTP Exchanges (${httpItems.length})</div>
+            ${httpItems.map(renderHttpExchangeCard).join("")}
+          </div>` : ""}
+
+          ${a11yItems.length ? `<div class="subbox">
+            <div class="subbox-title">Accessibility &amp; Geometry Summary</div>
+            ${a11yItems.map((it) => renderA11yMini(it.audit)).join("")}
+          </div>` : ""}
+
+          ${k6Data && (ev.metadata && Array.isArray(ev.metadata.sla_violations) && ev.metadata.sla_violations.length) ? `<div class="subbox">
+            <div class="subbox-title">Performance SLA Violations</div>
+            ${ev.metadata.sla_violations.map((v) => `<div class="error-box"><div class="error-head">${esc(v.metric)}: ${esc(v.message)}</div></div>`).join("")}
+          </div>` : ""}
+
+          ${evalRecs.length ? `<div class="subbox">
+            <div class="subbox-title">AI Evaluation Scorecard</div>
+            ${evalRecs.map(renderEvalCard).join("")}
+          </div>` : ""}
+
+          ${exploreData && exploreData.proposals.length ? `<div class="subbox">
+            <div class="subbox-title">Non-Silent Healing Proposals (${exploreData.proposals.length})</div>
+            ${exploreData.proposals.map(renderHealingCard).join("")}
+          </div>` : ""}
+
+          ${metricsEntries.length ? `<div class="subbox">
+            <div class="subbox-header"><span class="subbox-title">Metrics (${metricsEntries.length})</span></div>
+            <div class="pills-wrap">${metricsEntries.slice(0, 32).map(([k, v]) => `<span class="metric-pill"><strong>${esc(k)}</strong>: ${esc(v)}</span>`).join("")}</div>
+          </div>` : ""}
+
+          <div class="subbox">
+            <div class="subbox-header"><span class="subbox-title">Artifacts &amp; Evidence (${(ev.evidence || []).length})</span></div>
+            ${(ev.evidence || []).length ? evidenceCards : '<p class="muted small">No artifacts attached to this event.</p>'}
+          </div>
+        </aside>`;
+      }
+
+      function renderA11yMini(audit) {
+        const viols = audit.violations || [];
+        const geom = (audit.geometry && audit.geometry.issues) || audit.issues || [];
+        return `<div class="domain-card" style="margin-top:0.45rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="strong small">${esc(audit.scanner || "accessibility")}</span>
+            <span class="mono xs"><span class="rose">${viols.length} violations</span> · <span class="amber">${geom.length} geometry</span></span>
+          </div>
+          ${viols.map((v) => `<div style="margin-top:0.4rem;padding-top:0.35rem;border-top:1px solid var(--border);">
+            <span class="badge ${v.impact === "critical" || v.impact === "serious" ? "badge-failed" : "badge-warn"}">${esc(v.impact || "issue")}</span>
+            <span class="mono small strong">${esc(v.id)}</span> — <span class="small">${esc(v.help || v.description || "")}</span>
+            ${Array.isArray(v.nodes) && v.nodes.length ? `<div class="xs mono muted" style="margin-top:0.2rem;">Targets (${v.nodes.length}): ${esc(v.nodes.slice(0, 5).map((n) => (n.target || []).join(" ")).filter(Boolean).join(", "))}</div>` : ""}
+          </div>`).join("")}
+          ${geom.map((g) => `<div style="margin-top:0.35rem;" class="xs amber mono">geometry[${esc(g.check || "issue")}]: ${esc(g.message || g.element || JSON.stringify(g))}</div>`).join("")}
+        </div>`;
+      }
+
+      function renderEvalCard(rec) {
+        const pct = Math.min(100, Math.max(0, Number(rec.overall_score || 0) * 100));
+        const fill = rec.passed ? STATUS_COLOR.passed : STATUS_COLOR.failed;
+        return `<div class="domain-card" style="margin-top:0.45rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="strong">${esc(rec.case_name)} <span class="badge badge-neutral">${esc(rec.framework)}</span></span>
+            <span class="badge ${rec.passed ? "badge-passed" : "badge-failed"}">${(Number(rec.overall_score || 0) * 100).toFixed(1)}%</span>
+          </div>
+          <div class="score-meter"><div class="score-fill" style="width:${pct.toFixed(1)}%;background:${fill};"></div></div>
+          <div class="pills-wrap">${(rec.metrics || []).map((m) => `<span class="metric-pill ${m.passed ? "emerald" : "rose"}">${esc(m.metric_name)}: ${Number(m.score).toFixed(2)}</span>`).join("")}</div>
+          ${rec.prompt ? `<div class="xs muted" style="margin-top:0.4rem;"><strong>Prompt:</strong> ${esc(rec.prompt)}</div>` : ""}
+          ${rec.actual_output ? `<div class="xs" style="margin-top:0.2rem;"><strong>Actual:</strong> ${esc(rec.actual_output)}</div>` : ""}
+          ${rec.expected_output ? `<div class="xs emerald" style="margin-top:0.2rem;"><strong>Expected:</strong> ${esc(rec.expected_output)}</div>` : ""}
+        </div>`;
+      }
+
+      function renderHealingCard(p) {
+        const conf = Math.round(Number(p.confidence || 0) * 100);
+        return `<div class="domain-card" style="margin-top:0.45rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="strong small">${esc(p.target_test || "Selector Repair Proposal")}</span>
+            <span class="badge badge-warn">${conf}% confidence · ${esc(p.status || "pending_approval")}</span>
+          </div>
+          <div class="xs muted" style="margin-top:0.25rem;">${esc(p.rationale || "")}</div>
+          <div class="mono xs" style="margin-top:0.4rem;">
+            <div class="rose">- ${esc(p.original_selector)}</div>
+            <div class="emerald">+ ${esc(p.proposed_selector)}</div>
+          </div>
+          ${p.patch_diff ? `<pre class="code-block">${esc(p.patch_diff)}</pre>` : ""}
+        </div>`;
+      }
+
+      /* Render Suites & Explorer Workbench */
+      function renderExplorer(detail) {
+        const allEvents = detail ? (detail.events || []) : [];
+        const layers = [...new Set(allEvents.map((e) => e.layer))];
+        const engines = [...new Set(allEvents.map((e) => e.engine_name))];
+        const tags = [...new Set(allEvents.flatMap((e) => e.tags || []))].sort();
+        const devices = [...new Set(allEvents.map((e) => String((e.device_info && (e.device_info.profile_name || e.device_info.browser)) || "")).filter(Boolean))].sort();
+
+        const filtered = getFilteredEvents(detail);
+        if (!state.selectedEventId || !filtered.some((e) => e.event_id === state.selectedEventId)) {
+          const priority = filtered.find((e) => e.status === "failed" || e.status === "error") || filtered[0];
+          state.selectedEventId = priority ? priority.event_id : null;
+        }
+        const selected = allEvents.find((e) => e.event_id === state.selectedEventId) || null;
+
+        // Group filtered events by Layer -> Suite
+        const byLayer = new Map();
+        for (const ev of filtered) {
+          if (!byLayer.has(ev.layer)) byLayer.set(ev.layer, new Map());
+          const suiteMap = byLayer.get(ev.layer);
+          const suiteKey = `${ev.engine_name} · ${ev.suite_name}`;
+          if (!suiteMap.has(suiteKey)) suiteMap.set(suiteKey, []);
+          suiteMap.get(suiteKey).push(ev);
+        }
+
+        const treeHtml = filtered.length === 0
+          ? '<p class="muted" style="padding:1rem;">No tests match the active filters.</p>'
+          : [...byLayer.entries()].map(([layer, suiteMap]) => {
+              const layerEvents = [...suiteMap.values()].flat();
+              const passedCnt = layerEvents.filter((e) => e.status === "passed").length;
+              const failCnt = layerEvents.filter((e) => e.status === "failed" || e.status === "error").length;
+              const collapsed = Boolean(state.collapsedLayers[layer]);
+              const suitesHtml = collapsed ? "" : [...suiteMap.entries()].map(([sName, evs]) => `
+                <div class="tree-suite-head">
+                  <span>${esc(sName)}</span>
+                  <span class="mono">${evs.length}</span>
+                </div>
+                ${evs.map((ev) => `<button class="tree-event-row ${ev.event_id === state.selectedEventId ? "active" : ""}" data-select-event="${esc(ev.event_id)}">
+                  <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+                  <span class="tree-event-name" title="${esc(ev.test_case)}">${esc(ev.test_case)}</span>
+                  <span class="mono xs muted">${fmtMs(ev.duration_ms)}</span>
+                </button>`).join("")}
+              `).join("");
+              return `<div class="tree-layer">
+                <div class="tree-layer-head" data-toggle-layer="${esc(layer)}">
+                  <span>${collapsed ? "▸" : "▾"} ${esc(layer.toUpperCase())}</span>
+                  <span class="mono xs"><span class="emerald">${passedCnt}p</span> / <span class="${failCnt ? "rose" : "muted"}">${failCnt}f</span></span>
+                </div>
+                ${suitesHtml}
+              </div>`;
+            }).join("");
+
+        const statusCounts = { all: allEvents.length };
+        for (const ev of allEvents) statusCounts[ev.status] = (statusCounts[ev.status] || 0) + 1;
+
+        return `<div class="workbench">
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Execution Tree (${filtered.length}/${allEvents.length})</h3>
+              <button id="btn-reset-filters" class="btn btn-xs" type="button">Reset Filters</button>
+            </div>
+            <div class="filter-strip">
+              <input id="exp-search" class="search-input" type="text" placeholder="Search test, error, URL, traceparent (/)..." value="${esc(state.filters.query)}" />
+              <select id="exp-sort" class="select-input" aria-label="Sort events">
+                <option value="order" ${state.filters.sort === "order" ? "selected" : ""}>Execution Order</option>
+                <option value="failures" ${state.filters.sort === "failures" ? "selected" : ""}>Failures First</option>
+                <option value="slowest" ${state.filters.sort === "slowest" ? "selected" : ""}>Slowest First</option>
+                <option value="name" ${state.filters.sort === "name" ? "selected" : ""}>Alphabetical</option>
+              </select>
+            </div>
+            <div class="pill-row">
+              ${["all", "passed", "failed", "error", "skipped", "warn"].filter((s) => s === "all" || statusCounts[s]).map((s) => `
+                <button class="filter-pill ${state.filters.status === s ? "active" : ""}" data-status-pill="${s}">
+                  ${esc(s.toUpperCase())} (${statusCounts[s] || 0})
+                </button>`).join("")}
+            </div>
+            <div class="filter-strip">
+              <select id="exp-layer" class="select-input" aria-label="Filter layer">
+                <option value="all">All Layers</option>
+                ${layers.map((l) => `<option value="${esc(l)}" ${state.filters.layer === l ? "selected" : ""}>${esc(l)}</option>`).join("")}
+              </select>
+              <select id="exp-engine" class="select-input" aria-label="Filter engine">
+                <option value="all">All Engines</option>
+                ${engines.map((e) => `<option value="${esc(e)}" ${state.filters.engine === e ? "selected" : ""}>${esc(e)}</option>`).join("")}
+              </select>
+              ${devices.length ? `<select id="exp-device" class="select-input" aria-label="Filter device">
+                <option value="all">All Devices</option>
+                ${devices.map((d) => `<option value="${esc(d)}" ${state.filters.device === d ? "selected" : ""}>${esc(d)}</option>`).join("")}
+              </select>` : ""}
+              ${tags.length ? `<select id="exp-tag" class="select-input" aria-label="Filter tag">
+                <option value="all">All Tags</option>
+                ${tags.map((t) => `<option value="${esc(t)}" ${state.filters.tag === t ? "selected" : ""}>#${esc(t)}</option>`).join("")}
+              </select>` : ""}
+            </div>
+            <div class="tree-scroll">${treeHtml}</div>
+          </section>
+          ${renderInspector(detail, selected)}
+        </div>`;
+      }
+
+      /* Render Cross-Layer Gantt & Trace Swimlane */
+      function renderTimelineAndTraces(detail) {
+        if (!detail) return '<div class="panel"><p class="muted">No run selected.</p></div>';
+        const events = detail.events || [];
+        const starts = events.map((e) => Date.parse(e.started_at)).filter((n) => !Number.isNaN(n));
+        const ends = events.map((e) => Date.parse(e.ended_at)).filter((n) => !Number.isNaN(n));
+        const tMin = starts.length ? Math.min(...starts) : 0;
+        const tMax = ends.length ? Math.max(...ends) : tMin + 1;
+        const spanTotal = Math.max(1, tMax - tMin);
+
+        const ganttHtml = events.map((ev) => {
+          const s = Date.parse(ev.started_at);
+          const e = Date.parse(ev.ended_at);
+          let leftPct = 0;
+          let widthPct = 4;
+          if (!Number.isNaN(s) && !Number.isNaN(e) && spanTotal > 0) {
+            leftPct = Math.max(0, Math.min(96, ((s - tMin) / spanTotal) * 100));
+            widthPct = Math.max(1.5, ((Math.max(e - s, Number(ev.duration_ms || 1))) / spanTotal) * 100);
+          }
+          return `<div class="gantt-row" data-open-event="${esc(ev.event_id)}">
+            <div style="display:flex;align-items:center;gap:0.4rem;overflow:hidden;">
+              <span class="badge badge-${esc(ev.status)}">${esc(ev.layer)}</span>
+              <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(ev.test_case)}">${esc(ev.test_case)}</span>
+            </div>
+            <div class="gantt-track" title="${esc(ev.test_case)}: ${fmtMs(ev.duration_ms)}">
+              <div class="gantt-bar" style="left:${leftPct.toFixed(2)}%;width:${Math.min(100 - leftPct, widthPct).toFixed(2)}%;background:${STATUS_COLOR[ev.status] || "#6366f1"};"></div>
+            </div>
+            <div class="mono xs" style="text-align:right;">${fmtMs(ev.duration_ms)}</div>
+          </div>`;
+        }).join("");
+
+        const traceIds = Object.keys(DATA.traces || {});
+        if (!state.selectedTraceId || !(state.selectedTraceId in (DATA.traces || {}))) {
+          state.selectedTraceId = (detail.report && detail.report.run && detail.report.run.trace_id) || traceIds[0] || null;
+        }
+        const traceObj = state.selectedTraceId ? DATA.traces[state.selectedTraceId] : null;
+        const spans = traceObj && traceObj.trace_report ? (traceObj.trace_report.spans || []) : [];
+        const layersPresent = traceObj && traceObj.correlated ? (traceObj.correlated.layers_present || []) : [];
+
+        return `<div class="stack">
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Chronological Execution Timeline (${events.length} spans · total wall ${fmtMs(spanTotal)})</h3>
+              <span class="muted small">Click any span bar to inspect in Explorer</span>
+            </div>
+            ${ganttHtml || '<p class="muted small">No spans recorded.</p>'}
+          </section>
+
+          <section class="panel">
+            <div class="panel-header">
+              <h3>W3C Cross-Layer Trace Correlation Swimlane</h3>
+              <select id="trace-selector" class="run-select">
+                ${traceIds.map((tid) => `<option value="${esc(tid)}" ${tid === state.selectedTraceId ? "selected" : ""}>trace:${esc(tid)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="pills-wrap" style="margin-bottom:0.75rem;">
+              <span class="small muted">Correlated Layers:</span>
+              ${layersPresent.map((l) => `<span class="badge badge-accent">${esc(String(l).toUpperCase())}</span>`).join(" <span class='muted'>→</span> ")}
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Layer</th><th>Engine</th><th>Test Case</th><th>Status</th><th>Emitted traceparent</th><th>Server Echo Verification</th><th>Duration</th></tr></thead>
+              <tbody>${spans.map((sp) => `<tr>
+                <td><span class="badge badge-neutral">${esc(sp.layer)}</span></td>
+                <td class="mono xs">${esc(sp.engine_name)}</td>
+                <td><button class="link-btn mono" data-open-event="${esc(sp.event_id)}" data-open-run="${esc(sp.run_id)}">${esc(sp.test_case)}</button></td>
+                <td><span class="badge badge-${esc(sp.status)}">${esc(sp.status)}</span></td>
+                <td class="mono xs wrap-break">${esc(sp.traceparent)}</td>
+                <td class="mono xs">${(sp.correlated_traceparents || []).length ? `<span class="emerald">MATCH (${sp.correlated_traceparents.length})</span>` : '<span class="muted">-</span>'}</td>
+                <td class="mono xs">${fmtMs(sp.duration_ms)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>
+        </div>`;
+      }
+
+      /* Render Domain Insights */
+      function renderDomainInsights(detail) {
+        if (!detail) return '<div class="panel"><p class="muted">No run selected.</p></div>';
+        const events = detail.events || [];
+
+        const allHttp = events.flatMap((ev) => extractEventHttpExchanges(detail, ev).map((item) => ({ ev, ...item })));
+        const allA11y = events.flatMap((ev) => parseA11yPayloads(detail, ev).map((item) => ({ ev, ...item })));
+        const allK6 = events.map((ev) => ({ ev, data: parseK6Summary(detail, ev) })).filter((x) => x.data);
+        const allEvals = events.flatMap((ev) => parseEvalRecords(detail, ev).map((rec) => ({ ev, rec })));
+        const allExplore = events.map((ev) => ({ ev, data: parseExploreData(detail, ev) })).filter((x) => x.data);
+
+        // Device matrix grouping
+        const deviceMap = new Map();
+        for (const ev of events) {
+          const di = ev.device_info || {};
+          const devName = String(di.profile_name || di.browser || "");
+          if (!devName) continue;
+          if (!deviceMap.has(devName)) {
+            deviceMap.set(devName, { name: devName, info: di, events: [], shots: [] });
+          }
+          const grp = deviceMap.get(devName);
+          grp.events.push(ev);
+          for (const ref of ev.evidence || []) {
+            const url = detail.evidence_urls && detail.evidence_urls[ref.evidence_id];
+            if ((ref.kind === "screenshot" || String(ref.media_type).startsWith("image/")) && url) {
+              grp.shots.push({ url, label: ev.test_case });
+            }
+          }
+        }
+        const devices = [...deviceMap.values()];
+
+        const tabs = [
+          ["all", `All Domains`],
+          ["http", `HTTP Exchanges (${allHttp.length})`],
+          ["devices", `Devices (${devices.length})`],
+          ["a11y", `Accessibility (${allA11y.length})`],
+          ["perf", `Performance (${allK6.length})`],
+          ["evals", `AI Evals (${allEvals.length})`],
+          ["explore", `Exploration (${allExplore.length})`],
+        ];
+
+        const show = (k) => state.domainSubTab === "all" || state.domainSubTab === k;
+        const sections = [];
+
+        if (show("http") && allHttp.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>HTTP &amp; API Network Inspector (${allHttp.length} calls)</h3></div>
+            ${allHttp.slice(0, 40).map((it) => `<div style="margin-bottom:0.75rem;">
+              <div class="xs muted mono">Test: <button class="link-btn" data-open-event="${esc(it.ev.event_id)}">${esc(it.ev.test_case)}</button> (${esc(it.ev.layer)})</div>
+              ${renderHttpExchangeCard(it)}
+            </div>`).join("")}
+          </section>`);
+        }
+
+        if (show("devices") && devices.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>Cross-Device &amp; Viewport Matrix (${devices.length} profiles)</h3></div>
+            <div class="cards-grid">${devices.map((d) => {
+              const p = d.events.filter((e) => e.status === "passed").length;
+              const f = d.events.filter((e) => e.status === "failed" || e.status === "error").length;
+              return `<div class="domain-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span class="strong">${esc(d.name)}</span>
+                  <span class="badge ${f ? "badge-failed" : "badge-passed"}">${p}p / ${f}f</span>
+                </div>
+                <div class="mono xs muted" style="margin:0.3rem 0;">
+                  ${esc(d.info.platform || "web")} · ${d.info.viewport_width || "?"}×${d.info.viewport_height || "?"}
+                  ${d.info.is_mobile ? " · mobile" : ""}${d.info.rtl ? " · RTL" : ""}
+                </div>
+                ${d.shots[0] ? `<div class="shot-thumb" data-open-shot="${esc(d.shots[0].url)}" data-shot-title="${esc(d.name + " · " + d.shots[0].label)}">
+                  <img src="${esc(d.shots[0].url)}" alt="${esc(d.name)}" style="max-height:180px;" />
+                </div>` : ""}
+              </div>`;
+            }).join("")}</div>
+          </section>`);
+        }
+
+        if (show("a11y") && allA11y.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>Accessibility WCAG &amp; DOM Geometry Audits (${allA11y.length})</h3></div>
+            <div class="cards-grid">${allA11y.map((it) => `<div>
+              <div class="xs muted mono" style="margin-bottom:0.25rem;"><button class="link-btn" data-open-event="${esc(it.ev.event_id)}">${esc(it.ev.test_case)}</button></div>
+              ${renderA11yMini(it.audit)}
+            </div>`).join("")}</div>
+          </section>`);
+        }
+
+        if (show("perf") && allK6.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>Performance Load Profiles &amp; SLA Gates</h3></div>
+            <div class="cards-grid">${allK6.map(({ ev, data }) => {
+              const m = ev.metrics || {};
+              const p95 = m.http_req_duration_p95 ?? m["http_req_duration{expected_response:true}_p95"] ?? 0;
+              const p90 = m.http_req_duration_p90 ?? 0;
+              const avg = m.http_req_duration_avg ?? 0;
+              const rps = m.http_reqs_rate ?? 0;
+              const errRate = m.http_req_failed_rate ?? m.http_req_failed_value ?? 0;
+              const checks = m.checks_rate ?? m.checks_value ?? 1;
+              const viols = (ev.metadata && ev.metadata.sla_violations) || [];
+              return `<div class="domain-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <button class="link-btn strong" data-open-event="${esc(ev.event_id)}">${esc(ev.test_case)}</button>
+                  <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+                </div>
+                <div class="pills-wrap" style="margin-top:0.55rem;">
+                  <span class="metric-pill">avg: ${fmtMs(avg)}</span>
+                  <span class="metric-pill">p90: ${fmtMs(p90)}</span>
+                  <span class="metric-pill cyan">p95: ${fmtMs(p95)}</span>
+                  <span class="metric-pill">RPS: ${Number(rps).toFixed(1)}/s</span>
+                  <span class="metric-pill">err: ${(Number(errRate) * 100).toFixed(2)}%</span>
+                  <span class="metric-pill">checks: ${(Number(checks) * 100).toFixed(1)}%</span>
+                </div>
+                ${data.ts && data.ts.point_count ? `<div class="xs muted mono" style="margin-top:0.45rem;">Time-series samples: ${data.ts.point_count}</div>` : ""}
+                ${viols.length ? viols.map((v) => `<div class="xs rose" style="margin-top:0.35rem;">SLA Gate Failed: ${esc(v.message)}</div>`).join("") : '<div class="xs emerald" style="margin-top:0.4rem;">All SLA gates passed</div>'}
+              </div>`;
+            }).join("")}</div>
+          </section>`);
+        }
+
+        if (show("evals") && allEvals.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>AI / LLM Evaluation Scorecards (${allEvals.length})</h3></div>
+            <div class="cards-grid">${allEvals.map(({ ev, rec }) => `<div>
+              <div class="xs muted mono" style="margin-bottom:0.25rem;"><button class="link-btn" data-open-event="${esc(ev.event_id)}">${esc(ev.test_case)}</button></div>
+              ${renderEvalCard(rec)}
+            </div>`).join("")}</div>
+          </section>`);
+        }
+
+        if (show("explore") && allExplore.length) {
+          sections.push(`<section class="panel">
+            <div class="panel-header"><h3>Autonomous Exploration &amp; Self-Healing Proposals</h3></div>
+            <div class="cards-grid">${allExplore.map(({ ev, data }) => `<div class="domain-card">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <button class="link-btn strong" data-open-event="${esc(ev.event_id)}">${esc(ev.test_case)}</button>
+                <span class="badge badge-${esc(ev.status)}">${esc(ev.status)}</span>
+              </div>
+              ${data.trace ? `<div class="xs muted mono" style="margin-top:0.35rem;">Visited: ${esc((data.trace.visited_urls || []).join(", "))} (${(data.trace.steps || []).length} steps, ${data.trace.visual_issue_count || 0} visual issues)</div>` : ""}
+              ${data.proposals.map(renderHealingCard).join("")}
+              ${data.draftCode ? `<details style="margin-top:0.5rem;"><summary class="xs strong" style="cursor:pointer;">Compiled Draft Test (${esc(data.draftCode.path.split(/[\\/]/).pop())})</summary><pre class="code-block">${esc(data.draftCode.content)}</pre></details>` : ""}
+            </div>`).join("")}</div>
+          </section>`);
+        }
+
+        return `<div class="stack">
+          <div class="pill-row">
+            ${tabs.map(([k, lbl]) => `<button class="filter-pill ${state.domainSubTab === k ? "active" : ""}" data-domain-tab="${k}">${esc(lbl)}</button>`).join("")}
+          </div>
+          ${sections.length ? sections.join("") : '<div class="panel"><p class="muted">No specialized domain artifacts in the selected category for this run.</p></div>'}
+        </div>`;
+      }
+
+      /* Render Run Comparison Diff */
+      function renderRunDiff() {
+        const runs = DATA.runs || [];
+        if (runs.length < 2) {
+          return `<div class="panel">
+            <h3>Run-to-Run Regression Diff</h3>
+            <p class="muted">At least 2 stored runs are required to compare regressions, fixes, and latency deltas.</p>
+          </div>`;
+        }
+        if (!state.diffRunA || !(state.diffRunA in (DATA.run_details || {}))) {
+          state.diffRunA = runs[1].run_id;
+        }
+        if (!state.diffRunB || !(state.diffRunB in (DATA.run_details || {}))) {
+          state.diffRunB = runs[0].run_id;
+        }
+
+        const detA = DATA.run_details[state.diffRunA];
+        const detB = DATA.run_details[state.diffRunB];
+        const mapA = new Map();
+        const mapB = new Map();
+        for (const ev of (detA && detA.events) || []) mapA.set(`${ev.engine_name}::${ev.suite_name}::${ev.test_case}`, ev);
+        for (const ev of (detB && detB.events) || []) mapB.set(`${ev.engine_name}::${ev.suite_name}::${ev.test_case}`, ev);
+
+        const regressions = [];
+        const fixes = [];
+        const deltas = [];
+        const added = [];
+        const removed = [];
+
+        for (const [k, evB] of mapB.entries()) {
+          const evA = mapA.get(k);
+          if (!evA) {
+            added.push(evB);
+            continue;
+          }
+          const badA = evA.status === "failed" || evA.status === "error";
+          const badB = evB.status === "failed" || evB.status === "error";
+          if (!badA && badB) regressions.push({ evA, evB });
+          else if (badA && !badB) fixes.push({ evA, evB });
+
+          const dA = Number(evA.duration_ms || 0);
+          const dB = Number(evB.duration_ms || 0);
+          const diffMs = dB - dA;
+          deltas.push({ key: k, evA, evB, dA, dB, diffMs });
+        }
+        for (const [k, evA] of mapA.entries()) {
+          if (!mapB.has(k)) removed.push(evA);
+        }
+        deltas.sort((x, y) => Math.abs(y.diffMs) - Math.abs(x.diffMs));
+
+        return `<div class="stack">
+          <section class="panel">
+            <div class="panel-header">
+              <h3>Compare Baseline (Run A) vs Target (Run B)</h3>
+              <div class="toolbar">
+                <span class="xs muted">Baseline A:</span>
+                <select id="diff-run-a" class="run-select">${runs.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === state.diffRunA ? "selected" : ""}>${esc(r.run_id)} (${esc(r.status)})</option>`).join("")}</select>
+                <span class="xs muted">Target B:</span>
+                <select id="diff-run-b" class="run-select">${runs.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === state.diffRunB ? "selected" : ""}>${esc(r.run_id)} (${esc(r.status)})</option>`).join("")}</select>
+              </div>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi-card"><div class="kpi-label">New Regressions</div><div class="kpi-value ${regressions.length ? "rose" : "emerald"}">${regressions.length}</div><div class="kpi-sub">Pass → Fail/Error</div></div>
+              <div class="kpi-card"><div class="kpi-label">Fixes Verified</div><div class="kpi-value emerald">${fixes.length}</div><div class="kpi-sub">Fail/Error → Pass</div></div>
+              <div class="kpi-card"><div class="kpi-label">Added Tests</div><div class="kpi-value">${added.length}</div><div class="kpi-sub">Only in Run B</div></div>
+              <div class="kpi-card"><div class="kpi-label">Removed Tests</div><div class="kpi-value">${removed.length}</div><div class="kpi-sub">Only in Run A</div></div>
+            </div>
+          </section>
+
+          ${regressions.length ? `<section class="panel">
+            <div class="panel-header"><h3 class="rose">Regressions (${regressions.length})</h3></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Case</th><th>Baseline A</th><th>Target B</th><th>Target Error</th></tr></thead>
+              <tbody>${regressions.map(({ evA, evB }) => `<tr>
+                <td class="mono">${esc(evB.test_case)}</td>
+                <td><span class="badge badge-${esc(evA.status)}">${esc(evA.status)}</span></td>
+                <td><span class="badge badge-${esc(evB.status)}">${esc(evB.status)}</span></td>
+                <td class="rose small">${esc((evB.error && evB.error.message) || "-")}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          ${fixes.length ? `<section class="panel">
+            <div class="panel-header"><h3 class="emerald">Fixed Tests (${fixes.length})</h3></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Case</th><th>Baseline A</th><th>Target B</th></tr></thead>
+              <tbody>${fixes.map(({ evA, evB }) => `<tr>
+                <td class="mono">${esc(evB.test_case)}</td>
+                <td><span class="badge badge-${esc(evA.status)}">${esc(evA.status)}</span></td>
+                <td><span class="badge badge-${esc(evB.status)}">${esc(evB.status)}</span></td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          <section class="panel">
+            <div class="panel-header"><h3>Duration Deltas (Top Variance)</h3></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Key</th><th>Status A → B</th><th>Duration A</th><th>Duration B</th><th>Delta</th></tr></thead>
+              <tbody>${deltas.slice(0, 25).map((d) => {
+                const sign = d.diffMs > 0 ? "+" : "";
+                const cls = d.diffMs > 200 ? "amber" : d.diffMs < -200 ? "emerald" : "muted";
+                return `<tr>
+                  <td class="mono xs">${esc(d.key)}</td>
+                  <td><span class="badge badge-${esc(d.evA.status)}">${esc(d.evA.status)}</span> → <span class="badge badge-${esc(d.evB.status)}">${esc(d.evB.status)}</span></td>
+                  <td class="mono xs">${fmtMs(d.dA)}</td>
+                  <td class="mono xs">${fmtMs(d.dB)}</td>
+                  <td class="mono xs ${cls}">${sign}${fmtMs(d.diffMs)}</td>
+                </tr>`;
+              }).join("")}</tbody>
+            </table></div>
+          </section>
+        </div>`;
+      }
+
+      /* Main Render & Event Wiring */
+      function collectShots(detail) {
+        const shots = [];
+        if (!detail) return shots;
+        for (const ev of detail.events || []) {
+          for (const ref of ev.evidence || []) {
+            const url = detail.evidence_urls && detail.evidence_urls[ref.evidence_id];
+            if ((ref.kind === "screenshot" || String(ref.media_type).startsWith("image/")) && url) {
+              shots.push({ url, title: `${ev.test_case} · ${ref.kind}` });
+            }
+          }
+        }
+        return shots;
+      }
+
+      function render() {
+        const detail = activeDetail();
+        const run = detail && detail.report ? detail.report.run : null;
+        state.lightboxShots = collectShots(detail);
+
+        const hdrProj = document.getElementById("hdr-project");
+        const hdrVerdict = document.getElementById("hdr-verdict");
+        const hdrSub = document.getElementById("hdr-sub");
+        if (hdrProj) hdrProj.textContent = `${DATA.project_name || "QAMesh"} Quality Report`;
+        if (hdrVerdict) {
+          const st = run ? run.status : "ready";
+          hdrVerdict.textContent = String(st).toUpperCase();
+          hdrVerdict.className = `badge badge-${run ? run.status : "neutral"}`;
+        }
+        if (hdrSub) {
+          const gen = DATA.generated_at ? new Date(DATA.generated_at).toLocaleString() : "";
+          hdrSub.textContent = `${DATA.environment || "local"} · qamesh v${DATA.qamesh_version || "0.7.0"}${gen ? " · generated " + gen : ""}`;
+        }
+
+        const runSel = document.getElementById("run-selector");
+        if (runSel) {
+          const runs = DATA.runs || [];
+          runSel.innerHTML = runs.length
+            ? runs.map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === state.activeRunId ? "selected" : ""}>${esc(r.run_id)} · ${esc(r.status.toUpperCase())} (${r.passed_events}/${r.total_events})</option>`).join("")
+            : '<option value="">No runs</option>';
+        }
+
+        const evCount = detail ? (detail.events || []).length : 0;
+        const traceCount = Object.keys(DATA.traces || {}).length;
+        const runsCount = (DATA.runs || []).length;
+        const tabs = [
+          ["overview", "Overview", null],
+          ["explorer", "Suites & Explorer", evCount],
+          ["timeline", "Trace & Timeline", traceCount],
+          ["domains", "Domain Insights", null],
+          ["diff", "Run Comparison", runsCount],
+        ];
+        const nav = document.getElementById("nav-tabs");
+        if (nav) {
+          nav.innerHTML = tabs.map(([id, label, cnt]) => `
+            <button class="nav-tab ${state.tab === id ? "active" : ""}" data-tab="${id}">
+              <span>${esc(label)}</span>
+              ${cnt !== null ? `<span class="count-chip">${cnt}</span>` : ""}
+            </button>`).join("");
+        }
+
+        const root = document.getElementById("app-root");
+        if (!root) return;
+        if (DATA._parse_error) {
+          root.innerHTML = `<div class="panel"><h3 class="rose">Report Data Parse Error</h3><pre class="code-block">${esc(DATA._parse_error)}</pre></div>`;
+          return;
+        }
+
+        if (state.tab === "overview") root.innerHTML = renderOverview(detail);
+        else if (state.tab === "explorer") root.innerHTML = renderExplorer(detail);
+        else if (state.tab === "timeline") root.innerHTML = renderTimelineAndTraces(detail);
+        else if (state.tab === "domains") root.innerHTML = renderDomainInsights(detail);
+        else if (state.tab === "diff") root.innerHTML = renderRunDiff();
+
+        bindDynamicHandlers();
+      }
+
+      function openLightbox(url, title) {
+        const idx = state.lightboxShots.findIndex((s) => s.url === url);
+        state.lightboxIndex = idx >= 0 ? idx : 0;
+        const modal = document.getElementById("lightbox-modal");
+        const img = document.getElementById("lightbox-img");
+        const ttl = document.getElementById("lightbox-title");
+        const dl = document.getElementById("lb-download");
+        if (img) img.src = url;
+        if (ttl) ttl.textContent = title || "Screenshot Preview";
+        if (dl) dl.href = url;
+        if (modal) modal.classList.add("open");
+      }
+
+      function stepLightbox(delta) {
+        if (!state.lightboxShots.length) return;
+        state.lightboxIndex = (state.lightboxIndex + delta + state.lightboxShots.length) % state.lightboxShots.length;
+        const item = state.lightboxShots[state.lightboxIndex];
+        openLightbox(item.url, item.title);
+      }
+
+      function bindDynamicHandlers() {
+        const root = document.getElementById("app-root");
+        const nav = document.getElementById("nav-tabs");
+        if (!root) return;
+
+        if (nav) {
+          nav.querySelectorAll("[data-tab]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              state.tab = btn.getAttribute("data-tab") || "overview";
+              render();
+            });
+          });
+        }
+
+        root.querySelectorAll("[data-select-run]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.activeRunId = el.getAttribute("data-select-run");
+            state.selectedEventId = null;
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-filter-status], [data-jump-status]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const st = el.getAttribute("data-filter-status") || el.getAttribute("data-jump-status") || "all";
+            state.filters.status = st;
+            state.tab = "explorer";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-jump-layer]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.filters.layer = el.getAttribute("data-jump-layer") || "all";
+            state.tab = "explorer";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-jump-query]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.filters.query = el.getAttribute("data-jump-query") || "";
+            state.filters.status = "all";
+            state.tab = "explorer";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-open-event]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const rid = el.getAttribute("data-open-run");
+            if (rid) state.activeRunId = rid;
+            state.selectedEventId = el.getAttribute("data-open-event");
+            state.tab = "explorer";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-select-event]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.selectedEventId = el.getAttribute("data-select-event");
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-toggle-layer]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const layer = el.getAttribute("data-toggle-layer");
+            if (layer) state.collapsedLayers[layer] = !state.collapsedLayers[layer];
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-status-pill]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.filters.status = el.getAttribute("data-status-pill") || "all";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-domain-tab]").forEach((el) => {
+          el.addEventListener("click", () => {
+            state.domainSubTab = el.getAttribute("data-domain-tab") || "all";
+            render();
+          });
+        });
+
+        root.querySelectorAll("[data-copy]").forEach((el) => {
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            copyText(el.getAttribute("data-copy") || "", el.getAttribute("data-copy-label") || "text");
+          });
+        });
+
+        root.querySelectorAll("[data-open-shot]").forEach((el) => {
+          el.addEventListener("click", () => {
+            openLightbox(el.getAttribute("data-open-shot"), el.getAttribute("data-shot-title"));
+          });
+        });
+
+        const searchEl = document.getElementById("exp-search");
+        if (searchEl) {
+          searchEl.addEventListener("input", () => {
+            const pos = searchEl.selectionStart;
+            state.filters.query = searchEl.value;
+            render();
+            const again = document.getElementById("exp-search");
+            if (again) {
+              again.focus();
+              if (pos !== null) again.setSelectionRange(pos, pos);
+            }
+          });
+        }
+
+        const bindSel = (id, key) => {
+          const el = document.getElementById(id);
+          if (!el) return;
+          el.addEventListener("change", () => {
+            state.filters[key] = el.value;
+            render();
+          });
+        };
+        bindSel("exp-sort", "sort");
+        bindSel("exp-layer", "layer");
+        bindSel("exp-engine", "engine");
+        bindSel("exp-device", "device");
+        bindSel("exp-tag", "tag");
+
+        const resetBtn = document.getElementById("btn-reset-filters");
+        if (resetBtn) {
+          resetBtn.addEventListener("click", () => {
+            state.filters = { status: "all", layer: "all", engine: "all", tag: "all", device: "all", query: "", sort: "order" };
+            render();
+          });
+        }
+
+        const traceSel = document.getElementById("trace-selector");
+        if (traceSel) {
+          traceSel.addEventListener("change", () => {
+            state.selectedTraceId = traceSel.value;
+            render();
+          });
+        }
+
+        const diffA = document.getElementById("diff-run-a");
+        const diffB = document.getElementById("diff-run-b");
+        if (diffA) diffA.addEventListener("change", () => { state.diffRunA = diffA.value; render(); });
+        if (diffB) diffB.addEventListener("change", () => { state.diffRunB = diffB.value; render(); });
+
+        // SVG hover tooltip
+        const tip = document.getElementById("svg-tooltip");
+        root.querySelectorAll("[data-tip]").forEach((el) => {
+          el.addEventListener("mousemove", (e) => {
+            if (!tip) return;
+            tip.textContent = el.getAttribute("data-tip") || "";
+            tip.style.display = "block";
+            tip.style.left = `${e.clientX + 12}px`;
+            tip.style.top = `${e.clientY + 12}px`;
+          });
+          el.addEventListener("mouseleave", () => { if (tip) tip.style.display = "none"; });
+        });
+      }
+
+      // Global Topbar & Modal Handlers
+      function toggleTheme() {
+        const html = document.documentElement;
+        const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        html.setAttribute("data-theme", next);
+        try { window.localStorage.setItem("qamesh-report-theme", next); } catch {}
+      }
+
+      try {
+        const savedTheme = window.localStorage.getItem("qamesh-report-theme");
+        if (savedTheme === "light" || savedTheme === "dark") {
+          document.documentElement.setAttribute("data-theme", savedTheme);
+        }
+      } catch {}
+
+      document.getElementById("run-selector")?.addEventListener("change", (e) => {
+        state.activeRunId = e.target.value;
+        state.selectedEventId = null;
+        render();
+      });
+      document.getElementById("btn-theme")?.addEventListener("click", toggleTheme);
+      document.getElementById("btn-print")?.addEventListener("click", () => window.print());
+      document.getElementById("btn-download-json")?.addEventListener("click", () => {
+        const blob = new Blob([JSON.stringify(DATA, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `qamesh-${state.activeRunId || "report"}.json`;
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      document.getElementById("btn-shortcuts")?.addEventListener("click", () => {
+        document.getElementById("shortcuts-modal")?.classList.add("open");
+      });
+      document.getElementById("sc-close")?.addEventListener("click", () => {
+        document.getElementById("shortcuts-modal")?.classList.remove("open");
+      });
+      document.getElementById("lb-close")?.addEventListener("click", () => {
+        document.getElementById("lightbox-modal")?.classList.remove("open");
+      });
+      document.getElementById("lb-prev")?.addEventListener("click", () => stepLightbox(-1));
+      document.getElementById("lb-next")?.addEventListener("click", () => stepLightbox(1));
+
+      document.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName || "").toLowerCase();
+        if (e.key === "Escape") {
+          document.getElementById("lightbox-modal")?.classList.remove("open");
+          document.getElementById("shortcuts-modal")?.classList.remove("open");
+          return;
+        }
+        if (tag === "input" || tag === "select" || tag === "textarea") return;
+        if (e.key === "/") {
+          e.preventDefault();
+          state.tab = "explorer";
+          render();
+          document.getElementById("exp-search")?.focus();
+        } else if (e.key === "t") {
+          toggleTheme();
+        } else if (e.key === "?") {
+          document.getElementById("shortcuts-modal")?.classList.add("open");
+        } else if (e.key >= "1" && e.key <= "5") {
+          const map = ["overview", "explorer", "timeline", "domains", "diff"];
+          state.tab = map[Number(e.key) - 1];
+          render();
+        } else if ((e.key === "j" || e.key === "k") && state.tab === "explorer") {
+          const list = getFilteredEvents(activeDetail());
+          if (!list.length) return;
+          const idx = list.findIndex((ev) => ev.event_id === state.selectedEventId);
+          const next = e.key === "j" ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+          state.selectedEventId = list[next].event_id;
+          render();
+        }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

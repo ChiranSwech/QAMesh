@@ -1,0 +1,173 @@
+version: "1"
+project_name: "storefront-qa-demo"
+environment: "local"
+
+storage:
+  sqlite_path: ".qamesh/storefront.db"
+
+execution:
+  artifacts_dir: ".qamesh/artifacts"
+  default_timeout_seconds: 120.0
+
+mcp:
+  permission_profile: "execute"
+  host: "127.0.0.1"
+  port: 8765
+
+engines:
+  api:
+    enabled: true
+    options:
+      mode: "httpx"
+      base_url: "http://127.0.0.1:8090"
+      requests:
+        - name: "storefront_health"
+          method: "GET"
+          url: "/api/health"
+          expected_status: 200
+          expected_json_contains:
+            status: "ok"
+        - name: "list_products"
+          method: "GET"
+          url: "/api/products"
+          expected_status: 200
+        - name: "create_discounted_order"
+          method: "POST"
+          url: "/api/orders"
+          json:
+            item_id: "sku-router-1"
+            qty: 1
+            coupon: "SAVE20"
+          expected_status: 201
+          expected_json_paths:
+            status: "confirmed"
+            discount: 29.8
+            total: 119.2
+          extract:
+            order_id: "order_id"
+        - name: "fetch_created_order"
+          method: "GET"
+          url: "/api/orders/{order_id}"
+          expected_status: 200
+          expected_json_paths:
+            order_id: "{order_id}"
+            status: "confirmed"
+
+  playwright:
+    enabled: true
+    options:
+      mode: "native"
+      browser: "chromium"
+      headless: true
+      base_url: "http://127.0.0.1:8090"
+      capture_screenshot: "always"
+      capture_trace: "always"
+      scenarios:
+        - name: "storefront_promo_order_flow"
+          audit_accessibility: true
+          actions:
+            - action: "goto"
+              url: "/"
+            - action: "assert_title_contains"
+              text: "QAMesh Storefront Demo"
+            - action: "assert_text"
+              selector: "#catalog-status"
+              text: "Mesh Router Pro"
+            - action: "fill"
+              selector: "#coupon-input"
+              value: "SAVE20"
+            - action: "click"
+              selector: "#add-cart-btn"
+            - action: "assert_text"
+              selector: "#cart-status"
+              text: "confirmed ($119.2)"
+            - action: "assert_no_console_errors"
+
+  accessibility:
+    enabled: true
+    options:
+      mode: "playwright_axe"
+      base_url: "http://127.0.0.1:8090"
+      device_profiles:
+        - name: "desktop_1280"
+          viewport_width: 1280
+          viewport_height: 720
+        - name: "mobile_390"
+          viewport_width: 390
+          viewport_height: 844
+          is_mobile: true
+          has_touch: true
+          min_touch_target_px: 24
+      targets:
+        - name: "storefront_home"
+          url: "/"
+          wait_for_selector: "#add-cart-btn"
+        - name: "storefront_details"
+          url: "/details"
+        - name: "storefront_checkout"
+          url: "/checkout"
+
+  k6:
+    enabled: true
+    options:
+      base_url: "http://127.0.0.1:8090"
+      capture_timeseries: true
+      profiles:
+        - name: "catalog_smoke_load"
+          script_path: "k6/smoke.js"
+          vus: 2
+          duration: "1s"
+          thresholds:
+            - metric: "http_req_duration_p95"
+              op: "lte"
+              target: 500.0
+            - metric: "http_req_failed_rate"
+              op: "lte"
+              target: 0.05
+
+  evals:
+    enabled: true
+    options:
+      mode: "deterministic"
+      pass_threshold: 0.7
+      cases:
+        - name: "warranty_faq_accuracy"
+          framework: "deterministic"
+          prompt: "What warranty and return policy does Mesh Router Pro include?"
+          actual_output: "Mesh Router Pro includes a 3-year hardware warranty and 30-day return window."
+          expected_output: "Mesh Router Pro includes a 3-year hardware warranty and 30-day return window."
+          retrieval_context:
+            - "All Mesh Router Pro orders include a 3-year hardware warranty and 30-day return window."
+          min_score: 0.85
+        - name: "promo_code_accuracy"
+          framework: "deterministic"
+          prompt: "Which promo code gives 20% off checkout?"
+          actual_output: "Use promo code SAVE20 at checkout for 20% off."
+          expected_output: "Use promo code SAVE20 at checkout for 20% off."
+          retrieval_context:
+            - "Use promo code SAVE20 at checkout for 20% off."
+          min_score: 0.85
+
+  explore:
+    enabled: true
+    options:
+      mode: "web_explore"
+      base_url: "http://127.0.0.1:8090"
+      start_urls: ["/"]
+      max_workers: 2
+      compile_draft: true
+      draft_format: "pytest"
+      fail_on_visual_issues: true
+      personas:
+        - name: "desktop_buyer"
+          viewport_width: 1280
+          viewport_height: 720
+          max_steps: 3
+          seed_inputs:
+            coupon-input: "SAVE20"
+        - name: "mobile_visitor"
+          viewport_width: 390
+          viewport_height: 844
+          is_mobile: true
+          has_touch: true
+          max_steps: 2

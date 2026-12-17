@@ -15,12 +15,13 @@ from qamesh.core.plugins import PluginRegistry
 from qamesh.core.reporting import (
     analyze_flakiness,
     build_run_report,
+    build_standalone_html_from_store,
     build_trace_report,
     compute_quality_trends,
     correlate_trace_evidence,
     inspect_failure_event,
 )
-from qamesh.core.reporting.reports import _read_evidence_excerpt
+from qamesh.core.reporting.reports import read_evidence_excerpt
 from qamesh.core.storage import RunStore
 
 
@@ -110,7 +111,7 @@ def build_run_detail_payload(
 
     for ev in events:
         for ref in ev.evidence:
-            excerpt = _read_evidence_excerpt(ref, max_bytes=32768)
+            excerpt = read_evidence_excerpt(ref, max_bytes=32768)
             excerpts[ref.evidence_id] = excerpt.model_dump(mode="json")
             if evidence_url_map and ref.evidence_id in evidence_url_map:
                 urls[ref.evidence_id] = evidence_url_map[ref.evidence_id]
@@ -191,17 +192,6 @@ def render_fallback_html(title: str, heading: str, body_html: str) -> str:
         "</body>\n"
         "</html>\n"
     )
-
-
-def _write_fallback_static_html(output_dir: Path, manifest: dict[str, Any]) -> None:
-    project = str(manifest.get("project_name", "qamesh"))
-    html = render_fallback_html(
-        f"QAMesh Static Report — {project}",
-        "QAMesh Static Report Bundle",
-        "<p>Data files were exported under <code>./data/</code> "
-        "and artifacts under <code>./artifacts/</code>.</p>",
-    )
-    (output_dir / "index.html").write_text(html, encoding="utf-8")
 
 
 def export_static_bundle(
@@ -323,8 +313,21 @@ def export_static_bundle(
         encoding="utf-8",
     )
 
+    standalone_html = build_standalone_html_from_store(
+        store,
+        project_name=cfg.project_name,
+        environment=cfg.environment,
+        config_redacted=redact_secrets(cfg.model_dump(mode="json")),
+        limit=limit,
+        run_id=run_id,
+        artifacts_dir=resolved_artifacts,
+        root_dir=resolved_root,
+    )
+    standalone_path = resolved_out / "report.html"
+    standalone_path.write_text(standalone_html, encoding="utf-8")
+
     if not assets_bundled:
-        _write_fallback_static_html(resolved_out, manifest)
+        (resolved_out / "index.html").write_text(standalone_html, encoding="utf-8")
 
     return {
         "output_dir": str(resolved_out),
@@ -334,4 +337,5 @@ def export_static_bundle(
         "failures_exported": exported_failures,
         "artifacts_copied": copied_artifacts,
         "index_file": str(resolved_out / "index.html"),
+        "standalone_report_file": str(standalone_path),
     }

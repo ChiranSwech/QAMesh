@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -13,7 +15,8 @@ from qamesh.core.events import EventStatus, EvidenceKind, new_trace_id
 from qamesh.core.execution import ExecutionRunner, ExecutionRunnerError
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.storage import SQLiteStore
-from qamesh.engines.api import ApiEngineOptions
+from qamesh.engines.api import ApiEngineAdapter, ApiEngineOptions
+from qamesh.engines.api.models import ApiRequestSpec
 from qamesh.engines.dummy import DummyEnginePlugin
 from qamesh.engines.playwright import PlaywrightEngineOptions, normalize_playwright_json_report
 
@@ -194,3 +197,32 @@ def test_resolve_engines_respects_configured_engines_and_rejects_unconfigured_em
     runner_cfg = ExecutionRunner(config=explicit_cfg, registry=registry, store=sqlite_store)
     resolved = runner_cfg.resolve_engines()
     assert [a.metadata.name for a in resolved] == ["dummy"]
+
+
+def test_api_assertion_interpolates_extracted_variables() -> None:
+    spec = ApiRequestSpec.model_validate(
+        {
+            "name": "get_order",
+            "method": "GET",
+            "url": "/api/orders/{order_id}",
+            "expected_status": 200,
+            "expected_headers": {"X-Order-Id": "{order_id}"},
+            "expected_json_contains": {"order_id": "{order_id}", "status": "confirmed"},
+            "expected_json_paths": {"order_id": "{order_id}", "details.code": {"equals": "{code}"}},
+            "expected_text_contains": "order:{order_id}",
+        }
+    )
+    resp = httpx.Response(
+        200,
+        headers={"X-Order-Id": "ord-42"},
+        content=json.dumps(
+            {"order_id": "ord-42", "status": "confirmed", "details": {"code": "order:ord-42"}}
+        ).encode("utf-8"),
+    )
+    failures = ApiEngineAdapter._evaluate_assertions(
+        spec,
+        resp,
+        12.0,
+        variables={"order_id": "ord-42", "code": "order:ord-42"},
+    )
+    assert failures == []

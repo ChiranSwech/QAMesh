@@ -332,7 +332,9 @@ class ApiEngineAdapter:
             if exchange.get("response_traceparent"):
                 metadata["correlated_traceparents"] = [str(exchange["response_traceparent"])]
 
-            failure_reasons = self._evaluate_assertions(spec, response, elapsed_ms)
+            failure_reasons = self._evaluate_assertions(
+                spec, response, elapsed_ms, variables=variables
+            )
             if not failure_reasons and spec.extract:
                 try:
                     parsed = response.json()
@@ -418,8 +420,11 @@ class ApiEngineAdapter:
         spec: ApiRequestSpec,
         response: Any,
         elapsed_ms: float,
+        *,
+        variables: dict[str, Any] | None = None,
     ) -> list[str]:
         failures: list[str] = []
+        active_vars = variables or {}
 
         if spec.expected_status is None:
             if not (200 <= response.status_code < 300):
@@ -435,21 +440,21 @@ class ApiEngineAdapter:
             )
 
         for hdr_name, expected_hdr_val in spec.expected_headers.items():
+            resolved_hdr_val = str(_interpolate_value(expected_hdr_val, active_vars))
             actual_hdr_val = response.headers.get(hdr_name)
             if actual_hdr_val is None:
                 failures.append(f"Missing expected response header '{hdr_name}'")
-            elif expected_hdr_val.lower() not in actual_hdr_val.lower():
+            elif resolved_hdr_val.lower() not in actual_hdr_val.lower():
                 failures.append(
-                    f"Header '{hdr_name}' expected '{expected_hdr_val}', got '{actual_hdr_val}'"
+                    f"Header '{hdr_name}' expected '{resolved_hdr_val}', got '{actual_hdr_val}'"
                 )
 
-        if (
-            spec.expected_text_contains is not None
-            and spec.expected_text_contains not in response.text
-        ):
-            failures.append(
-                f"Response text did not contain expected substring {spec.expected_text_contains!r}"
-            )
+        if spec.expected_text_contains is not None:
+            resolved_text = str(_interpolate_value(spec.expected_text_contains, active_vars))
+            if resolved_text not in response.text:
+                failures.append(
+                    f"Response text did not contain expected substring {resolved_text!r}"
+                )
 
         if spec.expected_json_contains is not None or spec.expected_json_paths:
             try:
@@ -460,34 +465,43 @@ class ApiEngineAdapter:
 
             if parsed_json is not None:
                 if spec.expected_json_contains is not None:
-                    subset_err = _dict_contains_subset(parsed_json, spec.expected_json_contains)
+                    resolved_subset = _interpolate_value(spec.expected_json_contains, active_vars)
+                    subset_err = _dict_contains_subset(parsed_json, resolved_subset)
                     if subset_err is not None:
                         failures.append(subset_err)
 
                 for dot_path, expectation in spec.expected_json_paths.items():
+                    resolved_expectation = _interpolate_value(expectation, active_vars)
                     found, actual_val = _resolve_dot_path(parsed_json, dot_path)
-                    if isinstance(expectation, dict):
-                        if expectation.get("exists") is True and not found:
+                    if isinstance(resolved_expectation, dict):
+                        if resolved_expectation.get("exists") is True and not found:
                             failures.append(f"Expected JSON path '{dot_path}' to exist")
-                        elif expectation.get("exists") is False and found:
+                        elif resolved_expectation.get("exists") is False and found:
                             failures.append(f"Expected JSON path '{dot_path}' not to exist")
-                        elif expectation.get("not_empty") is True and (not found or not actual_val):
+                        elif resolved_expectation.get("not_empty") is True and (
+                            not found or not actual_val
+                        ):
                             failures.append(f"Expected JSON path '{dot_path}' to be non-empty")
-                        if "equals" in expectation and actual_val != expectation["equals"]:
+                        if (
+                            "equals" in resolved_expectation
+                            and actual_val != resolved_expectation["equals"]
+                        ):
                             failures.append(
-                                f"JSON path '{dot_path}' expected {expectation['equals']!r}, "
-                                f"got {actual_val!r}"
+                                f"JSON path '{dot_path}' expected "
+                                f"{resolved_expectation['equals']!r}, got {actual_val!r}"
                             )
-                        if "contains" in expectation and (
-                            not found or str(expectation["contains"]) not in str(actual_val)
+                        if "contains" in resolved_expectation and (
+                            not found
+                            or str(resolved_expectation["contains"]) not in str(actual_val)
                         ):
                             failures.append(
                                 f"JSON path '{dot_path}' expected to contain "
-                                f"{expectation['contains']!r}, got {actual_val!r}"
+                                f"{resolved_expectation['contains']!r}, got {actual_val!r}"
                             )
-                    elif not found or actual_val != expectation:
+                    elif not found or actual_val != resolved_expectation:
                         failures.append(
-                            f"JSON path '{dot_path}' expected {expectation!r}, got {actual_val!r}"
+                            f"JSON path '{dot_path}' expected {resolved_expectation!r}, "
+                            f"got {actual_val!r}"
                         )
 
         if spec.max_latency_ms is not None and elapsed_ms > spec.max_latency_ms:

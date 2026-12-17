@@ -30,7 +30,9 @@ from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_defau
 from qamesh.core.reporting import (
     analyze_flakiness,
     build_run_report,
+    build_standalone_html_from_store,
     build_trace_report,
+    format_run_report_html,
     format_run_report_markdown,
     format_run_report_text,
     format_trace_report_text,
@@ -65,7 +67,7 @@ app.add_typer(plugin_app, name="plugin")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(report_app, name="report")
 
-_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json"})
+_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html"})
 
 
 def _print_json(payload: Any) -> None:
@@ -133,6 +135,10 @@ def _render_report(
     *,
     report_format: str,
     run_report: Any,
+    events: Any = None,
+    cfg: QAMeshConfig | None = None,
+    store: SQLiteStore | None = None,
+    root_dir: Path | None = None,
 ) -> str:
     fmt = report_format.lower()
     if fmt not in _REPORT_FORMATS:
@@ -142,6 +148,26 @@ def _render_report(
         return json.dumps(run_report.model_dump(mode="json"), indent=2, default=str)
     if fmt == "markdown":
         return format_run_report_markdown(run_report)
+    if fmt == "html":
+        if store is not None and cfg is not None:
+            return build_standalone_html_from_store(
+                store,
+                project_name=cfg.project_name,
+                environment=cfg.environment,
+                config_redacted=redact_secrets(cfg.model_dump(mode="json")),
+                limit=30,
+                run_id=run_report.run.run_id,
+                artifacts_dir=cfg.execution.artifacts_dir,
+                root_dir=root_dir,
+            )
+        redacted_cfg = redact_secrets(cfg.model_dump(mode="json")) if cfg is not None else None
+        return format_run_report_html(
+            run_report,
+            events=events,
+            config_redacted=redacted_cfg,
+            artifacts_dir=cfg.execution.artifacts_dir if cfg is not None else None,
+            root_dir=root_dir,
+        )
     return format_run_report_text(run_report)
 
 
@@ -329,7 +355,7 @@ def run(
         str,
         typer.Option(
             "--report-format",
-            help="Report format when saving --report-out (text|markdown|json).",
+            help="Report format when saving --report-out (text|markdown|json|html).",
         ),
     ] = "text",
     report_out: Annotated[
@@ -347,6 +373,8 @@ def run(
 ) -> None:
     """Execute one or more registered engines and persist events to SQLite."""
     store: SQLiteStore | None = None
+    run_report: Any = None
+    rendered_report: str | None = None
     try:
         overrides = _parse_engine_options(option, scenario)
         if report_format.lower() not in _REPORT_FORMATS:
@@ -362,6 +390,17 @@ def run(
             engine_options_override=overrides,
             trace_id=trace_id,
         )
+        run_report = build_run_report(run_record, events)
+        if report_out is not None:
+            root_dir = config.resolve().parent if config is not None else Path.cwd()
+            rendered_report = _render_report(
+                report_format=report_format,
+                run_report=run_report,
+                events=events,
+                cfg=cfg,
+                store=store,
+                root_dir=root_dir,
+            )
     except (
         ConfigError,
         PluginRegistryError,
@@ -378,11 +417,9 @@ def run(
         if store is not None:
             store.close()
 
-    run_report = build_run_report(run_record, events)
-    if report_out is not None:
+    if report_out is not None and rendered_report is not None:
         report_out.parent.mkdir(parents=True, exist_ok=True)
-        rendered = _render_report(report_format=report_format, run_report=run_report)
-        report_out.write_text(rendered, encoding="utf-8")
+        report_out.write_text(rendered_report, encoding="utf-8")
 
     if json_output:
         _print_json(
@@ -523,7 +560,7 @@ def report_run_cmd(
     run_id: Annotated[str, typer.Argument(help="Run ID to generate a report for.")],
     report_format: Annotated[
         str,
-        typer.Option("--format", "-f", help="Report format: text, markdown, or json."),
+        typer.Option("--format", "-f", help="Report format: text, markdown, json, or html."),
     ] = "text",
     output: Annotated[
         Path | None,
@@ -540,6 +577,7 @@ def report_run_cmd(
 ) -> None:
     """Generate a deterministic report with layer summaries, failure clusters, and trace spans."""
     store: SQLiteStore | None = None
+    rendered: str = ""
     try:
         fmt = "json" if json_output else report_format.lower()
         if fmt not in _REPORT_FORMATS:
@@ -553,15 +591,22 @@ def report_run_cmd(
             typer.echo(f"Run '{run_id}' not found.", err=True)
             raise typer.Exit(code=2)
         events = store.list_events(run_id)
+        run_report = build_run_report(run_record, events)
+        root_dir = config.resolve().parent if config is not None else Path.cwd()
+        rendered = _render_report(
+            report_format=fmt,
+            run_report=run_report,
+            events=events,
+            cfg=cfg,
+            store=store,
+            root_dir=root_dir,
+        )
     except (ConfigError, StorageError, ValueError) as exc:
         typer.echo(f"Failed to generate report for '{run_id}': {exc}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
             store.close()
-
-    run_report = build_run_report(run_record, events)
-    rendered = _render_report(report_format=fmt, run_report=run_report)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(rendered, encoding="utf-8")
@@ -928,6 +973,13 @@ def report_export_cmd(
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
     ] = None,
+    single_file: Annotated[
+        bool,
+        typer.Option(
+            "--single-file",
+            help="Write a single self-contained HTML report file runnable directly over file://.",
+        ),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit export summary as JSON."),
@@ -940,16 +992,40 @@ def report_export_cmd(
     try:
         cfg, registry, store = _load_runtime(config)
         root_dir = config.resolve().parent if config is not None else Path.cwd()
-        summary = export_static_bundle(
-            cfg,
-            store,
-            registry,
-            output_dir=out,
-            assets_dir=assets_dir,
-            limit=limit,
-            run_id=run_id,
-            root_dir=root_dir,
-        )
+        if single_file:
+            target_file = (
+                out if out.suffix.lower() in {".html", ".htm"} else (out / "report.html")
+            ).resolve()
+            html_content = build_standalone_html_from_store(
+                store,
+                project_name=cfg.project_name,
+                environment=cfg.environment,
+                config_redacted=redact_secrets(cfg.model_dump(mode="json")),
+                limit=limit,
+                run_id=run_id,
+                artifacts_dir=cfg.execution.artifacts_dir,
+                root_dir=root_dir,
+            )
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            target_file.write_text(html_content, encoding="utf-8")
+            runs_count = len(store.list_runs(limit=limit)) if run_id is None else 1
+            summary: dict[str, Any] = {
+                "single_file": True,
+                "output_file": str(target_file),
+                "runs_exported": runs_count,
+                "size_bytes": len(html_content.encode("utf-8")),
+            }
+        else:
+            summary = export_static_bundle(
+                cfg,
+                store,
+                registry,
+                output_dir=out,
+                assets_dir=assets_dir,
+                limit=limit,
+                run_id=run_id,
+                root_dir=root_dir,
+            )
     except (ConfigError, PluginRegistryError, StorageError, ValueError) as exc:
         typer.echo(f"Failed to export static report bundle: {exc}", err=True)
         raise typer.Exit(code=2) from exc
@@ -959,12 +1035,16 @@ def report_export_cmd(
 
     if json_output:
         _print_json(summary)
+    elif summary.get("single_file"):
+        typer.echo(f"Exported standalone HTML report to {summary['output_file']}")
     else:
         typer.echo(f"Exported static report bundle to {summary['output_dir']}")
         typer.echo(
             f"  runs={summary['runs_exported']} traces={summary['traces_exported']} "
             f"artifacts={summary['artifacts_copied']} ui_bundled={summary['assets_bundled']}"
         )
+        if summary.get("standalone_report_file"):
+            typer.echo(f"  standalone_html={summary['standalone_report_file']}")
 
 
 def main() -> None:

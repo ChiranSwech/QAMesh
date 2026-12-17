@@ -170,7 +170,7 @@ class K6EngineAdapter:
             format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
         )
         slug = _safe_slug(profile.name)
-        profile_dir = context.artifacts_dir / request.run_id / "k6" / slug
+        profile_dir = context.artifacts_dir / slug
         profile_dir.mkdir(parents=True, exist_ok=True)
 
         summary_path = profile_dir / "summary-export.json"

@@ -45,6 +45,15 @@ def extract_k6_metrics(summary_payload: dict[str, Any]) -> dict[str, float]:
                 continue
             suffix = _normalize_stat_suffix(str(stat_key))
             flattened[f"{metric_name}_{suffix}"] = round(float(stat_val), 4)
+        # Real Grafana k6 --summary-export reports Rate metrics (passes/fails) under 'value'
+        # instead of 'rate'; expose a matching *_rate alias unless 'rate' is already present.
+        if (
+            isinstance(values_dict.get("value"), (int, float))
+            and not isinstance(values_dict.get("value"), bool)
+            and ("passes" in values_dict or "fails" in values_dict)
+            and f"{metric_name}_rate" not in flattened
+        ):
+            flattened[f"{metric_name}_rate"] = round(float(values_dict["value"]), 4)
 
     return flattened
 
@@ -63,7 +72,9 @@ def extract_k6_native_threshold_failures(summary_payload: dict[str, Any]) -> lis
         if not isinstance(thresholds, dict):
             continue
         for expr, status in thresholds.items():
-            if isinstance(status, dict) and status.get("ok") is False:
+            # k6 --summary-export uses boolean isFailed (true = violated, false = passed),
+            # whereas handleSummary/custom payloads may use {"ok": false}.
+            if status is True or (isinstance(status, dict) and status.get("ok") is False):
                 failures.append(f"{metric_name}: threshold '{expr}' failed")
     return failures
 
@@ -126,6 +137,10 @@ def evaluate_k6_sla_gates(
     violations: list[dict[str, Any]] = []
     for gate in thresholds:
         actual = metrics.get(gate.metric)
+        if actual is None and gate.metric.endswith("_rate"):
+            actual = metrics.get(f"{gate.metric[:-5]}_value")
+        elif actual is None and gate.metric.endswith("_value"):
+            actual = metrics.get(f"{gate.metric[:-6]}_rate")
         if actual is None:
             violations.append(
                 {

@@ -9,6 +9,11 @@ from qamesh.core.reporting.analytics import (
     analyze_flakiness,
     select_risk_based_tests,
 )
+from qamesh.core.reporting.html_report import (
+    build_standalone_html_from_store,
+    format_run_report_html,
+    render_standalone_html_payload,
+)
 from qamesh.core.reporting.reports import (
     CorrelatedEvidence,
     EvidenceExcerpt,
@@ -48,12 +53,15 @@ __all__ = [
     "TraceSpanSummary",
     "analyze_flakiness",
     "build_run_report",
+    "build_standalone_html_from_store",
     "build_trace_report",
     "compute_quality_trends",
     "correlate_trace_evidence",
+    "format_run_report_html",
     "format_run_report_markdown",
     "format_run_report_text",
     "format_trace_report_text",
     "inspect_failure_event",
+    "render_standalone_html_payload",
     "select_risk_based_tests",
 ]
