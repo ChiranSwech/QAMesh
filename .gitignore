@@ -23,5 +23,9 @@ dashboard/dist/
 .DS_Store
 Thumbs.db
 
-# Local planning notes (kept local only)
+# Local planning notes & audit docs (kept local only)
 implementation_plan.md
+docs/PROPOSAL.md
+docs/IMPLEMENTATION_AUDIT.md
+docs/IMPLEMENTATION_STATUS.md
+docs/TECHNICAL_DEBT.md

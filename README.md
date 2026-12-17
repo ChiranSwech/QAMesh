@@ -639,7 +639,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the `EngineAdapter` and `NotifierPlug
 
 ```text
 ├── .github/workflows/ci.yml   # Linux & Windows matrix (Python 3.11, 3.13 + clean core smoke test)
-├── docs/PROPOSAL.md           # Architecture, design principles & Phases 0-7 roadmap
 ├── examples/storefront-qa/    # Runnable full-stack demo workspace + showcase script
 ├── dashboard/                 # Optional React + TypeScript + Vite + pnpm + ECharts UI
 ├── src/qamesh/
@@ -667,4 +666,4 @@ pnpm --dir dashboard run test
 pnpm --dir dashboard run build
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/PROPOSAL.md](docs/PROPOSAL.md) for deeper contribution and architectural details.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for deeper contribution and architectural details.
