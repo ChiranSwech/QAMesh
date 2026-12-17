@@ -22,3 +22,6 @@ dashboard/dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local planning notes (kept local only)
+implementation_plan.md

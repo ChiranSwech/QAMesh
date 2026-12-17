@@ -244,6 +244,7 @@ def test_dashboard_server_api_evidence_and_live_ui(
             page.locator("text=LIVE SERVER").wait_for(state="visible")
             page.locator(f"button:has-text('{run_id}')").click()
             page.locator("text=Execution & Span Timeline").wait_for(state="visible")
+            page.locator("canvas").first.wait_for(state="visible", timeout=5000)
             assert page.locator("canvas").count() >= 1
 
             # Inspect the Playwright web event to confirm screenshot preview loads

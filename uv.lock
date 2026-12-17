@@ -782,7 +782,7 @@ wheels = [
 
 [[package]]
 name = "qamesh"
-version = "0.2.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "pluggy" },
@@ -792,6 +792,12 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+accessibility = [
+    { name = "playwright" },
+]
+ai = [
+    { name = "playwright" },
+]
 all = [
     { name = "httpx" },
     { name = "mcp" },
@@ -825,10 +831,12 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10.0,<3.0.0" },
     { name = "pytest", marker = "extra == 'api'", specifier = ">=8.3.0,<10.0.0" },
     { name = "pyyaml", specifier = ">=6.0.2,<7.0.0" },
-    { name = "qamesh", extras = ["web", "api", "mcp"], marker = "extra == 'all'" },
+    { name = "qamesh", extras = ["web"], marker = "extra == 'accessibility'" },
+    { name = "qamesh", extras = ["web", "api", "mcp", "mobile", "accessibility", "perf", "evals", "ai"], marker = "extra == 'all'" },
+    { name = "qamesh", extras = ["web", "evals"], marker = "extra == 'ai'" },
     { name = "typer", specifier = ">=0.15.0,<1.0.0" },
 ]
-provides-extras = ["web", "api", "mcp", "all"]
+provides-extras = ["web", "api", "mcp", "mobile", "accessibility", "perf", "evals", "ai", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1081,8 +1089,8 @@ name = "uvicorn"
 version = "0.58.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "click" },
-    { name = "h11" },
+    { name = "click", marker = "python_full_version < '3.12' or python_full_version >= '3.14' or sys_platform != 'emscripten'" },
+    { name = "h11", marker = "python_full_version < '3.12' or python_full_version >= '3.14' or sys_platform != 'emscripten'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/2c/8f/89bff6f7703a2663a234374ee3ae9ec6b99815cb4cfbec2b9f78f781b749/uvicorn-0.58.0.tar.gz", hash = "sha256:fa388b2da85283ab6fe2d656cff2c5e067c510b10db907ef71b5903deca4c62f", size = 119380, upload-time = "2026-12-16T10:15:27.532Z" }
 wheels = [

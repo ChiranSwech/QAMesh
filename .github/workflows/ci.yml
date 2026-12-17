@@ -37,10 +37,15 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
 
-      - name: Sync dependencies (core + web + api + mcp + dev)
-        run: uv sync --python ${{ matrix.python-version }} --all-extras --group dev
+      - name: Sync dependencies (all extras + dev)
+        run: uv sync --locked --python ${{ matrix.python-version }} --all-extras --group dev
 
-      - name: Install Playwright headless Chromium
+      - name: Install Playwright headless Chromium (Linux)
+        if: runner.os == 'Linux'
+        run: uv run playwright install --with-deps --only-shell chromium
+
+      - name: Install Playwright headless Chromium (Windows)
+        if: runner.os == 'Windows'
         run: uv run playwright install --only-shell chromium
 
       - name: Build & test optional React Dashboard (dashboard/)
