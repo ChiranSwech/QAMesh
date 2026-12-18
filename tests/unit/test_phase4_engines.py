@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.parse
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -16,7 +19,11 @@ from qamesh.engines.accessibility import (
     compute_box_intersection_area,
     filter_blocking_findings,
 )
-from qamesh.engines.mobilewright import MobileActionSpec, MobileDeviceProfile
+from qamesh.engines.mobilewright import (
+    MobileActionSpec,
+    MobileDeviceProfile,
+    MobilewrightEngineAdapter,
+)
 from qamesh.engines.mobilewright.ws_rpc import build_ws_frame, expected_ws_accept, read_ws_frame
 
 
@@ -130,3 +137,37 @@ def test_static_discovery_covers_mobile_and_accessibility_layers(tmp_path: Path)
     assert mobile_routes.total_routes == 1
     assert mobile_routes.routes[0].route == "myapp://checkout"
     assert mobile_routes.routes[0].method == "DEEP_LINK"
+
+
+def test_ws_probe_handles_aborted_and_partial_sockets() -> None:
+    parsed = urllib.parse.urlparse("ws://127.0.0.1:9000")
+
+    class _FakeAbortedSock:
+        def __init__(self, initial: bytes = b"") -> None:
+            self._chunks = [initial] if initial else []
+
+        def settimeout(self, _timeout: float) -> None:
+            return None
+
+        def sendall(self, _data: bytes) -> None:
+            return None
+
+        def recv(self, _size: int) -> bytes:
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise ConnectionAbortedError("WinError 10053")
+
+        def close(self) -> None:
+            return None
+
+    with patch("socket.create_connection", return_value=_FakeAbortedSock()):
+        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is True
+
+    with patch("socket.create_connection", return_value=_FakeAbortedSock(b"HTTP/1.1 500")):
+        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is False
+
+    def _refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise ConnectionRefusedError("refused")
+
+    with patch("socket.create_connection", side_effect=_refuse):
+        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is False

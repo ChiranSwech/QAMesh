@@ -281,8 +281,8 @@ class MobilewrightEngineAdapter:
                     if k.strip().lower() == "sec-websocket-accept":
                         return v.strip() == expected_ws_accept(key)
             return False
-        except (ConnectionResetError, BrokenPipeError):
-            # Windows resets a socket accepted and immediately closed without reading our probe.
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # Windows resets/aborts a socket accepted and closed without reading our probe.
             return connected and len(buf) == 0
         except (OSError, ssl.SSLError):
             return False

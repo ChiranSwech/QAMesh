@@ -56,6 +56,33 @@ def _find_node_modules_with_pkg(package_name: str) -> Path | None:
     return None
 
 
+def _link_node_modules(node_modules: Path, link_target: Path) -> None:
+    if link_target.exists():
+        return
+    try:
+        os.symlink(node_modules, link_target, target_is_directory=True)
+    except OSError:
+        if os.name == "nt":
+            try:
+                winapi = importlib.import_module("_winapi")
+                create_junction = getattr(winapi, "CreateJunction", None)
+                if callable(create_junction):
+                    create_junction(str(node_modules), str(link_target))
+                    return
+            except OSError:
+                pass
+        shutil.copytree(node_modules, link_target, symlinks=True, dirs_exist_ok=True)
+
+
+def _cleanup_node_modules(link_target: Path) -> None:
+    if os.path.islink(link_target):
+        link_target.unlink()
+    elif os.name == "nt" and os.path.isdir(link_target):
+        is_junction = getattr(os.path, "isjunction", None)
+        if callable(is_junction) and is_junction(link_target):
+            os.rmdir(link_target)
+
+
 @pytest.mark.real_tools
 def test_real_k6_load_execution(tmp_path: Path, local_test_server: Any) -> None:
     if shutil.which("k6") is None:
@@ -108,8 +135,7 @@ def test_real_playwright_ts_bridge_execution(tmp_path: Path, local_test_server: 
     tests_dir.mkdir(parents=True)
 
     link_target = project_dir / "node_modules"
-    if not link_target.exists():
-        os.symlink(node_modules, link_target, target_is_directory=True)
+    _link_node_modules(node_modules, link_target)
 
     (project_dir / "playwright.config.ts").write_text(
         """import { defineConfig } from '@playwright/test';
@@ -155,6 +181,7 @@ test('loads live qamesh fixture cleanly', async ({{ page }}) => {{
         )
     finally:
         store.close()
+        _cleanup_node_modules(link_target)
 
 
 @pytest.mark.real_tools
@@ -309,17 +336,42 @@ def test_real_mobilewright_ts_bridge_execution(tmp_path: Path, local_test_server
     tests_dir.mkdir(parents=True)
 
     link_target = project_dir / "node_modules"
-    if not link_target.exists():
-        os.symlink(node_modules, link_target, target_is_directory=True)
+    _link_node_modules(node_modules, link_target)
 
     (project_dir / "mobilewright.config.ts").write_text(
-        "export default { testDir: './tests' };\n",
+        """import { defineConfig } from 'mobilewright';
+
+const noopDriver = {
+  async allocate() {
+    return {
+      deviceId: 'virtual-android-1',
+      platform: 'android',
+      driver: 'noop',
+      type: 'emulator',
+      model: 'Virtual Pixel',
+      osVersion: '14',
+    };
+  },
+  async release() {},
+  async connect() {
+    return { deviceId: 'virtual-android-1', platform: 'android', driver: 'noop' };
+  },
+  async disconnect() {},
+};
+
+export default defineConfig({
+  testDir: './tests',
+  platform: 'android',
+  driver: noopDriver as any,
+});
+""",
         encoding="utf-8",
     )
     (tests_dir / "mobile.spec.ts").write_text(
         f"""import {{ test, expect }} from '@mobilewright/test';
 
-test('mobilewright runner propagates W3C traceparent cleanly', async () => {{
+test('mobilewright runner propagates W3C traceparent cleanly', async ({{ device }}) => {{
+  expect(device.id).toBe('virtual-android-1');
   const tp = process.env.TRACEPARENT || '';
   expect(tp.startsWith('00-')).toBe(true);
   const res = await fetch('{local_test_server.base_url}/api/health', {{
@@ -343,7 +395,10 @@ test('mobilewright runner propagates W3C traceparent cleanly', async () => {{
                 }
             },
         )
-        assert run.status == RunStatus.PASSED
+        assert run.status == RunStatus.PASSED, (
+            f"Mobilewright run failed: status={run.status}, "
+            f"events={[ev.model_dump(mode='json') for ev in events]}"
+        )
         assert len(events) >= 1
         assert all(
             ev.layer == LayerType.MOBILE and ev.status == EventStatus.PASSED for ev in events
@@ -354,6 +409,7 @@ test('mobilewright runner propagates W3C traceparent cleanly', async () => {{
         )
     finally:
         store.close()
+        _cleanup_node_modules(link_target)
 
 
 @pytest.mark.real_tools
@@ -440,7 +496,8 @@ def test_real_deepeval_library_execution(tmp_path: Path) -> None:
         assert len(events) == 1
         assert events[0].status == EventStatus.PASSED
         assert events[0].metadata["framework"] == "deepeval"
-        assert events[0].metrics["overall_score"] >= 0.7
+        assert events[0].metrics["eval_score"] >= 0.7
+        assert events[0].metrics["metric_keyword_match"] >= 0.7
     finally:
         store.close()
 
