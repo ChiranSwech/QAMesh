@@ -13,6 +13,7 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
+from qamesh.core.events import resolve_evidence_file
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.http_security import (
     is_allowed_host,
@@ -313,11 +314,15 @@ def create_dashboard_server(
                             HTTPStatus.NOT_FOUND,
                         )
                         return
-                    file_path = Path(ref.path)
-                    if not file_path.is_absolute():
-                        file_path = (resolved_root / file_path).resolve()
-                    if not is_safe_evidence_path(
-                        file_path,
+                    raw_candidate = Path(ref.path)
+                    if not raw_candidate.is_absolute():
+                        raw_candidate = resolved_root / raw_candidate
+                    try:
+                        direct_exists = raw_candidate.is_file()
+                    except OSError:
+                        direct_exists = False
+                    if direct_exists and not is_safe_evidence_path(
+                        raw_candidate,
                         artifacts_dir=resolved_artifacts,
                         root_dir=resolved_root,
                     ):
@@ -326,7 +331,34 @@ def create_dashboard_server(
                             HTTPStatus.FORBIDDEN,
                         )
                         return
-                    if not file_path.is_file():
+                    file_path = resolve_evidence_file(
+                        ref,
+                        root_dir=resolved_root,
+                        allowed_dirs=(resolved_artifacts, resolved_root),
+                    )
+                    if file_path is None:
+                        anchor = raw_candidate.parent
+                        while anchor != anchor.parent:
+                            try:
+                                if anchor.exists():
+                                    break
+                            except OSError:
+                                pass
+                            anchor = anchor.parent
+                        try:
+                            anchor_exists = anchor.exists()
+                        except OSError:
+                            anchor_exists = False
+                        if anchor_exists and not is_safe_evidence_path(
+                            anchor,
+                            artifacts_dir=resolved_artifacts,
+                            root_dir=resolved_root,
+                        ):
+                            self._send_json(
+                                {"error": "Evidence path outside allowed workspace"},
+                                HTTPStatus.FORBIDDEN,
+                            )
+                            return
                         self._send_json(
                             {"error": "Evidence file missing on disk"},
                             HTTPStatus.NOT_FOUND,

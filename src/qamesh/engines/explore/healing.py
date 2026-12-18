@@ -15,7 +15,7 @@ from typing import Any, Literal, cast
 from qamesh.core.execution.approval import (
     compute_proposal_approval_digest,
     resolve_approval_secret,
-    resolve_approver_identity,
+    resolve_approver_provenance,
     validate_healing_patch_target,
     verify_proposal_approval_digest,
     verify_trusted_approval,
@@ -405,9 +405,17 @@ def apply_or_update_healing_proposal(
     else:
         verification = None
 
-    resolved_actor = (
-        verification.approver if verification is not None else resolve_approver_identity(actor)
-    )
+    if verification is not None:
+        resolved_actor = verification.approver
+        actor_verified = verification.identity_verified
+        actor_source = verification.identity_source
+        actor_claimed = verification.claimed_approver
+    else:
+        resolved_actor, actor_verified, actor_source, actor_claimed = resolve_approver_provenance(
+            channel=channel,
+            interactive_confirmed=interactive_confirmed,
+            explicit_approver=actor,
+        )
     lock_dir = root_dir.resolve() / ".qamesh" / ".locks"
     locks = SessionLockManager(lock_dir=lock_dir)
     lock_key = f"healing:{proposal_file.resolve()}"
@@ -444,6 +452,9 @@ def apply_or_update_healing_proposal(
         approved_by_out = selected.approved_by
         approved_at_out = selected.approved_at
         approved_channel_out = selected.approved_channel
+        approved_verified_out = selected.approved_identity_verified
+        approved_source_out = selected.approved_identity_source
+        claimed_approver_out = selected.claimed_approver
         approval_digest_out = selected.approval_digest
 
         if decision == "rejected":
@@ -451,6 +462,9 @@ def apply_or_update_healing_proposal(
             approved_by_out = resolved_actor
             approved_at_out = now_iso
             approved_channel_out = f"{channel}:reject"
+            approved_verified_out = actor_verified
+            approved_source_out = actor_source
+            claimed_approver_out = actor_claimed
         elif apply_patch:
             secret = resolve_approval_secret(configured_approval_secret)
             verify_proposal_approval_digest(
@@ -461,6 +475,9 @@ def apply_or_update_healing_proposal(
                 proposed_selector=selected.proposed_selector,
                 approved_by=selected.approved_by,
                 approved_at=selected.approved_at,
+                approved_identity_verified=selected.approved_identity_verified,
+                approved_identity_source=selected.approved_identity_source,
+                claimed_approver=selected.claimed_approver,
                 secret=secret,
             )
             _ = approved  # Caller-supplied boolean is never relied on for authorization.
@@ -511,6 +528,9 @@ def apply_or_update_healing_proposal(
             approved_by_out = verification.approver
             approved_at_out = now_iso
             approved_channel_out = verification.channel
+            approved_verified_out = verification.identity_verified
+            approved_source_out = verification.identity_source
+            claimed_approver_out = verification.claimed_approver
             approval_digest_out = compute_proposal_approval_digest(
                 proposal_id=selected.proposal_id,
                 target_test=selected.target_test,
@@ -518,6 +538,9 @@ def apply_or_update_healing_proposal(
                 proposed_selector=selected.proposed_selector,
                 approved_by=approved_by_out,
                 approved_at=approved_at_out,
+                approved_identity_verified=approved_verified_out,
+                approved_identity_source=approved_source_out,
+                claimed_approver=claimed_approver_out,
                 secret=verification.secret_used,
             )
 
@@ -527,6 +550,9 @@ def apply_or_update_healing_proposal(
                 "approved_by": approved_by_out,
                 "approved_at": approved_at_out,
                 "approved_channel": approved_channel_out,
+                "approved_identity_verified": approved_verified_out,
+                "approved_identity_source": approved_source_out,
+                "claimed_approver": claimed_approver_out,
                 "approval_digest": approval_digest_out,
                 "applied_target_file": applied_target,
                 "original_backup_path": backup_path_str,
@@ -559,6 +585,9 @@ def apply_or_update_healing_proposal(
         "approved_by": updated.approved_by,
         "approved_at": updated.approved_at,
         "approved_channel": updated.approved_channel,
+        "approved_identity_verified": updated.approved_identity_verified,
+        "approved_identity_source": updated.approved_identity_source,
+        "claimed_approver": updated.claimed_approver,
         "applied": applied,
         "applied_target_file": updated.applied_target_file,
         "original_backup_path": updated.original_backup_path,

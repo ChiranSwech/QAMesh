@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Coroutine
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -177,8 +178,9 @@ class MobilewrightEngineAdapter:
                 )
 
             try:
-                events = asyncio.run(
-                    self._execute_native_matrix(opts, request, context, emitted_out=events)
+                events = self._run_cancellable_coro(
+                    context,
+                    self._execute_native_matrix(opts, request, context, emitted_out=events),
                 )
             finally:
                 if unregister_cancel is not None:
@@ -213,6 +215,31 @@ class MobilewrightEngineAdapter:
         )
 
     @staticmethod
+    def _run_cancellable_coro(
+        context: EngineContext,
+        coro: Coroutine[Any, Any, list[EventSchemaV1]],
+    ) -> list[EventSchemaV1]:
+        async def _runner() -> list[EventSchemaV1]:
+            loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task()
+
+            def _cancel_loop_task() -> None:
+                if current_task is not None and not loop.is_closed():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(current_task.cancel)
+
+            unregister = context.register_cancel_hook(_cancel_loop_task)
+            try:
+                return await coro
+            except asyncio.CancelledError:
+                context.check_cancelled()
+                raise
+            finally:
+                unregister()
+
+        return asyncio.run(_runner())
+
+    @staticmethod
     def _drain_stream(stream: IO[bytes] | None, chunks: list[bytes]) -> None:
         if stream is None:
             return
@@ -239,57 +266,123 @@ class MobilewrightEngineAdapter:
         return log_path
 
     @staticmethod
-    def _probe_ws_handshake(parsed: urllib.parse.ParseResult, host: str, port: int) -> bool:
+    def _probe_ws_handshake_detail(
+        parsed: urllib.parse.ParseResult,
+        host: str,
+        port: int,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 0.25,
+    ) -> tuple[bool, str]:
+        """Perform an RFC-6455 HTTP 101 Upgrade probe and return (ready, diagnostic_reason)."""
+        probe_timeout = max(0.05, min(float(timeout), 2.0))
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
         host_header = f"{host}:{port}" if parsed.port else host
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host_header}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode("latin-1")
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_header}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for h_name, h_val in (headers or {}).items():
+            if "\r" in h_name or "\n" in h_name or "\r" in h_val or "\n" in h_val:
+                return False, "invalid CR/LF characters in ws_headers"
+            req_lines.append(f"{h_name}: {h_val}")
+        req_lines.extend(["", ""])
+        req = "\r\n".join(req_lines).encode("latin-1")
+
         raw_sock: socket.socket | None = None
-        connected = False
         buf = bytearray()
         try:
-            raw_sock = socket.create_connection((host, port), timeout=0.25)
-            connected = True
+            raw_sock = socket.create_connection((host, port), timeout=probe_timeout)
             sock: socket.socket = raw_sock
             if parsed.scheme == "wss":
                 sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host)
-            sock.settimeout(0.25)
+            sock.settimeout(probe_timeout)
             sock.sendall(req)
             while b"\r\n\r\n" not in buf and len(buf) < 8192:
                 chunk = sock.recv(1024)
                 if not chunk:
-                    # Pure TCP readiness stubs accept and close immediately without HTTP headers.
-                    return len(buf) == 0
+                    if not buf:
+                        return False, "empty connection close before HTTP 101 handshake"
+                    return False, "incomplete HTTP headers before connection closed"
                 buf.extend(chunk)
+            if b"\r\n\r\n" not in buf:
+                return False, "HTTP response header exceeded 8 KiB probe limit"
+
             header_block = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
             lines = header_block.split("\r\n")
-            parts = (lines[0] if lines else "").strip().split()
-            if len(parts) < 2 or parts[1] != "101":
-                return False
+            status_line = (lines[0] if lines else "").strip()
+            parts = status_line.split()
+            if len(parts) < 2 or not parts[0].upper().startswith("HTTP/") or parts[1] != "101":
+                return (
+                    False,
+                    f"unexpected HTTP response '{status_line or 'empty'}' at endpoint '{path}' "
+                    "(expected 101 Switching Protocols)",
+                )
+
+            resp_headers: dict[str, str] = {}
             for line in lines[1:]:
                 if ":" in line:
                     k, _, v = line.partition(":")
-                    if k.strip().lower() == "sec-websocket-accept":
-                        return v.strip() == expected_ws_accept(key)
-            return False
-        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-            # Windows resets/aborts a socket accepted and closed without reading our probe.
-            return connected and len(buf) == 0
-        except (OSError, ssl.SSLError):
-            return False
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            if resp_headers.get("upgrade", "").lower() != "websocket":
+                return (
+                    False,
+                    f"missing or invalid Upgrade header for WebSocket endpoint '{path}'",
+                )
+            conn_tokens = {
+                tok.strip().lower() for tok in resp_headers.get("connection", "").split(",")
+            }
+            if "upgrade" not in conn_tokens:
+                return (
+                    False,
+                    f"missing 'Upgrade' in Connection header for WebSocket endpoint '{path}'",
+                )
+            if resp_headers.get("sec-websocket-accept") != expected_ws_accept(key):
+                return False, "invalid Sec-WebSocket-Accept digest in WebSocket handshake"
+            return True, "ok"
+        except TimeoutError:
+            return False, f"WebSocket handshake probe timed out after {probe_timeout:.2f}s"
+        except ConnectionRefusedError:
+            return False, "connection refused"
+        except ConnectionResetError:
+            return False, "connection reset before WebSocket handshake"
+        except ConnectionAbortedError:
+            return False, "connection aborted before WebSocket handshake"
+        except BrokenPipeError:
+            return False, "broken pipe before WebSocket handshake"
+        except (OSError, ssl.SSLError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
         finally:
             if raw_sock is not None:
                 with suppress(OSError):
                     raw_sock.close()
+
+    @classmethod
+    def _probe_ws_handshake(
+        cls,
+        parsed: urllib.parse.ParseResult,
+        host: str,
+        port: int,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 0.25,
+    ) -> bool:
+        ready, _ = cls._probe_ws_handshake_detail(
+            parsed,
+            host,
+            port,
+            headers=headers,
+            timeout=timeout,
+        )
+        return ready
 
     def _start_daemon_and_wait(
         self,
@@ -334,6 +427,7 @@ class MobilewrightEngineAdapter:
         )
         ready_deadline = time.monotonic() + effective_wait
         delay = 0.05
+        last_reason = "no probe completed"
 
         while True:
             try:
@@ -355,8 +449,17 @@ class MobilewrightEngineAdapter:
                     + (f": {tail}" if tail.strip() else "")
                 )
 
-            if self._probe_ws_handshake(parsed, host, port):
+            rem_before = max(0.05, ready_deadline - time.monotonic())
+            ready, reason = self._probe_ws_handshake_detail(
+                parsed,
+                host,
+                port,
+                headers=opts.ws_headers,
+                timeout=min(0.25, rem_before),
+            )
+            if ready:
                 return daemon_proc, drain_thread, chunks
+            last_reason = reason
 
             remaining = ready_deadline - time.monotonic()
             if remaining <= 0.0:
@@ -365,8 +468,9 @@ class MobilewrightEngineAdapter:
                 log_path = self._write_daemon_log(context.artifacts_dir, chunks)
                 log_hint = f" (log: {log_path})" if log_path is not None else ""
                 raise TimeoutError(
-                    f"mobilecli daemon did not become ready on {host}:{port} within "
-                    f"{effective_wait:.2f}s{log_hint}"
+                    f"mobilecli daemon did not become ready at '{redact_text(opts.ws_url)}' "
+                    f"({host}:{port}) within {effective_wait:.2f}s "
+                    f"(last probe: {redact_text(last_reason)}){log_hint}"
                 )
 
             time.sleep(min(delay, remaining))

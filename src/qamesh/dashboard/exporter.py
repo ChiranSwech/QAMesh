@@ -11,7 +11,13 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
-from qamesh.core.events import EventStatus, redact_event, redact_path, redact_run
+from qamesh.core.events import (
+    EventStatus,
+    redact_event,
+    redact_path,
+    redact_run,
+    resolve_evidence_file,
+)
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.reporting import (
@@ -312,10 +318,12 @@ def export_static_bundle(
         events = store.list_events(run.run_id)
         for ev in events:
             for ref in ev.evidence:
-                src = Path(ref.path)
-                if not src.is_absolute():
-                    src = (resolved_root / src).resolve()
-                if is_safe_evidence_path(
+                src = resolve_evidence_file(
+                    ref,
+                    root_dir=resolved_root,
+                    allowed_dirs=(resolved_artifacts, resolved_root),
+                )
+                if src is not None and is_safe_evidence_path(
                     src,
                     artifacts_dir=resolved_artifacts,
                     root_dir=resolved_root,

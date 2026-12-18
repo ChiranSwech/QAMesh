@@ -139,6 +139,9 @@ class HealingProposal(BaseModel):
     approved_by: str | None = None
     approved_at: str | None = None
     approved_channel: str | None = None
+    approved_identity_verified: bool | None = None
+    approved_identity_source: str | None = None
+    claimed_approver: str | None = None
     approval_digest: str | None = None
     applied_target_file: str | None = None
     original_backup_path: str | None = None

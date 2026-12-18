@@ -1418,9 +1418,12 @@ def explore_approve_command(
         _print_json(result)
         return
 
+    identity_tag = (
+        "verified" if result.get("approved_identity_verified") else "unverified-claim/token"
+    )
     typer.echo(
         f"Healing proposal {result['proposal_id']} -> {result['status']} "
-        f"by {result.get('approved_by')} "
+        f"by {result.get('approved_by')} [{identity_tag}] "
         f"(original_failure_preserved={result['original_failure_preserved']})"
     )
     if result.get("applied_target_file"):

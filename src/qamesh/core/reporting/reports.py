@@ -11,7 +11,12 @@ from typing import Any, Literal, cast
 from pydantic import Field
 
 from qamesh.core.config.loader import redact_secrets, redact_text
-from qamesh.core.events.redaction import redact_event, redact_path, redact_run
+from qamesh.core.events.redaction import (
+    redact_event,
+    redact_path,
+    redact_run,
+    resolve_evidence_file,
+)
 from qamesh.core.events.schema_v1 import (
     EVENT_SCHEMA_VERSION,
     EventSchemaV1,
@@ -490,12 +495,13 @@ def read_evidence_excerpt(
     base_path = (
         (root_dir / raw_path) if (root_dir is not None and not raw_path.is_absolute()) else raw_path
     )
+    resolved_direct = False
     try:
-        path = base_path.resolve()
+        resolved_direct = base_path.is_file()
     except OSError:
-        path = base_path
+        resolved_direct = False
 
-    if not _is_within_allowed_paths(path, allowed_dirs):
+    if resolved_direct and not _is_within_allowed_paths(base_path, allowed_dirs):
         return EvidenceExcerpt(
             evidence_id=ref.evidence_id,
             kind=ref.kind,
@@ -506,6 +512,29 @@ def read_evidence_excerpt(
             sha256=ref.sha256,
             integrity_verified=None,
             excerpt="[EVIDENCE PATH OUTSIDE ALLOWED WORKSPACE]",
+        )
+
+    path = resolve_evidence_file(ref, root_dir=root_dir, allowed_dirs=allowed_dirs)
+    if path is None:
+        anchor = base_path.parent
+        while anchor != anchor.parent:
+            try:
+                if anchor.exists():
+                    break
+            except OSError:
+                pass
+            anchor = anchor.parent
+        outside = allowed_dirs is not None and not _is_within_allowed_paths(anchor, allowed_dirs)
+        return EvidenceExcerpt(
+            evidence_id=ref.evidence_id,
+            kind=ref.kind,
+            path=redact_path(ref.path),
+            media_type=ref.media_type,
+            exists=False,
+            size_bytes=None,
+            sha256=ref.sha256,
+            integrity_verified=None,
+            excerpt="[EVIDENCE PATH OUTSIDE ALLOWED WORKSPACE]" if outside else None,
         )
 
     exists = path.is_file()

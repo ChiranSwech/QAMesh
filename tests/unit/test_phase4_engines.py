@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import urllib.parse
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -140,34 +139,98 @@ def test_static_discovery_covers_mobile_and_accessibility_layers(tmp_path: Path)
 
 
 def test_ws_probe_handles_aborted_and_partial_sockets() -> None:
-    parsed = urllib.parse.urlparse("ws://127.0.0.1:9000")
+    parsed = urllib.parse.urlparse("ws://127.0.0.1:9000/rpc?token=probe_tok")
 
-    class _FakeAbortedSock:
-        def __init__(self, initial: bytes = b"") -> None:
-            self._chunks = [initial] if initial else []
+    class _FakeProbeSock:
+        def __init__(self, responses: list[bytes] | None = None, exc: BaseException | None = None):
+            self._chunks = list(responses or [])
+            self._exc = exc
+            self.sent: bytes = b""
 
         def settimeout(self, _timeout: float) -> None:
             return None
 
-        def sendall(self, _data: bytes) -> None:
-            return None
+        def sendall(self, data: bytes) -> None:
+            self.sent += data
 
         def recv(self, _size: int) -> bytes:
             if self._chunks:
                 return self._chunks.pop(0)
-            raise ConnectionAbortedError("WinError 10053")
+            if self._exc is not None:
+                raise self._exc
+            return b""
 
         def close(self) -> None:
             return None
 
-    with patch("socket.create_connection", return_value=_FakeAbortedSock()):
-        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is True
+    # Empty close, ConnectionResetError, ConnectionAbortedError must NEVER report ready
+    for failure_sock, expected_hint in (
+        (_FakeProbeSock(responses=[]), "empty connection close"),
+        (_FakeProbeSock(exc=ConnectionResetError("reset")), "connection reset"),
+        (_FakeProbeSock(exc=ConnectionAbortedError("WinError 10053")), "connection aborted"),
+        (_FakeProbeSock(responses=[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"]), "200 OK"),
+        (
+            _FakeProbeSock(
+                responses=[
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Accept: wrong==\r\n\r\n"
+                ]
+            ),
+            "Sec-WebSocket-Accept",
+        ),
+    ):
+        with patch("socket.create_connection", return_value=failure_sock):
+            ready, reason = MobilewrightEngineAdapter._probe_ws_handshake_detail(
+                parsed,
+                "127.0.0.1",
+                9000,
+                headers={"X-Mobile-Auth": "probe-hdr"},
+            )
+            assert ready is False
+            assert expected_hint in reason
 
-    with patch("socket.create_connection", return_value=_FakeAbortedSock(b"HTTP/1.1 500")):
-        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is False
+    # Genuine RFC-6455 HTTP 101 Upgrade with matching Sec-WebSocket-Accept returns True
+    class _ValidWSSock:
+        def __init__(self) -> None:
+            self._sent = bytearray()
+            self._resp = b""
 
-    def _refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise ConnectionRefusedError("refused")
+        def settimeout(self, _timeout: float) -> None:
+            return None
 
-    with patch("socket.create_connection", side_effect=_refuse):
-        assert MobilewrightEngineAdapter._probe_ws_handshake(parsed, "127.0.0.1", 9000) is False
+        def sendall(self, data: bytes) -> None:
+            self._sent.extend(data)
+            key = ""
+            for line in self._sent.decode("latin-1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+                    break
+            assert key
+            accept = expected_ws_accept(key)
+            self._resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).encode("latin-1")
+
+        def recv(self, size: int) -> bytes:
+            out, self._resp = self._resp[:size], self._resp[size:]
+            return out
+
+        def close(self) -> None:
+            return None
+
+    valid_sock = _ValidWSSock()
+    with patch("socket.create_connection", return_value=valid_sock):
+        ready, reason = MobilewrightEngineAdapter._probe_ws_handshake_detail(
+            parsed,
+            "127.0.0.1",
+            9000,
+            headers={"X-Mobile-Auth": "probe-hdr"},
+        )
+        assert ready is True
+        assert reason == "ok"
+        sent_text = valid_sock._sent.decode("latin-1")
+        assert "GET /rpc?token=probe_tok HTTP/1.1" in sent_text
+        assert "X-Mobile-Auth: probe-hdr" in sent_text

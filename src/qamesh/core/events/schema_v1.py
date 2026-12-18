@@ -98,6 +98,13 @@ class EvidenceRef(StrictSchemaModel):
     description: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
 
+    @property
+    def display_path(self) -> str:
+        """Return the secret-redacted external display path for logs, reports, and APIs."""
+        from qamesh.core.events.redaction import redact_path
+
+        return redact_path(self.path)
+
 
 class ExecutionError(StrictSchemaModel):
     """Structured error information attached to failed or errored events."""

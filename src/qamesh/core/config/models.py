@@ -27,6 +27,8 @@ class ExecutionConfig(BaseModel):
     default_timeout_seconds: float = Field(default=300.0, gt=0.0)
     cancel_grace_seconds: float = Field(default=5.0, gt=0.0)
     fail_fast: bool = False
+    worker_isolation: Literal["thread", "process"] = "thread"
+    isolated_engines: list[str] = Field(default_factory=list)
 
 
 class LoggingConfig(BaseModel):

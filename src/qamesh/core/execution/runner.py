@@ -33,7 +33,12 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import is_valid_trace_id
 from qamesh.core.execution.context import new_run_id, prepare_artifacts_dir
+from qamesh.core.execution.isolated_worker import (
+    resolve_adapter_import_spec,
+    run_engine_in_isolated_process,
+)
 from qamesh.core.execution.locks import SessionLockManager
+from qamesh.core.execution.worker_guard import ACTIVE_WORKER_GUARD
 from qamesh.core.plugins.registry import PluginRegistry
 from qamesh.core.storage.base import RunStore, StorageError
 
@@ -42,6 +47,10 @@ logger = logging.getLogger("qamesh.runner")
 
 class ExecutionRunnerError(Exception):
     """Raised when pre-flight engine selection or configuration fails."""
+
+
+class ExecutionConflictError(ExecutionRunnerError):
+    """Raised when an unresolved worker from an earlier run still holds engine resources."""
 
 
 class ExecutionRunner:
@@ -168,6 +177,31 @@ class ExecutionRunner:
             requested=engines,
             engine_options_override=engine_options_override,
         )
+        adapter_isolated: set[str] = set()
+        if (
+            self._config.execution.worker_isolation == "process"
+            or self._config.execution.isolated_engines
+        ):
+            for adapter, _ in engine_specs:
+                eng_name = adapter.metadata.name
+                if (
+                    self._config.execution.worker_isolation == "process"
+                    or eng_name in self._config.execution.isolated_engines
+                ):
+                    try:
+                        resolve_adapter_import_spec(adapter)
+                    except ValueError as exc:
+                        raise ExecutionRunnerError(str(exc)) from exc
+                    adapter_isolated.add(eng_name)
+
+        for adapter, _ in engine_specs:
+            conflict = ACTIVE_WORKER_GUARD.find_active_conflict(adapter.metadata.name, adapter)
+            if conflict is not None:
+                raise ExecutionConflictError(
+                    f"Cannot execute engine '{adapter.metadata.name}': previous worker from run "
+                    f"'{conflict.run_id}' is still stopping or completing deferred teardown."
+                )
+
         enabled_providers = self._resolve_enabled_providers()
         run_id = new_run_id()
         resolved_trace_id = trace_id if trace_id is not None else new_trace_id()
@@ -200,6 +234,9 @@ class ExecutionRunner:
 
         all_events: list[EventSchemaV1] = []
         saw_engine_crash = False
+        unresolved_workers: list[str] = []
+        teardown_pending: list[str] = []
+        termination_modes: dict[str, str] = {}
         active_contexts: list[EngineContext] = []
         prev_sigterm: Any = None
         installed_sigterm = False
@@ -232,7 +269,7 @@ class ExecutionRunner:
                     target: list[EventSchemaV1] = engine_events,
                     closed_flag: threading.Event | None = None,
                 ) -> None:
-                    safe_ev = redact_event(event)
+                    safe_ev = redact_event(event, sanitize_paths=True)
                     with lock:
                         if closed_flag is not None and closed_flag.is_set():
                             return
@@ -248,6 +285,30 @@ class ExecutionRunner:
                     closed_flag: threading.Event = closed_event,
                 ) -> None:
                     rec(event, closed_flag=closed_flag)
+
+                def _has_any_error(
+                    events_list: list[EventSchemaV1] = engine_events,
+                    lock: threading.Lock = emit_lock,
+                ) -> bool:
+                    with lock:
+                        return any(ev.status == EventStatus.ERROR for ev in events_list)
+
+                def _has_terminal_error(
+                    error_type: str,
+                    test_case_suffix: str,
+                    events_list: list[EventSchemaV1] = engine_events,
+                    lock: threading.Lock = emit_lock,
+                ) -> bool:
+                    with lock:
+                        return any(
+                            ev.status == EventStatus.ERROR
+                            and ev.error is not None
+                            and (
+                                ev.error.error_type == error_type
+                                or ev.test_case.endswith(test_case_suffix)
+                            )
+                            for ev in events_list
+                        )
 
                 remaining = deadline_monotonic - time.monotonic()
                 if remaining <= 0.0:
@@ -296,9 +357,118 @@ class ExecutionRunner:
                     options=merged_options,
                 )
 
+                grace_seconds = float(self._config.execution.cancel_grace_seconds)
+                timed_out = False
+                interrupted_here = False
+
+                if name in adapter_isolated:
+                    lock_dir_opt = getattr(self._session_locks, "_lock_dir", None)
+                    try:
+                        (
+                            iso_status,
+                            _,
+                            err_tuple,
+                            timed_out,
+                            interrupted_here,
+                            term_mode,
+                        ) = run_engine_in_isolated_process(
+                            adapter=adapter,
+                            request=request,
+                            context=context,
+                            lock_dir=lock_dir_opt,
+                            deadline_monotonic=deadline_monotonic,
+                            grace_seconds=grace_seconds,
+                            record_event=_record_event,
+                            record_stream_event=_on_event,
+                            closed_event=closed_event,
+                        )
+                        if term_mode != "normal":
+                            termination_modes[name] = term_mode
+                        if timed_out:
+                            saw_engine_crash = True
+                            if not _has_any_error():
+                                timeout_event = EventSchemaV1(
+                                    run_id=run_id,
+                                    trace_id=resolved_trace_id,
+                                    engine_name=name,
+                                    layer=adapter.metadata.layer,
+                                    suite_name=suite_name,
+                                    test_case=f"{name}::timeout",
+                                    status=EventStatus.ERROR,
+                                    environment=self._config.environment,
+                                    error=ExecutionError(
+                                        error_type="TimeoutError",
+                                        message=(
+                                            f"Engine '{name}' exceeded timeout of "
+                                            f"{request.timeout_seconds:.2f}s"
+                                        ),
+                                    ),
+                                )
+                                with suppress(StorageError):
+                                    _record_event(timeout_event)
+                        elif err_tuple is not None:
+                            saw_engine_crash = True
+                            err_type, err_msg = err_tuple
+                            crash_event = EventSchemaV1(
+                                run_id=run_id,
+                                trace_id=resolved_trace_id,
+                                engine_name=name,
+                                layer=adapter.metadata.layer,
+                                suite_name=suite_name,
+                                test_case=f"{name}::lifecycle",
+                                status=EventStatus.ERROR,
+                                environment=self._config.environment,
+                                error=ExecutionError(
+                                    error_type=err_type,
+                                    message=redact_text(err_msg) or "Unhandled engine error",
+                                ),
+                            )
+                            with suppress(StorageError):
+                                _record_event(crash_event)
+                        elif iso_status == RunStatus.ERROR:
+                            saw_engine_crash = True
+                    except KeyboardInterrupt:
+                        interrupted_here = True
+                        saw_engine_crash = True
+                        if not _has_terminal_error("KeyboardInterrupt", "::interrupted"):
+                            interrupted_event = EventSchemaV1(
+                                run_id=run_id,
+                                trace_id=resolved_trace_id,
+                                engine_name=name,
+                                layer=adapter.metadata.layer,
+                                suite_name=suite_name,
+                                test_case=f"{name}::interrupted",
+                                status=EventStatus.ERROR,
+                                environment=self._config.environment,
+                                error=ExecutionError(
+                                    error_type="KeyboardInterrupt",
+                                    message=f"Execution of engine '{name}' was interrupted",
+                                ),
+                            )
+                            with suppress(StorageError):
+                                _record_event(interrupted_event)
+                        raise
+                    finally:
+                        active_contexts.clear()
+                        closed_event.set()
+                        context.mark_finalized()
+                        with emit_lock:
+                            all_events.extend(engine_events)
+
+                    if interrupted_here or timed_out:
+                        break
+                    if self._config.execution.fail_fast and any(
+                        ev.status in (EventStatus.FAILED, EventStatus.ERROR) for ev in engine_events
+                    ):
+                        break
+                    continue
+
                 worker_done = threading.Event()
                 result_holder: list[EngineResult] = []
                 exc_holder: list[BaseException] = []
+                teardown_lock = threading.Lock()
+                deferred_handoff = [False]
+                teardown_done = threading.Event()
 
                 def _run_adapter(
                     eng: EngineAdapter = adapter,
@@ -307,6 +477,9 @@ class ExecutionRunner:
                     done_evt: threading.Event = worker_done,
                     res_out: list[EngineResult] = result_holder,
                     exc_out: list[BaseException] = exc_holder,
+                    td_lock: threading.Lock = teardown_lock,
+                    handoff_flag: list[bool] = deferred_handoff,
+                    td_done: threading.Event = teardown_done,
                 ) -> None:
                     try:
                         eng.setup(ctx)
@@ -317,15 +490,36 @@ class ExecutionRunner:
                         exc_out.append(worker_exc)
                     finally:
                         done_evt.set()
+                        run_deferred = False
+                        with td_lock:
+                            if handoff_flag[0]:
+                                run_deferred = True
+                        if run_deferred:
+                            try:
+                                eng.teardown(ctx)
+                            except Exception:
+                                logger.exception(
+                                    "Deferred teardown failed after worker exit for engine '%s'",
+                                    eng.metadata.name,
+                                )
+                            finally:
+                                td_done.set()
+                                ACTIVE_WORKER_GUARD.release(
+                                    eng.metadata.name, eng, run_id=req.run_id
+                                )
 
                 worker = threading.Thread(
                     target=_run_adapter,
                     name=f"qamesh-engine-{name}",
                     daemon=True,
                 )
-                grace_seconds = float(self._config.execution.cancel_grace_seconds)
-                timed_out = False
-                interrupted_here = False
+                ACTIVE_WORKER_GUARD.register(
+                    name,
+                    adapter,
+                    run_id=run_id,
+                    thread=worker,
+                    teardown_done=teardown_done,
+                )
                 worker.start()
 
                 try:
@@ -337,12 +531,14 @@ class ExecutionRunner:
 
                     if timed_out:
                         worker.join(timeout=grace_seconds)
+                        closed_event.set()
+                        context.mark_finalized()
                         if result_holder:
                             res = result_holder[0]
                             for ev in res.events:
                                 _record_event(ev)
                         saw_engine_crash = True
-                        if not any(ev.status == EventStatus.ERROR for ev in engine_events):
+                        if not _has_any_error():
                             timeout_event = EventSchemaV1(
                                 run_id=run_id,
                                 trace_id=resolved_trace_id,
@@ -399,60 +595,80 @@ class ExecutionRunner:
                     saw_engine_crash = True
                     context.trigger_cancel()
                     worker.join(timeout=grace_seconds)
+                    closed_event.set()
+                    context.mark_finalized()
                     if result_holder:
                         res = result_holder[0]
                         for ev in res.events:
                             with suppress(StorageError):
                                 _record_event(ev)
-                    interrupted_event = EventSchemaV1(
-                        run_id=run_id,
-                        trace_id=resolved_trace_id,
-                        engine_name=name,
-                        layer=adapter.metadata.layer,
-                        suite_name=suite_name,
-                        test_case=f"{name}::interrupted",
-                        status=EventStatus.ERROR,
-                        environment=self._config.environment,
-                        error=ExecutionError(
-                            error_type="KeyboardInterrupt",
-                            message=f"Execution of engine '{name}' was interrupted",
-                        ),
-                    )
-                    with suppress(StorageError):
-                        _record_event(interrupted_event)
-                    raise
-                finally:
-                    if worker.is_alive():
-                        # Freeze late emissions immediately and never invoke teardown
-                        # concurrently while setup()/execute() is still active.
-                        closed_event.set()
-                        saw_engine_crash = True
-                        logger.error(
-                            "Engine '%s' worker failed to stop within %.2fs cancel grace; "
-                            "skipping unsafe concurrent teardown",
-                            name,
-                            grace_seconds,
-                        )
-                        stall_event = EventSchemaV1(
+                    if not _has_terminal_error("KeyboardInterrupt", "::interrupted"):
+                        interrupted_event = EventSchemaV1(
                             run_id=run_id,
                             trace_id=resolved_trace_id,
                             engine_name=name,
                             layer=adapter.metadata.layer,
                             suite_name=suite_name,
-                            test_case=f"{name}::worker_stall",
+                            test_case=f"{name}::interrupted",
                             status=EventStatus.ERROR,
                             environment=self._config.environment,
                             error=ExecutionError(
-                                error_type="WorkerCancellationTimeoutError",
-                                message=(
-                                    f"Engine '{name}' did not stop within {grace_seconds:.2f}s; "
-                                    "teardown skipped to avoid concurrent state."
-                                ),
+                                error_type="KeyboardInterrupt",
+                                message=f"Execution of engine '{name}' was interrupted",
                             ),
                         )
                         with suppress(StorageError):
-                            _record_event(stall_event)
+                            _record_event(interrupted_event)
+                    raise
+                finally:
+                    with teardown_lock:
+                        if worker_done.is_set() and worker.is_alive():
+                            worker.join(timeout=0.2)
+                        worker_still_active = not worker_done.is_set() or worker.is_alive()
+                        if worker_still_active:
+                            deferred_handoff[0] = True
+                            closed_event.set()
+                            context.mark_finalized()
+
+                    if worker_still_active:
+                        saw_engine_crash = True
+                        unresolved_workers.append(name)
+                        teardown_pending.append(name)
+                        termination_modes[name] = "unresolved_worker_still_stopping"
+                        logger.error(
+                            "Engine '%s' worker failed to stop within %.2fs cancel grace; "
+                            "execution remains unresolved and teardown is deferred until exit",
+                            name,
+                            grace_seconds,
+                        )
+                        if not _has_terminal_error(
+                            "WorkerCancellationTimeoutError", "::worker_stall"
+                        ):
+                            stall_event = EventSchemaV1(
+                                run_id=run_id,
+                                trace_id=resolved_trace_id,
+                                engine_name=name,
+                                layer=adapter.metadata.layer,
+                                suite_name=suite_name,
+                                test_case=f"{name}::worker_stall",
+                                status=EventStatus.ERROR,
+                                environment=self._config.environment,
+                                error=ExecutionError(
+                                    error_type="WorkerCancellationTimeoutError",
+                                    message=(
+                                        f"Engine '{name}' did not stop within "
+                                        f"{grace_seconds:.2f}s; worker still stopping and "
+                                        "teardown deferred until exit."
+                                    ),
+                                ),
+                            )
+                            with suppress(StorageError):
+                                _record_event(stall_event)
                     else:
+                        if timed_out or interrupted_here:
+                            termination_modes[name] = "cooperative_cancelled"
+                        closed_event.set()
+                        context.mark_finalized()
                         try:
                             adapter.teardown(context)
                         except Exception as teardown_exc:
@@ -476,9 +692,13 @@ class ExecutionRunner:
                             )
                             with suppress(StorageError):
                                 _record_event(teardown_event)
+                        finally:
+                            teardown_done.set()
+                            ACTIVE_WORKER_GUARD.release(name, adapter, run_id=run_id)
                     active_contexts.clear()
                     with emit_lock:
                         closed_event.set()
+                        context.mark_finalized()
                         all_events.extend(engine_events)
 
                 if interrupted_here or timed_out:
@@ -489,7 +709,7 @@ class ExecutionRunner:
                     break
         except KeyboardInterrupt:
             ended_at = datetime.now(UTC)
-            safe_events = [redact_event(ev) for ev in all_events]
+            safe_events = [redact_event(ev, sanitize_paths=True) for ev in all_events]
             interrupted_run = redact_run(
                 self._summarize_run(
                     initial_run,
@@ -497,6 +717,9 @@ class ExecutionRunner:
                     ended_at,
                     saw_engine_crash=True,
                     forced_status=RunStatus.INTERRUPTED,
+                    unresolved_workers=unresolved_workers,
+                    teardown_pending=teardown_pending,
+                    termination_modes=termination_modes,
                 )
             )
             try:
@@ -510,9 +733,17 @@ class ExecutionRunner:
                 signal.signal(signal.SIGTERM, prev_sigterm)
 
         ended_at = datetime.now(UTC)
-        safe_events = [redact_event(ev) for ev in all_events]
+        safe_events = [redact_event(ev, sanitize_paths=True) for ev in all_events]
         final_run = redact_run(
-            self._summarize_run(initial_run, safe_events, ended_at, saw_engine_crash)
+            self._summarize_run(
+                initial_run,
+                safe_events,
+                ended_at,
+                saw_engine_crash,
+                unresolved_workers=unresolved_workers,
+                teardown_pending=teardown_pending,
+                termination_modes=termination_modes,
+            )
         )
         self._store.update_run(final_run)
         self._dispatch_notifications(final_run, safe_events)
@@ -526,6 +757,9 @@ class ExecutionRunner:
         saw_engine_crash: bool,
         *,
         forced_status: RunStatus | None = None,
+        unresolved_workers: Sequence[str] = (),
+        teardown_pending: Sequence[str] = (),
+        termination_modes: Mapping[str, str] | None = None,
     ) -> RunRecord:
         passed = sum(1 for ev in events if ev.status == EventStatus.PASSED)
         failed = sum(1 for ev in events if ev.status == EventStatus.FAILED)
@@ -535,7 +769,7 @@ class ExecutionRunner:
 
         if forced_status is not None:
             status = forced_status
-        elif saw_engine_crash or errored > 0:
+        elif saw_engine_crash or errored > 0 or unresolved_workers:
             status = RunStatus.ERROR
         elif failed > 0:
             status = RunStatus.FAILED
@@ -548,6 +782,12 @@ class ExecutionRunner:
             meta["warn_events"] = warn_count
         if forced_status == RunStatus.INTERRUPTED:
             meta["interrupted"] = True
+        if unresolved_workers:
+            meta["execution_unresolved"] = True
+            meta["workers_still_stopping"] = list(unresolved_workers)
+            meta["teardown_pending"] = list(teardown_pending)
+        if termination_modes:
+            meta["termination_modes"] = dict(termination_modes)
         return initial.model_copy(
             update={
                 "status": status,
@@ -568,7 +808,7 @@ class ExecutionRunner:
         events: Sequence[EventSchemaV1],
     ) -> None:
         safe_run = redact_run(run)
-        events_tuple = tuple(redact_event(ev) for ev in events)
+        events_tuple = tuple(redact_event(ev, sanitize_paths=True) for ev in events)
         for meta in self._registry.list_notifiers():
             cfg = self._config.notifiers.get(meta.name)
             if cfg is None or not cfg.enabled:

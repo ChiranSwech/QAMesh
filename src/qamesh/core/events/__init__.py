@@ -6,6 +6,7 @@ from qamesh.core.events.redaction import (
     redact_execution_error,
     redact_path,
     redact_run,
+    resolve_evidence_file,
 )
 from qamesh.core.events.schema_v1 import (
     EVENT_SCHEMA_VERSION,
@@ -67,5 +68,6 @@ __all__ = [
     "redact_execution_error",
     "redact_path",
     "redact_run",
+    "resolve_evidence_file",
     "should_propagate_trace",
 ]

@@ -964,6 +964,9 @@ class QAMeshMCPService:
         approved_by: str | None = None
         approved_at: str | None = None
         approved_channel: str | None = None
+        approved_identity_verified: bool | None = None
+        approved_identity_source: str | None = None
+        claimed_approver: str | None = None
         if output_path is not None:
             policy.require_author("generate_test_draft(output_path=...)")
             _ = approved  # Caller-supplied boolean is never accepted as sole approval.
@@ -986,6 +989,9 @@ class QAMeshMCPService:
             approved_by = verification.approver
             approved_at = datetime.now(UTC).isoformat()
             approved_channel = verification.channel
+            approved_identity_verified = verification.identity_verified
+            approved_identity_source = verification.identity_source
+            claimed_approver = verification.claimed_approver
 
         return {
             "exploration_id": trace.exploration_id,
@@ -994,6 +1000,9 @@ class QAMeshMCPService:
             "approved_by": approved_by,
             "approved_at": approved_at,
             "approved_channel": approved_channel,
+            "approved_identity_verified": approved_identity_verified,
+            "approved_identity_source": approved_identity_source,
+            "claimed_approver": claimed_approver,
             "requires_approval": True,
             "content": rendered,
         }

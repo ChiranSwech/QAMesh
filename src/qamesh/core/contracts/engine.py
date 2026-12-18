@@ -95,14 +95,27 @@ class EngineContext:
     shared_state: dict[str, Any] = field(default_factory=dict[str, Any])
     ai_providers: dict[str, Any] = field(default_factory=dict[str, Any])
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    finalized_event: threading.Event = field(default_factory=threading.Event)
     deadline_monotonic: float | None = None
     _cancel_hooks: list[Callable[[], None]] = field(
         default_factory=list[Callable[[], None]], repr=False
     )
     _hook_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
+    @property
+    def is_finalized(self) -> bool:
+        """Return True once the parent runner has closed or finalized this run context."""
+        return self.finalized_event.is_set()
+
+    def mark_finalized(self) -> None:
+        """Mark the context finalized so late workers stop emitting or recording state."""
+        self.finalized_event.set()
+        self.cancel_event.set()
+
     def emit(self, event: EventSchemaV1) -> None:
-        """Emit an event incrementally during execution if a callback is attached."""
+        """Emit an event incrementally during execution if a callback is active."""
+        if self.finalized_event.is_set():
+            return
         if self.on_event is not None:
             self.on_event(event)
 
@@ -117,7 +130,7 @@ class EngineContext:
 
     def check_cancelled(self) -> None:
         """Raise InterruptedError or TimeoutError if cancellation/deadline triggered."""
-        if self.cancel_event.is_set():
+        if self.cancel_event.is_set() or self.finalized_event.is_set():
             if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
                 raise TimeoutError("Execution exceeded configured timeout_seconds")
             raise InterruptedError("Execution was cancelled")

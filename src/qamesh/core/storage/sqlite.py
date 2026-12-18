@@ -291,7 +291,7 @@ class SQLiteStore:
                 )
                 with conn:
                     for raw_event in events:
-                        event = redact_event(raw_event)
+                        event = redact_event(raw_event, sanitize_paths=True)
                         if upsert:
                             keep_ids = [ref.evidence_id for ref in event.evidence]
                             if keep_ids:

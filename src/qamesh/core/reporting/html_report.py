@@ -12,7 +12,7 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config.loader import redact_secrets
-from qamesh.core.events.redaction import redact_event, redact_run
+from qamesh.core.events.redaction import redact_event, redact_run, resolve_evidence_file
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EvidenceKind,
@@ -84,11 +84,12 @@ def _encode_inline_image(
     if not is_image or remaining_budget <= 0:
         return None, 0
 
-    raw_src = Path(ref.path)
-    src_path = (
-        (root_dir / raw_src) if (root_dir is not None and not raw_src.is_absolute()) else raw_src
+    src_path = resolve_evidence_file(
+        ref,
+        root_dir=root_dir,
+        allowed_dirs=allowed_dirs,
     )
-    if not src_path.is_file():
+    if src_path is None or not src_path.is_file():
         return None, 0
     if not _is_within_allowed_dirs(src_path, allowed_dirs):
         return None, 0
