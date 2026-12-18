@@ -52,6 +52,17 @@ def _extract_host_and_port(host_header: str) -> tuple[str, int | None] | None:
     return hostname, port
 
 
+def is_wildcard_host(host: str) -> bool:
+    """Return True if *host* represents a wildcard remote interface (`0.0.0.0` or `::`)."""
+    normalized = host.strip().lower().strip("[]").rstrip(".")
+    if normalized in {"0.0.0.0", "::"}:
+        return True
+    try:
+        return bool(ipaddress.ip_address(normalized).is_unspecified)
+    except ValueError:
+        return False
+
+
 def is_loopback_host(host: str) -> bool:
     """Return True if *host* refers to a local loopback interface."""
     normalized = host.strip().lower().strip("[]").rstrip(".")
@@ -82,15 +93,28 @@ def validate_http_bind_security(
     host: str,
     auth_token: str | None = None,
     allow_insecure_remote: bool = False,
+    allowed_hosts: Sequence[str] = (),
+    environment: str = "local",
     service_name: str = "QAMesh HTTP server",
 ) -> str | None:
-    """Fail closed when binding an HTTP server non-locally without authentication."""
+    """Fail closed when binding an HTTP server non-locally without auth/Host allowlist."""
+    has_explicit_hosts = any(item.strip() for item in allowed_hosts)
+    if is_wildcard_host(host) and not has_explicit_hosts:
+        raise ValueError(
+            f"Refusing to bind {service_name} to wildcard address '{host}' without an explicit "
+            "Host allowlist. Pass --allowed-host (or configure mcp.allowed_hosts)."
+        )
     resolved_token = resolve_server_auth_token(auth_token)
+    if allow_insecure_remote and environment.strip().lower() in {"prod", "production", "staging"}:
+        raise ValueError(
+            f"Refusing --allow-insecure-remote for {service_name} in environment "
+            f"'{environment}'; insecure remote mode is restricted to local/development mode."
+        )
     if not is_loopback_host(host) and resolved_token is None and not allow_insecure_remote:
         raise ValueError(
             f"Refusing to bind {service_name} to non-loopback host '{host}' without "
             f"authentication. Pass --auth-token (or set {SERVER_TOKEN_ENV_VAR}), bind to "
-            "127.0.0.1/localhost, or explicitly pass --allow-insecure-remote."
+            "127.0.0.1/localhost, or explicitly pass --allow-insecure-remote (dev-only)."
         )
     return resolved_token
 
@@ -124,15 +148,6 @@ def is_allowed_host(
     if parsed is None:
         return False
     hostname, port = parsed
-    canonical_netloc = (
-        f"[{hostname}]:{port}"
-        if ":" in hostname and port is not None
-        else f"[{hostname}]"
-        if ":" in hostname
-        else f"{hostname}:{port}"
-        if port is not None
-        else hostname
-    )
 
     allowed_patterns = [item.strip().lower() for item in extra_allowed_hosts if item.strip()]
     for pattern in allowed_patterns:
@@ -154,13 +169,11 @@ def is_allowed_host(
     if is_loopback_host(bound_host):
         return is_loopback_host(hostname)
 
-    norm_bound = bound_host.strip().lower().strip("[]").rstrip(".")
-    if norm_bound in {"0.0.0.0", "::"}:
-        # When wildcard bind specifies an allowlist, reject hosts outside it.
-        if allowed_patterns:
-            return False
-        return bool(canonical_netloc)
+    if is_wildcard_host(bound_host):
+        # Wildcard remote binds MUST fail closed unless Host matches an explicit allowlist.
+        return False
 
+    norm_bound = bound_host.strip().lower().strip("[]").rstrip(".")
     return hostname == norm_bound
 
 

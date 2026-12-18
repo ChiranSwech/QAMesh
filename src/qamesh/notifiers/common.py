@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from qamesh.core.config import redact_secrets, redact_text
 from qamesh.core.contracts.notifier import NotificationPayload
+from qamesh.core.events.redaction import redact_path
 from qamesh.core.events.schema_v1 import EventSchemaV1, EventStatus, RunRecord, RunStatus
 
 NotifierTrigger = Literal["always", "on_failure", "on_error"]
@@ -91,7 +92,9 @@ def extract_failure_clusters(events: Sequence[EventSchemaV1]) -> list[dict[str, 
                 "engines": sorted({e.engine_name for e in items}),
                 "layers": sorted({e.layer.value for e in items}),
                 "test_cases": [f"{e.suite_name}::{e.test_case}" for e in items],
-                "evidence_paths": sorted({ref.path for e in items for ref in e.evidence}),
+                "evidence_paths": sorted(
+                    {redact_path(ref.path) for e in items for ref in e.evidence}
+                ),
             }
         )
 

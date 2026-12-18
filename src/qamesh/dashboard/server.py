@@ -98,14 +98,16 @@ def create_dashboard_server(
 ) -> DashboardServer:
     """Create a ThreadingHTTPServer serving live SQLite telemetry and dashboard UI."""
     effective_allow_insecure = allow_insecure_remote or cfg.mcp.allow_insecure_remote
+    merged_origins = tuple([*cfg.mcp.allowed_origins, *allowed_origins])
+    merged_hosts = tuple([*cfg.mcp.allowed_hosts, *allowed_hosts])
     resolved_token = validate_http_bind_security(
         host=host,
         auth_token=auth_token,
         allow_insecure_remote=effective_allow_insecure,
+        allowed_hosts=merged_hosts,
+        environment=cfg.environment,
         service_name="QAMesh Dashboard server",
     )
-    merged_origins = tuple([*cfg.mcp.allowed_origins, *allowed_origins])
-    merged_hosts = tuple([*cfg.mcp.allowed_hosts, *allowed_hosts])
 
     resolved_root = (root_dir or Path.cwd()).resolve()
     resolved_db = (

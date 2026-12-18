@@ -12,6 +12,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from qamesh.core.execution.approval import (
+    compute_proposal_approval_digest,
+    resolve_approval_secret,
+    resolve_approver_identity,
+    validate_healing_patch_target,
+    verify_proposal_approval_digest,
+    verify_trusted_approval,
+)
 from qamesh.core.execution.locks import SessionLockManager
 from qamesh.engines.explore.models import (
     CapturedExplorationStep,
@@ -311,16 +319,7 @@ def _locate_and_replace_selector(
 
 
 def _resolve_target_within_root(target_file: Path, root_dir: Path) -> Path:
-    resolved_root = root_dir.resolve()
-    candidate = target_file if target_file.is_absolute() else (resolved_root / target_file)
-    resolved_target = candidate.resolve()
-    if not resolved_target.is_relative_to(resolved_root):
-        raise ValueError(
-            f"Refusing to patch target file outside workspace root '{resolved_root}': {target_file}"
-        )
-    if not resolved_target.is_file():
-        raise ValueError(f"Target file for healing patch does not exist: {resolved_target}")
-    return resolved_target
+    return validate_healing_patch_target(target_file, root_dir=root_dir)
 
 
 def apply_or_update_healing_proposal(
@@ -332,9 +331,13 @@ def apply_or_update_healing_proposal(
     target_file: Path | None = None,
     apply_patch: bool = False,
     approved: bool = False,
-    actor: str = "human",
+    approval_token: str | None = None,
+    configured_approval_secret: str | None = None,
+    interactive_confirmed: bool = False,
+    channel: Literal["cli", "mcp", "python"] = "python",
+    actor: str | None = None,
 ) -> dict[str, Any]:
-    """Approve, reject, or apply a HealingProposal without altering historical run failures."""
+    """Approve, reject, or apply a HealingProposal behind a trusted approval boundary."""
     if not proposal_file.is_file():
         raise ValueError(f"Proposal artifact not found: {proposal_file}")
 
@@ -379,17 +382,37 @@ def apply_or_update_healing_proposal(
             "pass proposal_id explicitly."
         )
 
-    if decision == "approved" and not approved:
-        raise ValueError(
-            "Approving or applying a healing proposal requires explicit confirmation "
-            "(approved=True)."
+    if decision == "approved" and not apply_patch:
+        verification = verify_trusted_approval(
+            action="approve_healing_proposal",
+            channel=channel,
+            approval_token=approval_token,
+            configured_secret=configured_approval_secret,
+            interactive_confirmed=interactive_confirmed,
+            explicit_approver=actor,
         )
+    elif apply_patch:
+        if decision == "rejected":
+            raise ValueError("Cannot pass apply_patch=True when decision='rejected'.")
+        verification = verify_trusted_approval(
+            action="apply_healing_proposal",
+            channel=channel,
+            approval_token=approval_token,
+            configured_secret=configured_approval_secret,
+            interactive_confirmed=interactive_confirmed,
+            explicit_approver=actor,
+        )
+    else:
+        verification = None
 
+    resolved_actor = (
+        verification.approver if verification is not None else resolve_approver_identity(actor)
+    )
     lock_dir = root_dir.resolve() / ".qamesh" / ".locks"
     locks = SessionLockManager(lock_dir=lock_dir)
     lock_key = f"healing:{proposal_file.resolve()}"
 
-    with locks.hold(lock_key, actor, wait_timeout_seconds=5.0):
+    with locks.hold(lock_key, resolved_actor, wait_timeout_seconds=5.0):
         selected = proposals[target_idx]
         if selected.status not in _VALID_HEALING_STATUSES:
             raise ValueError(
@@ -401,61 +424,112 @@ def apply_or_update_healing_proposal(
                 f"Only 'pending_approval' proposals can be rejected "
                 f"(current status: '{selected.status}')."
             )
+        if not apply_patch and decision == "approved" and selected.status != "pending_approval":
+            raise ValueError(
+                f"Healing proposal '{selected.proposal_id}' has status '{selected.status}' "
+                "and is already approved."
+            )
+        if apply_patch and selected.status != "approved":
+            raise ValueError(
+                f"Healing proposal '{selected.proposal_id}' has status '{selected.status}'; "
+                "explicit human review (status='approved') is required before applying changes."
+            )
 
         now_iso = datetime.now(UTC).isoformat()
 
         applied = False
         applied_target: str | None = selected.applied_target_file
+        backup_path_str: str | None = selected.original_backup_path
         updated_diff = selected.patch_diff
+        approved_by_out = selected.approved_by
+        approved_at_out = selected.approved_at
+        approved_channel_out = selected.approved_channel
+        approval_digest_out = selected.approval_digest
 
         if decision == "rejected":
             new_status: Literal["pending_approval", "approved", "applied", "rejected"] = "rejected"
+            approved_by_out = resolved_actor
+            approved_at_out = now_iso
+            approved_channel_out = f"{channel}:reject"
+        elif apply_patch:
+            secret = resolve_approval_secret(configured_approval_secret)
+            verify_proposal_approval_digest(
+                expected_digest=selected.approval_digest,
+                proposal_id=selected.proposal_id,
+                target_test=selected.target_test,
+                original_selector=selected.original_selector,
+                proposed_selector=selected.proposed_selector,
+                approved_by=selected.approved_by,
+                approved_at=selected.approved_at,
+                secret=secret,
+            )
+            _ = approved  # Caller-supplied boolean is never relied on for authorization.
+            candidate_target = target_file
+            if candidate_target is None:
+                inferred = (root_dir / selected.target_test).resolve()
+                if inferred.is_file() and inferred.is_relative_to(root_dir.resolve()):
+                    candidate_target = inferred
+            if candidate_target is None:
+                raise ValueError(
+                    "Applying a healing proposal requires --target-file pointing to an "
+                    "existing file under the workspace root."
+                )
+            resolved_target = _resolve_target_within_root(candidate_target, root_dir)
+            orig_text = resolved_target.read_text(encoding="utf-8")
+            patched_text = _locate_and_replace_selector(
+                orig_text,
+                selected.original_selector,
+                selected.proposed_selector,
+                target_path=resolved_target,
+            )
+            if patched_text is None:
+                raise ValueError(
+                    f"Original selector {selected.original_selector!r} was not found as a "
+                    f"complete selector literal in '{resolved_target}'."
+                )
+            backups_dir = root_dir.resolve() / ".qamesh" / "healing-backups"
+            backups_dir.mkdir(parents=True, exist_ok=True)
+            backup_file = backups_dir / f"{selected.proposal_id}_{resolved_target.name}.orig"
+            _atomic_write_text(backup_file, orig_text)
+            backup_path_str = str(backup_file)
+            _atomic_write_text(resolved_target, patched_text)
+            diff_lines = difflib.unified_diff(
+                orig_text.splitlines(keepends=True),
+                patched_text.splitlines(keepends=True),
+                fromfile=f"a/{resolved_target.name}",
+                tofile=f"b/{resolved_target.name}",
+            )
+            rendered_diff = "".join(diff_lines)
+            if rendered_diff:
+                updated_diff = rendered_diff
+            new_status = "applied"
+            applied = True
+            applied_target = str(resolved_target)
         else:
             new_status = "approved"
-            if apply_patch:
-                candidate_target = target_file
-                if candidate_target is None:
-                    inferred = (root_dir / selected.target_test).resolve()
-                    if inferred.is_file() and inferred.is_relative_to(root_dir.resolve()):
-                        candidate_target = inferred
-                if candidate_target is None:
-                    raise ValueError(
-                        "Applying a healing proposal requires --target-file pointing to an "
-                        "existing file under the workspace root."
-                    )
-                resolved_target = _resolve_target_within_root(candidate_target, root_dir)
-                orig_text = resolved_target.read_text(encoding="utf-8")
-                patched_text = _locate_and_replace_selector(
-                    orig_text,
-                    selected.original_selector,
-                    selected.proposed_selector,
-                    target_path=resolved_target,
-                )
-                if patched_text is None:
-                    raise ValueError(
-                        f"Original selector {selected.original_selector!r} was not found as a "
-                        f"complete selector literal in '{resolved_target}'."
-                    )
-                _atomic_write_text(resolved_target, patched_text)
-                diff_lines = difflib.unified_diff(
-                    orig_text.splitlines(keepends=True),
-                    patched_text.splitlines(keepends=True),
-                    fromfile=f"a/{resolved_target.name}",
-                    tofile=f"b/{resolved_target.name}",
-                )
-                rendered_diff = "".join(diff_lines)
-                if rendered_diff:
-                    updated_diff = rendered_diff
-                new_status = "applied"
-                applied = True
-                applied_target = str(resolved_target)
+            assert verification is not None
+            approved_by_out = verification.approver
+            approved_at_out = now_iso
+            approved_channel_out = verification.channel
+            approval_digest_out = compute_proposal_approval_digest(
+                proposal_id=selected.proposal_id,
+                target_test=selected.target_test,
+                original_selector=selected.original_selector,
+                proposed_selector=selected.proposed_selector,
+                approved_by=approved_by_out,
+                approved_at=approved_at_out,
+                secret=verification.secret_used,
+            )
 
         updated = selected.model_copy(
             update={
                 "status": new_status,
-                "approved_by": actor,
-                "approved_at": now_iso,
+                "approved_by": approved_by_out,
+                "approved_at": approved_at_out,
+                "approved_channel": approved_channel_out,
+                "approval_digest": approval_digest_out,
                 "applied_target_file": applied_target,
+                "original_backup_path": backup_path_str,
                 "patch_diff": updated_diff,
                 "original_failure_preserved": True,
             }
@@ -484,8 +558,10 @@ def apply_or_update_healing_proposal(
         "confidence": updated.confidence,
         "approved_by": updated.approved_by,
         "approved_at": updated.approved_at,
+        "approved_channel": updated.approved_channel,
         "applied": applied,
         "applied_target_file": updated.applied_target_file,
+        "original_backup_path": updated.original_backup_path,
         "patch_diff": updated.patch_diff,
         "proposal_file": str(proposal_file),
         "original_failure_preserved": True,

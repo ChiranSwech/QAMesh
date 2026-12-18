@@ -248,11 +248,31 @@ def test_http_bind_and_request_security_helpers(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(ValueError, match="Refusing to bind"):
         validate_http_bind_security(host="0.0.0.0")
 
-    assert validate_http_bind_security(host="0.0.0.0", auth_token="tok-123") == "tok-123"
-    assert validate_http_bind_security(host="0.0.0.0", allow_insecure_remote=True) is None
+    with pytest.raises(ValueError, match="Host allowlist"):
+        validate_http_bind_security(host="0.0.0.0", auth_token="tok-123")
+
+    assert (
+        validate_http_bind_security(
+            host="0.0.0.0",
+            auth_token="tok-123",
+            allowed_hosts=("app.internal",),
+        )
+        == "tok-123"
+    )
+    assert (
+        validate_http_bind_security(
+            host="0.0.0.0",
+            allow_insecure_remote=True,
+            allowed_hosts=("app.internal",),
+        )
+        is None
+    )
 
     monkeypatch.setenv("QAMESH_SERVER_TOKEN", "env-tok-999")
-    assert validate_http_bind_security(host="0.0.0.0") == "env-tok-999"
+    assert (
+        validate_http_bind_security(host="0.0.0.0", allowed_hosts=("app.internal",))
+        == "env-tok-999"
+    )
 
     assert verify_bearer_authorization("Bearer env-tok-999", "env-tok-999") is True
     assert verify_bearer_authorization("bearer env-tok-999", "env-tok-999") is True
@@ -262,7 +282,16 @@ def test_http_bind_and_request_security_helpers(monkeypatch: pytest.MonkeyPatch)
 
     assert is_allowed_host("127.0.0.1:8780", bound_host="127.0.0.1") is True
     assert is_allowed_host("evil.example:8780", bound_host="127.0.0.1") is False
-    assert is_allowed_host("app.internal:8780", bound_host="0.0.0.0") is True
+    # Wildcard remote bindings MUST fail closed without an explicit allowlist
+    assert is_allowed_host("app.internal:8780", bound_host="0.0.0.0") is False
+    assert (
+        is_allowed_host(
+            "app.internal:8780",
+            bound_host="0.0.0.0",
+            extra_allowed_hosts=("app.internal",),
+        )
+        is True
+    )
 
     assert is_allowed_origin(None, host_header="127.0.0.1:8780", bound_host="127.0.0.1") is True
     assert (

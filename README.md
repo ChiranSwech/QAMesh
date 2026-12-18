@@ -589,7 +589,7 @@ Auto-activates specialized panels whenever matching layer evidence is present:
 ### 5. Run Comparison (Baseline Diff) & Report Utilities
 - Compare any **Baseline Run A** against **Target Run B** to isolate **New Regressions** (`Pass -> Fail`), **Fixes Verified** (`Fail -> Pass`), added/removed tests, and per-test duration deltas (`> +200 ms` highlighted).
 - **Standalone & React Dashboard Parity:** Both views render matching KPI strips (including **P95 Latency** and status breakdown donuts), **SLA Gate** verdicts alongside `p90`/`p95`/checks telemetry in Performance, `expected_output` metrics in AI Evals, and matching `Added` / `Removed` / `> +200 ms` duration-delta comparisons.
-- **Explicit Healing Approval (`explore approve`):** Selector repair proposals (`HealingProposal`) follow a locked `pending_approval -> approved -> applied | rejected` state machine (`qamesh explore approve <proposal_file> --approved --target-file ...`), using atomic temp-file writes and quote-safe literal-only selector replacement without mutating historical failure records.
+- **Explicit Healing Approval (`explore approve`):** Selector repair proposals (`HealingProposal`) follow a trusted two-step `pending_approval -> approved -> applied | rejected` state machine (`qamesh explore approve <proposal_file>`, then `--apply --target-file ...`), requiring interactive human confirmation or an out-of-band `--approval-token` (`QAMESH_APPROVAL_TOKEN` / `mcp.approval_token`), recording authentic OS operator identity (`approved_by`), UTC timestamp (`approved_at`), and proposal integrity digest, preserving original test backups under `.qamesh/healing-backups/`, and applying literal-only selector replacements without mutating historical failure records.
 
 ---
 
@@ -621,10 +621,10 @@ Example `.mcp.json` / client entry:
 }
 ```
 
-MCP tools expose deterministic execution and triage across all layers—including `run_suite`, `run_test`, `run_mobile_suite` (Mobilewright native RPC or TS bridge), `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`, `explore_device`, `compare_devices`, `inspect_failure`, and `correlate_evidence`—governed by `mcp.permission_profile`, fail-closed `Host`/`Origin` and Bearer auth checks, `http(s)`/`ws(s)` URL scheme filtering, closed runtime command/env override policies (`ExecutionPolicy`), and workspace/artifacts path confinement:
+MCP tools expose deterministic execution and triage across all layers—including `run_suite`, `run_test`, `run_mobile_suite` (Mobilewright native RPC or TS bridge), `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`, `explore_device`, `compare_devices`, `inspect_failure`, and `correlate_evidence`—governed by `mcp.permission_profile`, fail-closed wildcard `Host` allowlists (`--allowed-host` / `mcp.allowed_hosts`), development-only `--allow-insecure-remote`, independent Bearer authentication, optional-`Origin` non-browser client compatibility, `http(s)`/`ws(s)` URL scheme filtering, closed runtime command/env override policies (`ExecutionPolicy`), and workspace/artifacts path confinement:
 - **`read_only`:** Inspection, trends, flakiness, route discovery, and failure clustering only.
 - **`execute`:** Permits deterministic test/suite/mobile/a11y/k6/evals/exploration execution and non-overwriting Markdown/HTML/JSON report generation (`open_report`).
-- **`author`:** Enables writing compiled test drafts to disk via `generate_test_draft` and overwriting or writing arbitrary non-report files when `approved=True` is explicitly passed.
+- **`author`:** Enables writing compiled test drafts to restricted test directories (`tests/`, `e2e/`, `qa/`, `.qamesh/generated/`) via `generate_test_draft` and reviewing/applying `approve_healing_proposal` when backed by an out-of-band `approval_token` matching `QAMESH_APPROVAL_TOKEN` / `mcp.approval_token`.
 
 ### Enterprise Notifiers (`qamesh.notifiers`)
 

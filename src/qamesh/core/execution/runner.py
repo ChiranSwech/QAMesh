@@ -323,6 +323,7 @@ class ExecutionRunner:
                     name=f"qamesh-engine-{name}",
                     daemon=True,
                 )
+                grace_seconds = float(self._config.execution.cancel_grace_seconds)
                 timed_out = False
                 interrupted_here = False
                 worker.start()
@@ -335,11 +336,7 @@ class ExecutionRunner:
                             break
 
                     if timed_out:
-                        grace_deadline = time.monotonic() + 2.0
-                        while (
-                            not worker_done.wait(timeout=0.05) and time.monotonic() < grace_deadline
-                        ):
-                            pass
+                        worker.join(timeout=grace_seconds)
                         if result_holder:
                             res = result_holder[0]
                             for ev in res.events:
@@ -366,6 +363,7 @@ class ExecutionRunner:
                             with suppress(StorageError):
                                 _record_event(timeout_event)
                     elif exc_holder:
+                        worker.join(timeout=0.5)
                         raised_exc = exc_holder[0]
                         if isinstance(raised_exc, KeyboardInterrupt):
                             raise KeyboardInterrupt from raised_exc
@@ -390,6 +388,7 @@ class ExecutionRunner:
                         with suppress(StorageError):
                             _record_event(crash_event)
                     elif result_holder:
+                        worker.join(timeout=0.5)
                         result = result_holder[0]
                         for ev in result.events:
                             _record_event(ev)
@@ -399,7 +398,7 @@ class ExecutionRunner:
                     interrupted_here = True
                     saw_engine_crash = True
                     context.trigger_cancel()
-                    worker_done.wait(timeout=0.5)
+                    worker.join(timeout=grace_seconds)
                     if result_holder:
                         res = result_holder[0]
                         for ev in res.events:
@@ -423,32 +422,64 @@ class ExecutionRunner:
                         _record_event(interrupted_event)
                     raise
                 finally:
-                    try:
-                        adapter.teardown(context)
-                    except Exception as teardown_exc:
+                    if worker.is_alive():
+                        # Freeze late emissions immediately and never invoke teardown
+                        # concurrently while setup()/execute() is still active.
+                        closed_event.set()
                         saw_engine_crash = True
-                        logger.exception("Teardown failed for engine '%s'", name)
-                        teardown_event = EventSchemaV1(
+                        logger.error(
+                            "Engine '%s' worker failed to stop within %.2fs cancel grace; "
+                            "skipping unsafe concurrent teardown",
+                            name,
+                            grace_seconds,
+                        )
+                        stall_event = EventSchemaV1(
                             run_id=run_id,
                             trace_id=resolved_trace_id,
                             engine_name=name,
                             layer=adapter.metadata.layer,
                             suite_name=suite_name,
-                            test_case=f"{name}::teardown",
+                            test_case=f"{name}::worker_stall",
                             status=EventStatus.ERROR,
                             environment=self._config.environment,
                             error=ExecutionError(
-                                error_type=type(teardown_exc).__name__,
-                                message=redact_text(str(teardown_exc)) or "Engine teardown failed",
+                                error_type="WorkerCancellationTimeoutError",
+                                message=(
+                                    f"Engine '{name}' did not stop within {grace_seconds:.2f}s; "
+                                    "teardown skipped to avoid concurrent state."
+                                ),
                             ),
                         )
                         with suppress(StorageError):
-                            _record_event(teardown_event)
-                    finally:
-                        active_contexts.clear()
-                        with emit_lock:
-                            closed_event.set()
-                            all_events.extend(engine_events)
+                            _record_event(stall_event)
+                    else:
+                        try:
+                            adapter.teardown(context)
+                        except Exception as teardown_exc:
+                            saw_engine_crash = True
+                            logger.exception("Teardown failed for engine '%s'", name)
+                            teardown_event = EventSchemaV1(
+                                run_id=run_id,
+                                trace_id=resolved_trace_id,
+                                engine_name=name,
+                                layer=adapter.metadata.layer,
+                                suite_name=suite_name,
+                                test_case=f"{name}::teardown",
+                                status=EventStatus.ERROR,
+                                environment=self._config.environment,
+                                error=ExecutionError(
+                                    error_type=type(teardown_exc).__name__,
+                                    message=(
+                                        redact_text(str(teardown_exc)) or "Engine teardown failed"
+                                    ),
+                                ),
+                            )
+                            with suppress(StorageError):
+                                _record_event(teardown_event)
+                    active_contexts.clear()
+                    with emit_lock:
+                        closed_event.set()
+                        all_events.extend(engine_events)
 
                 if interrupted_here or timed_out:
                     break

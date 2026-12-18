@@ -12,6 +12,7 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config.loader import redact_secrets
+from qamesh.core.events.redaction import redact_event, redact_run
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EvidenceKind,
@@ -328,13 +329,16 @@ def format_run_report_html(
         "environment": report.run.environment,
         "active_run_id": report.run.run_id,
         "config": redact_secrets(config_redacted or {}),
-        "runs": [report.run.model_dump(mode="json")],
+        "runs": [redact_run(report.run).model_dump(mode="json")],
         "trends": trends,
         "flakiness": flakiness,
         "run_details": {
             report.run.run_id: {
                 "report": report.model_dump(mode="json"),
-                "events": [ev.model_dump(mode="json") for ev in resolved_events],
+                "events": [
+                    redact_event(ev, sanitize_paths=True).model_dump(mode="json")
+                    for ev in resolved_events
+                ],
                 "evidence_excerpts": excerpts,
                 "evidence_urls": media_urls,
             }
@@ -384,7 +388,7 @@ def build_standalone_html_from_store(
         excerpts, media_urls = _collect_evidence_bundle(evs, allowed_dirs=allowed_dirs)
         run_details[run.run_id] = {
             "report": rep.model_dump(mode="json"),
-            "events": [ev.model_dump(mode="json") for ev in evs],
+            "events": [redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in evs],
             "evidence_excerpts": excerpts,
             "evidence_urls": media_urls,
         }
@@ -427,7 +431,7 @@ def build_standalone_html_from_store(
         "environment": environment,
         "active_run_id": target_runs[0].run_id if target_runs else None,
         "config": redact_secrets(config_redacted or {}),
-        "runs": [r.model_dump(mode="json") for r in target_runs],
+        "runs": [redact_run(r).model_dump(mode="json") for r in target_runs],
         "trends": trends_dump,
         "flakiness": flakiness_dump,
         "run_details": run_details,

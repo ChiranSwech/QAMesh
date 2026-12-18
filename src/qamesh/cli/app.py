@@ -32,7 +32,14 @@ from qamesh.core.events import (
     redact_event,
     redact_run,
 )
-from qamesh.core.execution import ExecutionPolicy, ExecutionRunner, ExecutionRunnerError
+from qamesh.core.execution import (
+    APPROVAL_TOKEN_ENV_VAR,
+    ExecutionPolicy,
+    ExecutionPolicyError,
+    ExecutionRunner,
+    ExecutionRunnerError,
+    PermissionDeniedError,
+)
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
 from qamesh.core.reporting import (
@@ -519,7 +526,9 @@ def run(
         _print_json(
             {
                 "run": redact_run(run_record).model_dump(mode="json"),
-                "events": [redact_event(ev).model_dump(mode="json") for ev in events],
+                "events": [
+                    redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in events
+                ],
             }
         )
     else:
@@ -661,7 +670,9 @@ def show_run_cmd(
         _print_json(
             {
                 "run": redact_run(run_record).model_dump(mode="json"),
-                "events": [redact_event(ev).model_dump(mode="json") for ev in events],
+                "events": [
+                    redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in events
+                ],
             }
         )
         return
@@ -677,7 +688,7 @@ def show_run_cmd(
     )
     typer.echo("Events:")
     for raw_ev in events:
-        ev = redact_event(raw_ev)
+        ev = redact_event(raw_ev, sanitize_paths=True)
         raw_tp = ev.metadata.get("traceparent")
         if isinstance(raw_tp, str) and raw_tp:
             tp = raw_tp
@@ -1295,12 +1306,28 @@ def explore_approve_command(
     ] = False,
     approved: Annotated[
         bool,
-        typer.Option("--approved/--no-approved", help="Confirm approval or patch application."),
+        typer.Option("--approved/--no-approved", help="Require explicit approval confirmation."),
     ] = False,
     yes: Annotated[
         bool,
-        typer.Option("--yes", "-y", help="Confirm approval non-interactively."),
+        typer.Option(
+            "--yes",
+            "-y",
+            help="Deprecated flag; requires interactive confirmation or --approval-token.",
+        ),
     ] = False,
+    approval_token: Annotated[
+        str | None,
+        typer.Option(
+            "--approval-token",
+            envvar=APPROVAL_TOKEN_ENV_VAR,
+            help="Out-of-band approval token matching QAMESH_APPROVAL_TOKEN or mcp.approval_token.",
+        ),
+    ] = None,
+    approver: Annotated[
+        str | None,
+        typer.Option("--approver", help="Explicit operator identity recording the decision."),
+    ] = None,
     root: Annotated[
         Path | None,
         typer.Option("--root", help="Workspace root directory bounding target_file edits."),
@@ -1319,9 +1346,11 @@ def explore_approve_command(
 
     workspace_root = (root or Path.cwd()).resolve()
     allowed_roots: list[Path] = [workspace_root]
+    configured_secret: str | None = None
     try:
         cfg_file = config.resolve() if config is not None else find_config_file(cwd=workspace_root)
         cfg = load_config(config_path=cfg_file, cwd=workspace_root)
+        configured_secret = cfg.mcp.approval_token
         art_dir = (
             cfg.execution.artifacts_dir
             if cfg.execution.artifacts_dir.is_absolute()
@@ -1345,7 +1374,27 @@ def explore_approve_command(
         raise typer.Exit(code=2)
 
     decision: Literal["approved", "rejected"] = "rejected" if reject else "approved"
-    effective_approved = approved or yes
+    _ = (approved, yes)
+    interactive_confirmed = False
+    if decision == "approved" and not approval_token:
+        try:
+            prompt_action = (
+                "Apply approved healing patch" if apply_patch else "Approve healing proposal"
+            )
+            target_label = f" onto '{target_file}'" if apply_patch and target_file else ""
+            if not typer.confirm(f"{prompt_action}{target_label}?", default=False):
+                typer.echo(
+                    "Healing proposal action cancelled: human confirmation required.", err=True
+                )
+                raise typer.Exit(code=2)
+            interactive_confirmed = True
+        except typer.Abort as exc:
+            typer.echo(
+                "Healing proposal action failed: interactive confirmation or "
+                "--approval-token is required.",
+                err=True,
+            )
+            raise typer.Exit(code=2) from exc
 
     try:
         result = apply_or_update_healing_proposal(
@@ -1355,10 +1404,13 @@ def explore_approve_command(
             proposal_id=proposal_id,
             target_file=target_file,
             apply_patch=apply_patch,
-            approved=effective_approved,
-            actor="cli_human",
+            approval_token=approval_token,
+            configured_approval_secret=configured_secret,
+            interactive_confirmed=interactive_confirmed,
+            channel="cli",
+            actor=approver,
         )
-    except (ValueError, json.JSONDecodeError) as exc:
+    except (PermissionDeniedError, ExecutionPolicyError, ValueError, json.JSONDecodeError) as exc:
         typer.echo(f"Healing proposal action failed: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
@@ -1368,10 +1420,13 @@ def explore_approve_command(
 
     typer.echo(
         f"Healing proposal {result['proposal_id']} -> {result['status']} "
+        f"by {result.get('approved_by')} "
         f"(original_failure_preserved={result['original_failure_preserved']})"
     )
     if result.get("applied_target_file"):
         typer.echo(f"  patched: {result['applied_target_file']}")
+    if result.get("original_backup_path"):
+        typer.echo(f"  backup: {result['original_backup_path']}")
     if result.get("patch_diff"):
         typer.echo(result["patch_diff"])
 

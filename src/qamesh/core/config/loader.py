@@ -95,9 +95,18 @@ _INLINE_URL_QUERY_SECRET_RE = re.compile(
     r"x-amz-security-token)=)(?!\*{3}REDACTED\*{3})([^&\s\"'<>]+)"
 )
 _INLINE_ASSIGNMENT_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|passwd|api_key|apikey|api_token|secret|client_secret|auth_token|"
-    r"access_token|refresh_token|bearer_token|session_id|session_token|token|private_key)"
-    r"\s*[:=]\s*[\"']?)(?!\*{3}REDACTED\*{3})([^\"',\s\}\]\r\n]{4,})([\"']?)"
+    r"(?i)((?<![A-Za-z0-9])(?:password|passwd|api_key|apikey|api_token|secret|client_secret|"
+    r"auth_token|access_token|refresh_token|bearer_token|session_id|session_token|token|"
+    r"private_key)\s*[:=]\s*[\"']?)(?!\*{3}REDACTED\*{3})([^\"',\s\}\]\r\n]{4,})([\"']?)"
+)
+_INLINE_PROVIDER_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|"
+    r"AKIA[0-9A-Z]{16}"
+    r")"
 )
 _INLINE_WEBHOOK_URL_RE = re.compile(
     r"(https?://hooks\.slack\.com/services/)(?!\*{3}REDACTED\*{3})[^\s\"'<>]+|"
@@ -120,6 +129,7 @@ def redact_text(text: str) -> str:
     """Mask inline tokens, credentials, URL secrets, and cookie values in freeform text."""
     sanitized = _INLINE_BEARER_RE.sub(rf"\1{REDACTED_VALUE}", text)
     sanitized = _INLINE_JWT_RE.sub(REDACTED_VALUE, sanitized)
+    sanitized = _INLINE_PROVIDER_TOKEN_RE.sub(REDACTED_VALUE, sanitized)
     sanitized = _INLINE_BASIC_RE.sub(_redact_basic_match, sanitized)
     sanitized = _INLINE_HEADER_SECRET_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)
     sanitized = _INLINE_COOKIE_HEADER_RE.sub(rf"\1{REDACTED_VALUE}", sanitized)

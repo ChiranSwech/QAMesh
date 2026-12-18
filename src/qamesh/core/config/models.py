@@ -25,6 +25,7 @@ class ExecutionConfig(BaseModel):
 
     artifacts_dir: Path = Path(".qamesh/artifacts")
     default_timeout_seconds: float = Field(default=300.0, gt=0.0)
+    cancel_grace_seconds: float = Field(default=5.0, gt=0.0)
     fail_fast: bool = False
 
 
@@ -84,6 +85,7 @@ class MCPConfig(BaseModel):
     max_evidence_bytes: int = Field(default=65536, ge=1024, le=1048576)
     allow_command_overrides: bool = False
     allow_insecure_remote: bool = False
+    approval_token: str | None = None
     allowed_origins: list[str] = Field(default_factory=list)
     allowed_hosts: list[str] = Field(default_factory=list)
 

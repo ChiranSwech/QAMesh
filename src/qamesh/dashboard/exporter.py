@@ -11,7 +11,7 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
-from qamesh.core.events import EventStatus, redact_event, redact_run
+from qamesh.core.events import EventStatus, redact_event, redact_path, redact_run
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.reporting import (
@@ -129,7 +129,7 @@ def build_run_detail_payload(
 
     return {
         "report": report.model_dump(mode="json"),
-        "events": [redact_event(ev).model_dump(mode="json") for ev in events],
+        "events": [redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in events],
         "evidence_excerpts": excerpts,
         "evidence_urls": urls,
     }
@@ -320,7 +320,7 @@ def export_static_bundle(
                     artifacts_dir=resolved_artifacts,
                     root_dir=resolved_root,
                 ):
-                    rel_name = f"{ref.evidence_id}_{_safe_filename(src.name)}"
+                    rel_name = f"{ref.evidence_id}_{_safe_filename(redact_path(src.name))}"
                     dest = bundle_artifacts_dir / rel_name
                     if _copy_evidence_safe(
                         src,

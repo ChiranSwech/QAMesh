@@ -142,8 +142,8 @@ def test_mcp_and_dashboard_remote_http_fail_closed_and_enforce_auth_and_origin(
     cfg_path = _write_cfg(tmp_path)
     cfg = load_config(config_path=cfg_path)
 
-    # CLI refuses insecure non-loopback binds by default
-    mcp_fail = cli_runner.invoke(
+    # CLI refuses wildcard binds without allowlist and non-loopback binds without auth
+    mcp_wild_fail = cli_runner.invoke(
         app,
         [
             "mcp",
@@ -156,12 +156,39 @@ def test_mcp_and_dashboard_remote_http_fail_closed_and_enforce_auth_and_origin(
             str(cfg_path),
         ],
     )
+    assert mcp_wild_fail.exit_code == 2
+    assert "Host allowlist" in mcp_wild_fail.output
+
+    mcp_fail = cli_runner.invoke(
+        app,
+        [
+            "mcp",
+            "serve",
+            "--transport",
+            "streamable-http",
+            "--host",
+            "0.0.0.0",
+            "--allowed-host",
+            "qa.internal",
+            "--config",
+            str(cfg_path),
+        ],
+    )
     assert mcp_fail.exit_code == 2
     assert "auth-token" in mcp_fail.output
 
     dash_fail = cli_runner.invoke(
         app,
-        ["report", "serve", "--host", "0.0.0.0", "--config", str(cfg_path)],
+        [
+            "report",
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--allowed-host",
+            "qa.internal",
+            "--config",
+            str(cfg_path),
+        ],
     )
     assert dash_fail.exit_code == 2
     assert "auth-token" in dash_fail.output
@@ -173,9 +200,22 @@ def test_mcp_and_dashboard_remote_http_fail_closed_and_enforce_auth_and_origin(
     with pytest.raises(ValueError, match="Refusing to bind"):
         create_dashboard_server(cfg, host="0.0.0.0", root_dir=tmp_path)
 
-    # Authenticated non-loopback MCP HTTP app checks Bearer token & Origin cleanly
+    # Wildcard bind without explicit allowed_hosts fails closed even when auth_token is present
+    with pytest.raises(ValueError, match="Host allowlist"):
+        create_mcp_http_app(mcp_srv, host="0.0.0.0", auth_token="remote-mcp-token-xyz")
+    with pytest.raises(ValueError, match="Host allowlist"):
+        create_dashboard_server(
+            cfg, host="0.0.0.0", auth_token="remote-dash-token", root_dir=tmp_path
+        )
+
+    # Authenticated non-loopback MCP HTTP app checks Host allowlist, Bearer token & Origin cleanly
     token = "remote-mcp-token-xyz"
-    secured_app = create_mcp_http_app(mcp_srv, host="0.0.0.0", auth_token=token)
+    secured_app = create_mcp_http_app(
+        mcp_srv,
+        host="0.0.0.0",
+        auth_token=token,
+        allowed_hosts=("127.0.0.1:*",),
+    )
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         mcp_port = int(sock.getsockname()[1])

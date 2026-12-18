@@ -9,6 +9,7 @@ import re
 import socket
 import threading
 import time
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ class SessionLockManager:
         self._guard = threading.Lock()
         self._owners: dict[str, str] = {}
         self._owner_counts: dict[str, int] = {}
+        self._lock_ids: dict[str, str] = {}
         self._lock_dir = lock_dir.resolve() if lock_dir is not None else None
 
     def _lock_path(self, resource_id: str) -> Path | None:
@@ -53,18 +55,49 @@ class SessionLockManager:
             return cast(dict[str, Any], raw)
         return None
 
-    @staticmethod
-    def _unlink_if_same_inode(lock_path: Path, expected_stat: os.stat_result) -> None:
-        with suppress(OSError):
+    @classmethod
+    def _unlink_if_matches(
+        cls,
+        lock_path: Path,
+        expected_stat: os.stat_result,
+        *,
+        expected_lock_id: str | None = None,
+    ) -> bool:
+        try:
             current = lock_path.stat()
-            if (current.st_dev, current.st_ino) == (expected_stat.st_dev, expected_stat.st_ino):
-                lock_path.unlink(missing_ok=True)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        if (
+            current.st_dev,
+            current.st_ino,
+            current.st_mtime_ns,
+            current.st_size,
+        ) != (
+            expected_stat.st_dev,
+            expected_stat.st_ino,
+            expected_stat.st_mtime_ns,
+            expected_stat.st_size,
+        ):
+            return False
+        if expected_lock_id is not None:
+            record = cls._read_lock_record(lock_path)
+            if record is None or record.get("lock_id") != expected_lock_id:
+                return False
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            return False
+        return True
 
-    def _acquire_file_lock(self, lock_path: Path, resource_id: str, owner_id: str) -> None:
+    def _acquire_file_lock(self, lock_path: Path, resource_id: str, owner_id: str) -> str:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         current_host = socket.gethostname()
+        lock_id = uuid.uuid4().hex
         payload = json.dumps(
             {
+                "lock_id": lock_id,
                 "resource_id": resource_id,
                 "owner_id": owner_id,
                 "pid": os.getpid(),
@@ -82,7 +115,7 @@ class SessionLockManager:
                     with suppress(OSError):
                         lock_path.unlink(missing_ok=True)
                     raise
-                return
+                return lock_id
             except FileExistsError:
                 try:
                     existing_stat = lock_path.stat()
@@ -97,52 +130,92 @@ class SessionLockManager:
                     if raw_record is None:
                         age = time.time() - existing_stat.st_mtime
                         if age >= 0.5 or existing_stat.st_size == 0:
-                            self._unlink_if_same_inode(lock_path, existing_stat)
+                            self._unlink_if_matches(lock_path, existing_stat)
                             continue
 
                 holder_owner = "unknown"
                 holder_pid: int | None = None
                 holder_host: str | None = None
+                holder_lock_id: str | None = None
                 if raw_record is not None:
                     holder_owner = str(raw_record.get("owner_id") or "unknown")
                     raw_pid = raw_record.get("pid")
                     holder_pid = int(raw_pid) if isinstance(raw_pid, int) else None
                     raw_host = raw_record.get("hostname")
                     holder_host = str(raw_host) if isinstance(raw_host, str) else None
+                    raw_lock_id = raw_record.get("lock_id")
+                    holder_lock_id = str(raw_lock_id) if isinstance(raw_lock_id, str) else None
 
-                same_host = holder_host is None or holder_host == current_host
+                same_host = holder_host is not None and holder_host == current_host
                 if same_host and holder_pid is not None and not is_pid_alive(holder_pid):
-                    self._unlink_if_same_inode(lock_path, existing_stat)
+                    self._unlink_if_matches(
+                        lock_path,
+                        existing_stat,
+                        expected_lock_id=holder_lock_id,
+                    )
                     continue
                 if same_host and holder_pid == os.getpid() and holder_owner == owner_id:
-                    return
+                    return holder_lock_id or lock_id
                 raise SessionLockError(
                     f"Session '{resource_id}' is currently owned by '{holder_owner}' "
-                    f"(pid={holder_pid})"
+                    f"(pid={holder_pid}, host={holder_host!r})"
                 ) from None
         raise SessionLockError(f"Failed to acquire cross-process lock for '{resource_id}'")
 
-    def _release_file_lock(self, lock_path: Path, resource_id: str, owner_id: str) -> None:
-        if not lock_path.exists():
+    def _release_file_lock(
+        self,
+        lock_path: Path,
+        resource_id: str,
+        owner_id: str,
+        *,
+        expected_lock_id: str | None = None,
+    ) -> None:
+        try:
+            existing_stat = lock_path.stat()
+        except FileNotFoundError:
             return
         raw_record = self._read_lock_record(lock_path)
         current_host = socket.gethostname()
-        if raw_record is not None:
-            holder_owner = str(raw_record.get("owner_id") or "")
-            holder_pid = raw_record.get("pid")
-            holder_host = raw_record.get("hostname")
-            same_host = holder_host is None or holder_host == current_host
-            if (
-                holder_owner
-                and holder_owner != owner_id
-                and same_host
-                and isinstance(holder_pid, int)
-                and is_pid_alive(holder_pid)
-            ):
-                raise SessionLockError(
-                    f"Cannot release session '{resource_id}': owned by '{holder_owner}'"
-                )
-        lock_path.unlink(missing_ok=True)
+        if raw_record is None:
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': lock file owner is unknown or corrupt"
+            )
+
+        holder_owner = raw_record.get("owner_id")
+        holder_pid = raw_record.get("pid")
+        holder_host = raw_record.get("hostname")
+        holder_lock_id = raw_record.get("lock_id")
+        if not isinstance(holder_owner, str) or not holder_owner:
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': lock file lacks owner identity"
+            )
+        if not isinstance(holder_host, str) or holder_host != current_host:
+            raise SessionLockError(
+                f"Cannot release remote/foreign lock for session '{resource_id}' "
+                f"(host={holder_host!r})"
+            )
+        if not isinstance(holder_pid, int) or holder_pid != os.getpid():
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': owned by process pid={holder_pid!r}"
+            )
+        if holder_owner != owner_id:
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': owned by '{holder_owner}'"
+            )
+        if expected_lock_id is not None and holder_lock_id != expected_lock_id:
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': lock file was replaced concurrently"
+            )
+        expected_id = str(holder_lock_id) if isinstance(holder_lock_id, str) else expected_lock_id
+        deleted = self._unlink_if_matches(
+            lock_path,
+            existing_stat,
+            expected_lock_id=expected_id,
+        )
+        if not deleted and lock_path.exists():
+            raise SessionLockError(
+                f"Cannot release session '{resource_id}': lock file modified during release"
+            )
 
     def acquire(
         self,
@@ -173,7 +246,8 @@ class SessionLockManager:
                         )
                     lock_path = self._lock_path(resource_id)
                     if lock_path is not None:
-                        self._acquire_file_lock(lock_path, resource_id, owner_id)
+                        lock_id = self._acquire_file_lock(lock_path, resource_id, owner_id)
+                        self._lock_ids[resource_id] = lock_id
                     self._owners[resource_id] = owner_id
                     self._owner_counts[resource_id] = 1
                     return
@@ -204,7 +278,14 @@ class SessionLockManager:
                 self._owner_counts[resource_id] = count
                 return
             if lock_path is not None:
-                self._release_file_lock(lock_path, resource_id, owner_id)
+                expected_lock_id = self._lock_ids.get(resource_id)
+                self._release_file_lock(
+                    lock_path,
+                    resource_id,
+                    owner_id,
+                    expected_lock_id=expected_lock_id,
+                )
+                self._lock_ids.pop(resource_id, None)
             del self._owners[resource_id]
             self._owner_counts.pop(resource_id, None)
 
@@ -224,13 +305,20 @@ class SessionLockManager:
                 if raw_record is not None:
                     pid = raw_record.get("pid")
                     host = raw_record.get("hostname")
-                    same_host = host is None or host == socket.gethostname()
+                    same_host = isinstance(host, str) and host == socket.gethostname()
                     if same_host and isinstance(pid, int) and not is_pid_alive(pid):
-                        self._unlink_if_same_inode(lock_path, existing_stat)
+                        lock_id_raw = raw_record.get("lock_id")
+                        self._unlink_if_matches(
+                            lock_path,
+                            existing_stat,
+                            expected_lock_id=(
+                                str(lock_id_raw) if isinstance(lock_id_raw, str) else None
+                            ),
+                        )
                         return None
                     return str(raw_record.get("owner_id") or "")
                 if (time.time() - existing_stat.st_mtime) >= 0.5 or existing_stat.st_size == 0:
-                    self._unlink_if_same_inode(lock_path, existing_stat)
+                    self._unlink_if_matches(lock_path, existing_stat)
                 return None
             return None
 

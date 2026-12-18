@@ -281,7 +281,10 @@ def test_dashboard_static_assets_bundled_and_ui_parity(
 
 
 @pytest.mark.integration
-def test_explore_strategy_goal_multistep_healing_and_approval_flow(tmp_path: Path) -> None:
+def test_explore_strategy_goal_multistep_healing_and_approval_flow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     page_v1 = """
     <!doctype html>
     <html>
@@ -479,19 +482,21 @@ execution:
             encoding="utf-8",
         )
         author_svc = QAMeshMCPService(root_dir=tmp_path, config_path=author_cfg_path)
-        with pytest.raises(ValueError, match="approved=True"):
+        with pytest.raises(Exception, match="Trusted human authorization"):
             author_svc.approve_healing_proposal(
                 proposal_path=str(proposals_path),
                 proposal_id=proposals[0]["proposal_id"],
-                approved=False,
+                approved=True,
             )
+        monkeypatch.setenv("QAMESH_APPROVAL_TOKEN", "sprint4-healing-secret")
+        monkeypatch.setenv("QAMESH_APPROVER", "qa.lead@ci")
         with pytest.raises(ValueError, match="outside"):
             author_svc.approve_healing_proposal(
                 proposal_path=str(proposals_path),
                 proposal_id=proposals[0]["proposal_id"],
                 target_file="../outside.py",
                 apply_patch=True,
-                approved=True,
+                approval_token="sprint4-healing-secret",
             )
 
         # Reject proposal 2 via MCP -> leaves test file and historical SQLite untouched
@@ -509,7 +514,25 @@ execution:
             tool.name for tool in mcp_srv._tool_manager.list_tools()
         }
 
-        # 4. Approve and apply proposal 1 via CLI `qamesh explore approve`
+        # 4. Two-step approve then apply proposal 1 via CLI `qamesh explore approve`
+        cli_approve = cli_runner.invoke(
+            app,
+            [
+                "explore",
+                "approve",
+                str(proposals_path),
+                "--proposal-id",
+                proposals[0]["proposal_id"],
+                "--approval-token",
+                "sprint4-healing-secret",
+                "--root",
+                str(tmp_path),
+                "--json",
+            ],
+        )
+        assert cli_approve.exit_code == 0, cli_approve.output
+        assert json.loads(cli_approve.stdout)["status"] == "approved"
+
         cli_res = cli_runner.invoke(
             app,
             [
@@ -521,7 +544,8 @@ execution:
                 "--target-file",
                 "tests/test_checkout_flow.py",
                 "--apply",
-                "--yes",
+                "--approval-token",
+                "sprint4-healing-secret",
                 "--root",
                 str(tmp_path),
                 "--json",
@@ -531,6 +555,8 @@ execution:
         parsed_cli = json.loads(cli_res.stdout)
         assert parsed_cli["status"] == "applied"
         assert parsed_cli["applied"] is True
+        assert parsed_cli["approved_by"] == "qa.lead@ci"
+        assert Path(str(parsed_cli["original_backup_path"])).is_file()
         assert parsed_cli["original_failure_preserved"] is True
         assert parsed_cli["historical_runs_mutated"] is False
 

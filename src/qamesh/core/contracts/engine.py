@@ -126,8 +126,21 @@ class EngineContext:
 
     def register_cancel_hook(self, hook: Callable[[], None]) -> Callable[[], None]:
         """Register a thread-safe cleanup callback invoked on timeout or interruption."""
+        already_cancelled = False
         with self._hook_lock:
-            self._cancel_hooks.append(hook)
+            if self.cancel_event.is_set():
+                already_cancelled = True
+            else:
+                self._cancel_hooks.append(hook)
+
+        if already_cancelled:
+            with suppress(Exception):
+                hook()
+
+            def _noop_unregister() -> None:
+                return None
+
+            return _noop_unregister
 
         def _unregister() -> None:
             with self._hook_lock:

@@ -114,15 +114,28 @@ jobs:
           sudo mv "/tmp/k6-${K6_VER}-linux-amd64/k6" /usr/local/bin/k6
           k6 version
 
-      - name: Install Node real tools (@playwright/test, axe-core, pa11y, promptfoo)
+      - name: Install optional AI eval SDKs cleanly in real-tools CI env
+        run: uv pip install --python .venv "deepeval==4.3.6" "ragas==0.4.4"
+
+      - name: Install pinned Node real tools
         run: |
           mkdir -p /tmp/qamesh-node-tools
-          NPM_CONFIG_PREFIX=/tmp/qamesh-node-tools npm install -g playwright @playwright/test axe-core pa11y promptfoo
+          NPM_CONFIG_PREFIX=/tmp/qamesh-node-tools npm install -g \
+            playwright@1.66.1 \
+            @playwright/test@1.66.1 \
+            axe-core@4.14.1 \
+            pa11y@10.0.0 \
+            promptfoo@0.128.0 \
+            mobilewright@1.3.0 \
+            @mobilewright/cli@1.3.0 \
+            @mobilewright/test@1.3.0
           /tmp/qamesh-node-tools/bin/playwright install chromium
           echo "/tmp/qamesh-node-tools/bin" >> "$GITHUB_PATH"
           echo "NPM_CONFIG_PREFIX=/tmp/qamesh-node-tools" >> "$GITHUB_ENV"
           echo "NODE_PATH=/tmp/qamesh-node-tools/lib/node_modules" >> "$GITHUB_ENV"
           echo "QAMESH_AXE_SCRIPT_PATH=/tmp/qamesh-node-tools/lib/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
 
-      - name: Run non-stubbed real-tools integration suite
+      - name: Run non-stubbed real-tools integration suite (fail if any required tool skips)
+        env:
+          QAMESH_REQUIRE_REAL_TOOLS: "1"
         run: uv run pytest -o addopts="-ra --strict-markers" -m real_tools -v

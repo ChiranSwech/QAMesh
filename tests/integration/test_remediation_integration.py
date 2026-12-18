@@ -4,26 +4,49 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
 import subprocess
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import pytest
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
 from typer.testing import CliRunner
 
 from qamesh.cli.app import app
 from qamesh.core.config import ExecutionConfig, PermissionProfile, QAMeshConfig, StorageConfig
 from qamesh.core.contracts import EngineContext, ExecutionRequest
-from qamesh.core.events import EventStatus, RunRecord, RunStatus
-from qamesh.core.execution import ExecutionRunner
+from qamesh.core.contracts.notifier import NotificationPayload
+from qamesh.core.events import (
+    EventSchemaV1,
+    EventStatus,
+    EvidenceKind,
+    EvidenceRef,
+    LayerType,
+    RunRecord,
+    RunStatus,
+    redact_path,
+)
+from qamesh.core.execution import ExecutionRunner, SessionLockError, SessionLockManager
 from qamesh.core.plugins import PluginRegistry
+from qamesh.core.reporting import (
+    build_run_report,
+    build_standalone_html_from_store,
+    correlate_trace_evidence,
+    format_run_report_markdown,
+    inspect_failure_event,
+)
 from qamesh.core.storage import SQLiteStore
-from qamesh.dashboard import export_static_bundle
+from qamesh.dashboard import create_dashboard_server, export_static_bundle
 from qamesh.engines.accessibility import AccessibilityEnginePlugin
 from qamesh.engines.api import ApiEnginePlugin
 from qamesh.engines.dummy import DummyEnginePlugin
@@ -33,7 +56,9 @@ from qamesh.engines.k6 import K6EnginePlugin
 from qamesh.engines.mobilewright import MobileCLIRPCClient, MobilewrightEnginePlugin
 from qamesh.engines.mobilewright.ws_rpc import MobileCLITransportError
 from qamesh.engines.playwright import PlaywrightEnginePlugin
-from qamesh.mcp.server import create_mcp_server
+from qamesh.mcp.server import create_mcp_http_app, create_mcp_server
+from qamesh.mcp.service import QAMeshMCPService
+from qamesh.notifiers.common import summarize_run_facts
 
 cli_runner = CliRunner()
 
@@ -178,7 +203,7 @@ def test_sigterm_graceful_interruption_and_cli_runs_show_recovery(tmp_path: Path
 import signal, sys, threading, time
 from pathlib import Path
 from qamesh.core.config import load_config
-from qamesh.core.execution import ExecutionRunner
+from qamesh.core.execution import ExecutionRunner, SessionLockError, SessionLockManager
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.core.contracts import EngineMetadata, EngineResult, EngineContext, ExecutionRequest
@@ -609,3 +634,298 @@ def test_explore_select_capture_replay_cross_origin_trace_and_static_run_id(
         app_srv.server_close()
         ext_srv.shutdown()
         ext_srv.server_close()
+
+
+@pytest.mark.integration
+def test_final_hardening_locks_redacted_paths_cooperative_teardown_http_and_real_tool_guard(
+    tmp_path: Path,
+) -> None:
+    cfg_path, cfg = _make_cfg(tmp_path)
+
+    # 1. Multi-process SessionLock acquire / spoofed-release refusal / proper release / handoff
+    lock_dir = tmp_path / "mp_locks"
+    ready_flag = tmp_path / "mp_ready.flag"
+    go_flag = tmp_path / "mp_go.flag"
+    child_script = tmp_path / "mp_holder.py"
+    child_script.write_text(
+        "\n".join(
+            [
+                "import sys, time",
+                "from pathlib import Path",
+                "from qamesh.core.execution.locks import SessionLockManager",
+                "ld, rf, gf = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])",
+                "m = SessionLockManager(lock_dir=ld)",
+                "m.acquire('dev:slot1', 'proc_a')",
+                "rf.write_text('held', encoding='utf-8')",
+                "end = time.monotonic() + 10.0",
+                "while not gf.exists() and time.monotonic() < end:",
+                "    time.sleep(0.05)",
+                "m.release('dev:slot1', 'proc_a')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    child = subprocess.Popen(
+        [sys.executable, str(child_script), str(lock_dir), str(ready_flag), str(go_flag)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_flag.exists() and time.monotonic() < deadline:
+            assert child.poll() is None, child.stderr.read() if child.stderr else ""
+            time.sleep(0.05)
+        assert ready_flag.exists()
+        mgr_b = SessionLockManager(lock_dir=lock_dir)
+        # Even spoofing owner_id='proc_a' from Process B MUST fail and NOT delete the lock!
+        with pytest.raises(SessionLockError):
+            mgr_b.release("dev:slot1", "proc_a")
+        assert mgr_b.current_owner("dev:slot1") == "proc_a"
+        with pytest.raises(SessionLockError):
+            mgr_b.acquire("dev:slot1", "proc_b")
+    finally:
+        go_flag.write_text("release", encoding="utf-8")
+        child.wait(timeout=10.0)
+        assert child.returncode == 0
+    mgr_b.acquire("dev:slot1", "proc_b")
+    assert mgr_b.current_owner("dev:slot1") == "proc_b"
+    mgr_b.release("dev:slot1", "proc_b")
+    assert mgr_b.current_owner("dev:slot1") is None
+
+    # 2. Display path redaction across CLI, Reports, MCP, Dashboard, HTML, Static, Notifier
+    art_dir = tmp_path / "artifacts"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    secret_path = (
+        art_dir / "trace_api_key=pathLeak_123&token=pathLeak_456_sk-pathSecret1234567890.log"
+    )
+    secret_path.write_text("Authorization: Bearer body-secret-789\n", encoding="utf-8")
+
+    store = SQLiteStore(cfg.storage.sqlite_path)
+    store.initialize()
+    try:
+        run_sec = RunRecord(
+            run_id="r_path_e2e",
+            project_name="rem-int",
+            engines=["api"],
+            status=RunStatus.FAILED,
+            total_events=1,
+            failed_events=1,
+        )
+        ev_sec = EventSchemaV1(
+            event_id="ev_path_e2e",
+            run_id="r_path_e2e",
+            trace_id=run_sec.trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="sec",
+            test_case="test_path_leak",
+            status=EventStatus.FAILED,
+            evidence=[
+                EvidenceRef(kind=EvidenceKind.LOG, path=str(secret_path), media_type="text/plain")
+            ],
+        )
+        store.create_run(run_sec)
+        store.save_events([ev_sec])
+
+        md_rep = format_run_report_markdown(build_run_report(run_sec, [ev_sec]))
+        insp = inspect_failure_event(
+            store, run_id="r_path_e2e", root_dir=tmp_path, allowed_dirs=(art_dir, tmp_path)
+        )
+        corr = correlate_trace_evidence(
+            store, run_id="r_path_e2e", root_dir=tmp_path, allowed_dirs=(art_dir, tmp_path)
+        )
+        html_str = build_standalone_html_from_store(
+            store, run_id="r_path_e2e", artifacts_dir=art_dir, root_dir=tmp_path
+        )
+        notif_facts = summarize_run_facts(
+            NotificationPayload(run=run_sec, events=(ev_sec,), config={})
+        )
+
+        bundle_out = tmp_path / "sec_bundle"
+        reg = PluginRegistry()
+        reg.register_plugin(ApiEnginePlugin(), name="api")
+        export_static_bundle(cfg, store, reg, output_dir=bundle_out, root_dir=tmp_path)
+        bundle_blob = "".join(
+            p.read_text(encoding="utf-8", errors="ignore")
+            for p in bundle_out.rglob("*")
+            if p.is_file() and p.suffix in {".json", ".log", ".html"}
+        )
+        bundle_filenames = "\n".join(p.name for p in bundle_out.rglob("*"))
+    finally:
+        store.close()
+
+    mcp_insp = json.dumps(
+        QAMeshMCPService(config_path=cfg_path, root_dir=tmp_path).inspect_failure(
+            run_id="r_path_e2e"
+        )
+    )
+    cli_show_json = cli_runner.invoke(
+        app, ["runs", "show", "r_path_e2e", "--config", str(cfg_path), "--json"]
+    ).stdout
+
+    dash = create_dashboard_server(
+        cfg, host="127.0.0.1", port=0, root_dir=tmp_path, auth_token="t-path"
+    )
+    t_dash = threading.Thread(target=dash.serve_forever, daemon=True)
+    t_dash.start()
+    try:
+        hdr = {"Authorization": "Bearer t-path"}
+        api_run = httpx.get(f"{dash.url}/api/runs/r_path_e2e", headers=hdr, timeout=5.0)
+        api_fail = httpx.get(f"{dash.url}/api/failures/ev_path_e2e", headers=hdr, timeout=5.0)
+        api_evid = httpx.get(
+            f"{dash.url}/api/evidence/{ev_sec.evidence[0].evidence_id}", headers=hdr, timeout=5.0
+        )
+        assert api_evid.status_code == 200  # Internal disk path remains readable cleanly!
+        assert "body-secret-789" not in api_evid.text
+    finally:
+        dash.shutdown()
+        dash.close()
+        t_dash.join(timeout=2.0)
+
+    display_surfaces = (
+        md_rep
+        + insp.model_dump_json()
+        + corr.model_dump_json()
+        + html_str
+        + json.dumps(notif_facts)
+        + bundle_blob
+        + bundle_filenames
+        + mcp_insp
+        + cli_show_json
+        + api_run.text
+        + api_fail.text
+    )
+    for leaked in ("pathLeak_123", "pathLeak_456", "sk-pathSecret1234567890", "body-secret-789"):
+        assert leaked not in display_surfaces
+    assert "***REDACTED***" in redact_path(str(secret_path))
+
+    # 3. Cooperative blocked execute waits cleanly before teardown (never concurrent)
+    from qamesh.core.contracts import EngineMetadata, EngineResult
+    from qamesh.core.plugins.hookspecs import hookimpl
+
+    timeline: list[str] = []
+
+    class _CoopBlockAdapter:
+        @property
+        def metadata(self) -> EngineMetadata:
+            return EngineMetadata(
+                name="coop_block", version="1.0", layer=LayerType.CORE, description="Coop"
+            )
+
+        def validate_config(self, config: dict[str, Any]) -> None:
+            return None
+
+        def setup(self, context: EngineContext) -> None:
+            timeline.append("setup")
+
+        def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
+            timeline.append("execute_start")
+            context.cancel_event.wait(timeout=5.0)
+            time.sleep(0.05)
+            timeline.append("execute_end")
+            return EngineResult(
+                engine_name="coop_block", status=RunStatus.ERROR, events=[], exit_code=2
+            )
+
+        def teardown(self, context: EngineContext) -> None:
+            timeline.append("teardown")
+
+    class _CoopPlug:
+        @hookimpl
+        def qamesh_register_engines(self) -> list[Any]:
+            return [_CoopBlockAdapter()]
+
+    coop_reg = PluginRegistry()
+    coop_reg.register_plugin(_CoopPlug(), name="coop_block")
+    coop_store = SQLiteStore(cfg.storage.sqlite_path)
+    try:
+        coop_run, _ = ExecutionRunner(config=cfg, registry=coop_reg, store=coop_store).run(
+            engines=["coop_block"],
+            timeout_seconds=0.15,
+        )
+        assert coop_run.status == RunStatus.ERROR
+        assert timeline == ["setup", "execute_start", "execute_end", "teardown"]
+    finally:
+        coop_store.close()
+
+    # 4. Wildcard MCP server with allowlist rejects rebind host, accepts non-browser client
+    mcp_srv = create_mcp_server(config_path=cfg_path, root_dir=tmp_path)
+    wild_app = create_mcp_http_app(
+        mcp_srv,
+        host="0.0.0.0",
+        auth_token="wild-tok-123",
+        allowed_hosts=("127.0.0.1:*", "qa.internal:*"),
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        wport = int(s.getsockname()[1])
+    uv = uvicorn.Server(uvicorn.Config(wild_app, host="127.0.0.1", port=wport, log_level="warning"))
+
+    async def _check_wild() -> None:
+        task = asyncio.create_task(uv.serve())
+        try:
+            for _ in range(100):
+                if uv.started:
+                    break
+                await asyncio.sleep(0.05)
+            assert uv.started
+            async with httpx.AsyncClient() as http:
+                rebind_resp = await http.post(
+                    f"http://127.0.0.1:{wport}/mcp",
+                    headers={
+                        "Host": f"rebind.attacker:{wport}",
+                        "Authorization": "Bearer wild-tok-123",
+                    },
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                )
+                assert rebind_resp.status_code == 421
+            # Non-browser MCP SDK client without Origin header & allowed Host + Bearer succeeds
+            async with (
+                httpx.AsyncClient(
+                    headers={"Host": f"qa.internal:{wport}", "Authorization": "Bearer wild-tok-123"}
+                ) as mcp_http,
+                streamable_http_client(
+                    f"http://127.0.0.1:{wport}/mcp",
+                    http_client=cast(Any, mcp_http),
+                ) as (read_s, write_s),
+                ClientSession(read_s, write_s) as mcp_client,
+            ):
+                init_res = await mcp_client.initialize()
+                assert init_res.server_info.name == "qamesh"
+                eng_res = await mcp_client.call_tool("list_engines", {})
+                assert not eng_res.is_error
+        finally:
+            uv.should_exit = True
+            await task
+
+    asyncio.run(_check_wild())
+
+    # 5. Real-tool guard QAMESH_REQUIRE_REAL_TOOLS=1 fails cleanly rather than skipping silently
+    env_ci = dict(os.environ)
+    env_ci["QAMESH_REQUIRE_REAL_TOOLS"] = "1"
+    env_ci["PATH"] = os.pathsep.join(
+        d
+        for d in os.environ.get("PATH", "").split(os.pathsep)
+        if d and not (Path(d) / ("k6.exe" if sys.platform == "win32" else "k6")).exists()
+    )
+    ci_guard_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/integration/test_real_tools.py",
+            "-k",
+            "test_real_k6_load_execution",
+            "-o",
+            "addopts=-ra --strict-markers",
+        ],
+        capture_output=True,
+        text=True,
+        env=env_ci,
+        timeout=30.0,
+    )
+    assert ci_guard_proc.returncode == 1
+    assert "Required real-tool integration unavailable" in (
+        ci_guard_proc.stdout + ci_guard_proc.stderr
+    )

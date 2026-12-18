@@ -9,6 +9,7 @@ import shutil
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -34,11 +35,14 @@ from qamesh.core.events import (
     RunRecord,
     RunStatus,
     redact_event,
+    redact_path,
 )
 from qamesh.core.execution import (
     ExecutionPolicy,
     ExecutionRunner,
     SessionLockManager,
+    validate_generated_test_destination,
+    verify_trusted_approval,
 )
 from qamesh.core.plugins import PluginRegistry, build_default_registry
 from qamesh.core.reporting import (
@@ -65,7 +69,7 @@ def _exit_code_for_run(run: RunRecord) -> int:
 def _summarize_executed_events(events: list[EventSchemaV1]) -> list[dict[str, Any]]:
     summaries: list[dict[str, Any]] = []
     for raw_ev in events:
-        ev = redact_event(raw_ev)
+        ev = redact_event(raw_ev, sanitize_paths=True)
         summaries.append(
             {
                 "event_id": ev.event_id,
@@ -922,6 +926,9 @@ class QAMeshMCPService:
         test_name: str | None = None,
         output_path: str | None = None,
         approved: bool = False,
+        approval_token: str | None = None,
+        approver: str | None = None,
+        allow_overwrite: bool = False,
     ) -> dict[str, Any]:
         from qamesh.engines.explore import (
             ExplorationTrace,
@@ -942,35 +949,51 @@ class QAMeshMCPService:
         fmt = draft_format.lower()
         if fmt not in {"pytest", "yaml"}:
             raise ValueError("draft_format must be 'pytest' or 'yaml'")
+        typed_fmt: Literal["pytest", "yaml"] = "pytest" if fmt == "pytest" else "yaml"
 
         trace = ExplorationTrace.model_validate(
             json.loads(resolved_trace.read_text(encoding="utf-8"))
         )
         rendered = (
             compile_trace_to_pytest(trace, test_name=test_name)
-            if fmt == "pytest"
+            if typed_fmt == "pytest"
             else compile_trace_to_yaml(trace, scenario_name=test_name)
         )
 
         written_to: str | None = None
+        approved_by: str | None = None
+        approved_at: str | None = None
+        approved_channel: str | None = None
         if output_path is not None:
             policy.require_author("generate_test_draft(output_path=...)")
-            if not approved:
-                raise ValueError(
-                    "Writing generated test files requires explicit approval (approved=True)."
-                )
-            resolved_out = self._resolve_confined_path(
+            _ = approved  # Caller-supplied boolean is never accepted as sole approval.
+            verification = verify_trusted_approval(
+                action="generate_test_draft(output_path=...)",
+                channel="mcp",
+                approval_token=approval_token,
+                configured_secret=cfg.mcp.approval_token,
+                interactive_confirmed=False,
+                explicit_approver=approver,
+            )
+            resolved_out = validate_generated_test_destination(
                 output_path,
-                allowed_roots=(self._root_dir,),
-                label="output_path",
+                root_dir=self._root_dir,
+                draft_format=typed_fmt,
+                allow_overwrite=allow_overwrite,
             )
             self._atomic_write(resolved_out, rendered)
             written_to = str(resolved_out)
+            approved_by = verification.approver
+            approved_at = datetime.now(UTC).isoformat()
+            approved_channel = verification.channel
 
         return {
             "exploration_id": trace.exploration_id,
             "draft_format": fmt,
             "written_to": written_to,
+            "approved_by": approved_by,
+            "approved_at": approved_at,
+            "approved_channel": approved_channel,
             "requires_approval": True,
             "content": rendered,
         }
@@ -984,6 +1007,8 @@ class QAMeshMCPService:
         target_file: str | None = None,
         apply_patch: bool = False,
         approved: bool = False,
+        approval_token: str | None = None,
+        approver: str | None = None,
     ) -> dict[str, Any]:
         from qamesh.engines.explore import apply_or_update_healing_proposal
 
@@ -1016,7 +1041,11 @@ class QAMeshMCPService:
             target_file=resolved_target,
             apply_patch=apply_patch,
             approved=approved,
-            actor="mcp_author",
+            approval_token=approval_token,
+            configured_approval_secret=cfg.mcp.approval_token,
+            interactive_confirmed=False,
+            channel="mcp",
+            actor=approver,
         )
 
     @staticmethod
@@ -1024,7 +1053,7 @@ class QAMeshMCPService:
         run_record: RunRecord,
         events: list[EventSchemaV1],
     ) -> dict[str, Any]:
-        evidence_paths = sorted({ref.path for ev in events for ref in ev.evidence})
+        evidence_paths = sorted({redact_path(ref.path) for ev in events for ref in ev.evidence})
         fingerprints = sorted({ev.error_fingerprint for ev in events if ev.error_fingerprint})
         return {
             "run_id": run_record.run_id,
@@ -1135,7 +1164,9 @@ class QAMeshMCPService:
                         "engines": sorted({ev.engine_name for ev in items}),
                         "layers": sorted({ev.layer.value for ev in items}),
                         "test_cases": sorted({f"{ev.suite_name}::{ev.test_case}" for ev in items}),
-                        "evidence_paths": sorted({ref.path for ev in items for ref in ev.evidence}),
+                        "evidence_paths": sorted(
+                            {redact_path(ref.path) for ev in items for ref in ev.evidence}
+                        ),
                     }
                 )
             clusters.sort(key=lambda item: (-int(item["count"]), str(item["fingerprint"])))

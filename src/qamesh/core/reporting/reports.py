@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 from pydantic import Field
 
 from qamesh.core.config.loader import redact_secrets, redact_text
-from qamesh.core.events.redaction import redact_event, redact_run
+from qamesh.core.events.redaction import redact_event, redact_path, redact_run
 from qamesh.core.events.schema_v1 import (
     EVENT_SCHEMA_VERSION,
     EventSchemaV1,
@@ -139,7 +139,7 @@ def _build_failure_clusters(events: Sequence[EventSchemaV1]) -> list[FailureClus
         error_type = first_err.error_type if first_err else "Failure"
         raw_message = first_err.message if first_err else "Test failed without structured error"
         message = redact_text(raw_message)
-        evidence_paths = sorted({ref.path for ev in items for ref in ev.evidence})
+        evidence_paths = sorted({redact_path(ref.path) for ev in items for ref in ev.evidence})
         clusters.append(
             FailureCluster(
                 fingerprint=fingerprint,
@@ -215,7 +215,7 @@ def _count_evidence(events: Sequence[EventSchemaV1]) -> tuple[int, dict[str, int
 def build_run_report(run: RunRecord, events: Sequence[EventSchemaV1]) -> RunReport:
     """Build a deterministic structured report for a single run."""
     safe_run = redact_run(run)
-    safe_events = [redact_event(ev) for ev in events]
+    safe_events = [redact_event(ev, sanitize_paths=True) for ev in events]
     evidence_count, evidence_by_kind = _count_evidence(safe_events)
     return RunReport(
         run=safe_run,
@@ -234,7 +234,7 @@ def build_trace_report(
 ) -> TraceReport:
     """Build a deterministic cross-layer trace correlation report."""
     safe_runs = [redact_run(r) for r in runs]
-    safe_events = [redact_event(ev) for ev in events]
+    safe_events = [redact_event(ev, sanitize_paths=True) for ev in events]
     evidence_count, evidence_by_kind = _count_evidence(safe_events)
     return TraceReport(
         trace_id=trace_id,
@@ -499,7 +499,7 @@ def read_evidence_excerpt(
         return EvidenceExcerpt(
             evidence_id=ref.evidence_id,
             kind=ref.kind,
-            path=ref.path,
+            path=redact_path(ref.path),
             media_type=ref.media_type,
             exists=False,
             size_bytes=None,
@@ -542,7 +542,7 @@ def read_evidence_excerpt(
     return EvidenceExcerpt(
         evidence_id=ref.evidence_id,
         kind=ref.kind,
-        path=ref.path,
+        path=redact_path(ref.path),
         media_type=ref.media_type,
         exists=exists,
         size_bytes=size_bytes,
@@ -590,11 +590,13 @@ def inspect_failure_event(
         raise ValueError("No matching failed or errored event found in RunStore")
 
     target = matched[0]
-    safe_target = redact_event(target)
+    safe_target = redact_event(target, sanitize_paths=True)
     related_raw = store.list_events_by_trace(safe_target.trace_id)
     related_spans = [
         span
-        for span in _build_span_summaries([redact_event(ev) for ev in related_raw])
+        for span in _build_span_summaries(
+            [redact_event(ev, sanitize_paths=True) for ev in related_raw]
+        )
         if span.event_id != safe_target.event_id
     ]
     excerpts = [
@@ -604,7 +606,7 @@ def inspect_failure_event(
             root_dir=root_dir,
             allowed_dirs=allowed_dirs,
         )
-        for ref in safe_target.evidence
+        for ref in target.evidence
     ]
 
     confirmed_facts: dict[str, Any] = {
@@ -663,12 +665,13 @@ def correlate_trace_evidence(
     if not runs and not events:
         raise ValueError(f"No runs or events found for trace_id '{resolved_trace_id}'")
 
-    spans = _build_span_summaries(events)
-    layers_present = sorted({ev.layer for ev in events}, key=lambda item: item.value)
+    safe_events = [redact_event(ev, sanitize_paths=True) for ev in events]
+    spans = _build_span_summaries(safe_events)
+    layers_present = sorted({ev.layer for ev in safe_events}, key=lambda item: item.value)
     links: list[dict[str, Any]] = []
     evidence_items: list[EvidenceExcerpt] = []
 
-    for ev in events:
+    for raw_ev, ev in zip(events, safe_events, strict=True):
         tp = _resolve_traceparent(ev)
         backend_tps = _extract_correlated_traceparents(ev)
         links.append(
@@ -685,7 +688,7 @@ def correlate_trace_evidence(
                 "correlated_traceparents": backend_tps,
             }
         )
-        for ref in ev.evidence:
+        for ref in raw_ev.evidence:
             evidence_items.append(
                 _read_evidence_excerpt(
                     ref,
@@ -702,7 +705,7 @@ def correlate_trace_evidence(
         spans=spans,
         traceparent_links=links,
         evidence_items=evidence_items,
-        failure_clusters=_build_failure_clusters(events),
+        failure_clusters=_build_failure_clusters(safe_events),
     )
 
 

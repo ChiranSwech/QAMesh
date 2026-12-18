@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
 from qamesh.core.config import ExecutionConfig, QAMeshConfig, StorageConfig
-from qamesh.core.events import EventStatus, RunStatus
+from qamesh.core.events import EventStatus, LayerType, RunStatus
 from qamesh.core.execution import ExecutionRunner
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.storage import SQLiteStore
@@ -21,7 +22,14 @@ from qamesh.engines.accessibility import AccessibilityEnginePlugin
 from qamesh.engines.accessibility.scanner import resolve_axe_script_path
 from qamesh.engines.evals import EvalsEnginePlugin
 from qamesh.engines.k6 import K6EnginePlugin
+from qamesh.engines.mobilewright import MobilewrightEnginePlugin
 from qamesh.engines.playwright import PlaywrightEnginePlugin
+
+
+def _skip_or_fail_required(reason: str) -> NoReturn:
+    if os.environ.get("QAMESH_REQUIRE_REAL_TOOLS", "").strip() == "1":
+        pytest.fail(f"Required real-tool integration unavailable in CI: {reason}")
+    pytest.skip(reason)
 
 
 def _make_runner(tmp_path: Path, plugin: Any, name: str) -> tuple[ExecutionRunner, SQLiteStore]:
@@ -51,7 +59,7 @@ def _find_node_modules_with_pkg(package_name: str) -> Path | None:
 @pytest.mark.real_tools
 def test_real_k6_load_execution(tmp_path: Path, local_test_server: Any) -> None:
     if shutil.which("k6") is None:
-        pytest.skip("k6 binary not installed on PATH")
+        _skip_or_fail_required("k6 binary not installed on PATH")
 
     runner, store = _make_runner(tmp_path, K6EnginePlugin(), "k6")
     try:
@@ -90,10 +98,10 @@ def test_real_k6_load_execution(tmp_path: Path, local_test_server: Any) -> None:
 @pytest.mark.real_tools
 def test_real_playwright_ts_bridge_execution(tmp_path: Path, local_test_server: Any) -> None:
     if shutil.which("npx") is None:
-        pytest.skip("npx not installed on PATH")
+        _skip_or_fail_required("npx not installed on PATH")
     node_modules = _find_node_modules_with_pkg("@playwright/test")
     if node_modules is None:
-        pytest.skip("@playwright/test npm package not installed locally")
+        _skip_or_fail_required("@playwright/test npm package not installed locally")
 
     project_dir = tmp_path / "pw-ts-real"
     tests_dir = project_dir / "tests"
@@ -153,7 +161,7 @@ test('loads live qamesh fixture cleanly', async ({{ page }}) => {{
 def test_real_axe_core_wcag_audit(tmp_path: Path, local_test_server: Any) -> None:
     axe_path = resolve_axe_script_path()
     if axe_path is None:
-        pytest.skip("axe-core JS bundle not found locally")
+        _skip_or_fail_required("axe-core JS bundle not found locally")
 
     runner, store = _make_runner(tmp_path, AccessibilityEnginePlugin(), "accessibility")
     try:
@@ -183,7 +191,7 @@ def test_real_axe_core_wcag_audit(tmp_path: Path, local_test_server: Any) -> Non
 @pytest.mark.real_tools
 def test_real_pa11y_cli_audit(tmp_path: Path, local_test_server: Any) -> None:
     if shutil.which("pa11y") is None:
-        pytest.skip("pa11y CLI not installed on PATH")
+        _skip_or_fail_required("pa11y CLI not installed on PATH")
 
     pa11y_cfg = tmp_path / "pa11y.json"
     chrome_cfg: dict[str, Any] = {"args": ["--no-sandbox", "--disable-setuid-sandbox"]}
@@ -219,7 +227,7 @@ def test_real_pa11y_cli_audit(tmp_path: Path, local_test_server: Any) -> None:
 @pytest.mark.real_tools
 def test_real_promptfoo_cli_eval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     if shutil.which("npx") is None or shutil.which("promptfoo") is None:
-        pytest.skip("promptfoo CLI / npx not installed locally")
+        _skip_or_fail_required("promptfoo CLI / npx not installed locally")
 
     class _LocalEvalHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -284,3 +292,209 @@ tests:
         store.close()
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.real_tools
+def test_real_mobilewright_ts_bridge_execution(tmp_path: Path, local_test_server: Any) -> None:
+    if shutil.which("npx") is None:
+        _skip_or_fail_required("npx not installed on PATH")
+    node_modules = _find_node_modules_with_pkg("@mobilewright/test") or _find_node_modules_with_pkg(
+        "mobilewright"
+    )
+    if node_modules is None:
+        _skip_or_fail_required("@mobilewright/test npm package not installed locally")
+
+    project_dir = tmp_path / "mw-ts-real"
+    tests_dir = project_dir / "tests"
+    tests_dir.mkdir(parents=True)
+
+    link_target = project_dir / "node_modules"
+    if not link_target.exists():
+        os.symlink(node_modules, link_target, target_is_directory=True)
+
+    (project_dir / "mobilewright.config.ts").write_text(
+        "export default { testDir: './tests' };\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "mobile.spec.ts").write_text(
+        f"""import {{ test, expect }} from '@mobilewright/test';
+
+test('mobilewright runner propagates W3C traceparent cleanly', async () => {{
+  const tp = process.env.TRACEPARENT || '';
+  expect(tp.startsWith('00-')).toBe(true);
+  const res = await fetch('{local_test_server.base_url}/api/health', {{
+    headers: {{ traceparent: tp }},
+  }});
+  expect(res.status).toBe(200);
+}});
+""",
+        encoding="utf-8",
+    )
+
+    runner, store = _make_runner(tmp_path, MobilewrightEnginePlugin(), "mobile")
+    try:
+        run, events = runner.run(
+            engines=["mobile"],
+            timeout_seconds=60.0,
+            engine_options_override={
+                "mobile": {
+                    "mode": "ts_bridge",
+                    "ts_project_dir": str(project_dir),
+                }
+            },
+        )
+        assert run.status == RunStatus.PASSED
+        assert len(events) >= 1
+        assert all(
+            ev.layer == LayerType.MOBILE and ev.status == EventStatus.PASSED for ev in events
+        )
+        assert any(
+            r.headers.get("traceparent", "").startswith(f"00-{run.trace_id}-")
+            for r in local_test_server.requests_for("/api/health")
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.real_tools
+def test_real_deepeval_library_execution(tmp_path: Path) -> None:
+    try:
+        deepeval = importlib.import_module("deepeval")
+        de_metrics = importlib.import_module("deepeval.metrics")
+        de_tc = importlib.import_module("deepeval.test_case")
+    except ImportError:
+        _skip_or_fail_required("deepeval Python package not installed in environment")
+
+    BaseMetric = de_metrics.BaseMetric
+    LLMTestCase = de_tc.LLMTestCase
+
+    class _KeywordMatchMetric(BaseMetric):
+        def __init__(self, threshold: float = 0.7) -> None:
+            self.threshold = threshold
+            self.score = 0.0
+            self.reason = ""
+            self.success = False
+
+        def measure(self, test_case: Any) -> float:
+            expected_words = set(str(test_case.expected_output or "").lower().split())
+            actual_words = set(str(test_case.actual_output or "").lower().split())
+            overlap = len(expected_words & actual_words) / max(1, len(expected_words))
+            self.score = round(overlap, 4)
+            self.success = self.score >= self.threshold
+            self.reason = f"keyword_overlap={self.score}"
+            return self.score
+
+        async def a_measure(self, test_case: Any) -> float:
+            return self.measure(test_case)
+
+        def is_successful(self) -> bool:
+            return bool(self.success)
+
+        @property
+        def __name__(self) -> str:
+            return "keyword_match"
+
+    tc = LLMTestCase(
+        input="What is QAMesh?",
+        actual_output="QAMesh unifies hybrid QA execution and W3C tracing.",
+        expected_output="QAMesh unifies QA tracing.",
+    )
+    metric = _KeywordMatchMetric(threshold=0.7)
+    eval_kwargs: dict[str, Any] = {"test_cases": [tc], "metrics": [metric]}
+    eval_res = deepeval.evaluate(**eval_kwargs)
+    raw_results = getattr(eval_res, "test_results", eval_res)
+    payload_cases: list[dict[str, Any]] = []
+    for idx, tr in enumerate(raw_results, start=1):
+        m_items = [
+            {
+                "name": str(getattr(m, "name", "keyword_match")),
+                "score": float(getattr(m, "score", 0.0) or 0.0),
+                "threshold": float(getattr(m, "threshold", 0.7) or 0.7),
+                "success": bool(getattr(m, "success", False)),
+                "reason": getattr(m, "reason", None),
+            }
+            for m in (getattr(tr, "metrics_data", None) or [])
+        ]
+        payload_cases.append(
+            {
+                "name": str(getattr(tr, "name", f"deepeval_real_{idx}")),
+                "input": str(getattr(tr, "input", tc.input)),
+                "actualOutput": str(getattr(tr, "actual_output", tc.actual_output)),
+                "expectedOutput": str(getattr(tr, "expected_output", tc.expected_output)),
+                "success": bool(getattr(tr, "success", metric.is_successful())),
+                "metricsData": m_items,
+            }
+        )
+
+    report_path = tmp_path / "deepeval-real.json"
+    report_path.write_text(json.dumps({"testCases": payload_cases}), encoding="utf-8")
+
+    runner, store = _make_runner(tmp_path, EvalsEnginePlugin(), "evals")
+    try:
+        run, events = runner.run(
+            engines=["evals"],
+            timeout_seconds=30.0,
+            engine_options_override={"evals": {"deepeval_report_path": str(report_path)}},
+        )
+        assert run.status == RunStatus.PASSED
+        assert len(events) == 1
+        assert events[0].status == EventStatus.PASSED
+        assert events[0].metadata["framework"] == "deepeval"
+        assert events[0].metrics["overall_score"] >= 0.7
+    finally:
+        store.close()
+
+
+@pytest.mark.real_tools
+def test_real_ragas_library_execution(tmp_path: Path) -> None:
+    try:
+        ragas_schema = importlib.import_module("ragas.dataset_schema")
+        ragas_metrics = importlib.import_module("ragas.metrics")
+    except ImportError:
+        _skip_or_fail_required("ragas Python package not installed in environment")
+
+    SingleTurnSample = ragas_schema.SingleTurnSample
+    ExactMatch = ragas_metrics.ExactMatch
+    StringPresence = ragas_metrics.StringPresence
+
+    sample = SingleTurnSample(
+        user_input="Which protocol correlates spans in QAMesh?",
+        response="W3C Trace Context traceparent",
+        reference="traceparent",
+    )
+    sp_score = float(StringPresence().single_turn_score(sample))
+    em_score = float(ExactMatch().single_turn_score(sample))
+
+    ragas_report = tmp_path / "ragas-real.json"
+    ragas_report.write_text(
+        json.dumps(
+            {
+                "scores": [
+                    {
+                        "name": "ragas_string_presence_real",
+                        "question": sample.user_input,
+                        "answer": sample.response,
+                        "ground_truth": sample.reference,
+                        "string_presence": sp_score,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert 0.0 <= em_score <= 1.0
+
+    runner, store = _make_runner(tmp_path, EvalsEnginePlugin(), "evals")
+    try:
+        run, events = runner.run(
+            engines=["evals"],
+            timeout_seconds=30.0,
+            engine_options_override={"evals": {"ragas_report_path": str(ragas_report)}},
+        )
+        assert run.status == RunStatus.PASSED
+        assert len(events) == 1
+        assert events[0].status == EventStatus.PASSED
+        assert events[0].metadata["framework"] == "ragas"
+        assert events[0].metrics["metric_string_presence"] == 1.0
+    finally:
+        store.close()

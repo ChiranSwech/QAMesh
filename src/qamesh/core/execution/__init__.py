@@ -1,5 +1,13 @@
-"""Execution orchestration, context creation, and session ownership locks."""
+"""Execution orchestration, context creation, approval governance, and session locks."""
 
+from qamesh.core.execution.approval import (
+    APPROVAL_TOKEN_ENV_VAR,
+    ApprovalVerification,
+    resolve_approver_identity,
+    validate_generated_test_destination,
+    validate_healing_patch_target,
+    verify_trusted_approval,
+)
 from qamesh.core.execution.context import compute_file_sha256, new_run_id, prepare_artifacts_dir
 from qamesh.core.execution.locks import SessionLockError, SessionLockManager
 from qamesh.core.execution.policy import (
@@ -16,7 +24,9 @@ from qamesh.core.execution.subprocess_utils import (
 )
 
 __all__ = [
+    "APPROVAL_TOKEN_ENV_VAR",
     "RESTRICTED_COMMAND_OVERRIDE_KEYS",
+    "ApprovalVerification",
     "ExecutionPolicy",
     "ExecutionPolicyError",
     "ExecutionRunner",
@@ -28,6 +38,10 @@ __all__ = [
     "is_pid_alive",
     "new_run_id",
     "prepare_artifacts_dir",
+    "resolve_approver_identity",
     "run_managed_subprocess",
     "terminate_process_tree",
+    "validate_generated_test_destination",
+    "validate_healing_patch_target",
+    "verify_trusted_approval",
 ]

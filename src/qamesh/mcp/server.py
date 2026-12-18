@@ -489,8 +489,9 @@ def create_mcp_server(
         name="approve_healing_proposal",
         title="Approve or Apply Self-Healing Proposal",
         description=(
-            "Explicitly approve, reject, or apply a pending HealingProposal without mutating "
-            "historical run failures. Requires permission profile 'author' and approved=True."
+            "Explicitly review/approve, reject, or apply a HealingProposal without mutating "
+            "historical run failures. Requires permission profile 'author' and a valid "
+            "out-of-band approval_token; apply_patch=True requires prior 'approved' status."
         ),
         annotations=author_ann,
     )
@@ -501,6 +502,8 @@ def create_mcp_server(
         target_file: str | None = None,
         apply_patch: bool = False,
         approved: bool = False,
+        approval_token: str | None = None,
+        approver: str | None = None,
     ) -> dict[str, Any]:
         return await _run_sync(
             service.approve_healing_proposal,
@@ -510,6 +513,8 @@ def create_mcp_server(
             target_file=target_file,
             apply_patch=apply_patch,
             approved=approved,
+            approval_token=approval_token,
+            approver=approver,
         )
 
     @server.tool(
@@ -517,7 +522,8 @@ def create_mcp_server(
         title="Generate Test Draft from Exploration",
         description=(
             "Compile an ExplorationTrace into a pytest or YAML test draft. Writing files to "
-            "disk requires permission profile 'author' and approved=True."
+            "allowed test directories requires permission profile 'author' and a valid "
+            "out-of-band approval_token."
         ),
         annotations=author_ann,
     )
@@ -527,6 +533,8 @@ def create_mcp_server(
         test_name: str | None = None,
         output_path: str | None = None,
         approved: bool = False,
+        approval_token: str | None = None,
+        approver: str | None = None,
     ) -> dict[str, Any]:
         return await _run_sync(
             service.generate_test_draft,
@@ -535,6 +543,8 @@ def create_mcp_server(
             test_name=test_name,
             output_path=output_path,
             approved=approved,
+            approval_token=approval_token,
+            approver=approver,
         )
 
     # ------------------------------------------------------------------
@@ -991,25 +1001,29 @@ def create_mcp_http_app(
     cfg_allow_insecure = False
     cfg_origins: list[str] = []
     cfg_hosts: list[str] = []
+    cfg_env = "local"
     svc = getattr(server, "_qamesh_service", None)
     if svc is not None:
         cfg, _, _ = svc.load_config_and_policy()
         cfg_allow_insecure = cfg.mcp.allow_insecure_remote
         cfg_origins = list(cfg.mcp.allowed_origins)
         cfg_hosts = list(cfg.mcp.allowed_hosts)
+        cfg_env = cfg.environment
 
+    merged_origins = tuple([*cfg_origins, *allowed_origins])
+    merged_hosts = tuple([*cfg_hosts, *allowed_hosts])
     effective_allow_insecure = allow_insecure_remote or cfg_allow_insecure
     resolved_token = validate_http_bind_security(
         host=host,
         auth_token=auth_token,
         allow_insecure_remote=effective_allow_insecure,
+        allowed_hosts=merged_hosts,
+        environment=cfg_env,
         service_name="QAMesh MCP server",
     )
 
     from mcp.server.transport_security import TransportSecuritySettings
 
-    merged_origins = tuple([*cfg_origins, *allowed_origins])
-    merged_hosts = tuple([*cfg_hosts, *allowed_hosts])
     # Disable the SDK's built-in Host/Origin middleware so QAMesh's outer
     # _MCPHttpSecurityMiddleware acts as the single authoritative policy validator.
     starlette_app = server.streamable_http_app(

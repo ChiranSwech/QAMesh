@@ -81,6 +81,23 @@ VISUAL_QA_DOM_JS = r"""
 """
 
 
+SUPPORTED_PNG_COLOR_TYPES: dict[int, str] = {
+    0: "8-bit Grayscale (optional tRNS transparency)",
+    2: "8-bit RGB (optional tRNS transparency)",
+    3: "8-bit Indexed Palette (requires PLTE, optional tRNS alpha)",
+    4: "8-bit Grayscale+Alpha",
+    6: "8-bit RGBA",
+}
+MAX_PNG_DIMENSION = 16384
+MAX_PNG_PIXELS = 40_000_000
+MAX_PNG_COMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_PNG_DECOMPRESSED_BYTES = MAX_PNG_PIXELS * 4 + MAX_PNG_DIMENSION
+
+
+class UnsupportedPNGError(ValueError):
+    """Raised when image bytes are corrupt, oversized, or use unsupported PNG features."""
+
+
 def read_png_dimensions(png_bytes: bytes) -> tuple[int, int] | None:
     """Parse width and height from a PNG IHDR chunk cleanly in pure Python."""
     if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
@@ -175,10 +192,11 @@ def _unfilter_scanlines(
     return out
 
 
-def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
-    """Decode non-interlaced 8-bit PNG (RGB/RGBA/Gray/GrayAlpha/Indexed) into RGBA bytes."""
+def _parse_png_chunks(
+    png_bytes: bytes,
+) -> tuple[int, int, int, int, int, bytes, bytes, list[bytes]]:
     if len(png_bytes) < 33 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-        return None
+        raise UnsupportedPNGError("Input is not a valid PNG signature/container.")
 
     width = 0
     height = 0
@@ -189,6 +207,7 @@ def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
     plte = b""
     trns = b""
     idat_chunks: list[bytes] = []
+    compressed_total = 0
 
     pos = 8
     while pos + 12 <= len(png_bytes):
@@ -197,43 +216,103 @@ def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
         data_start = pos + 8
         data_end = data_start + length
         if data_end + 4 > len(png_bytes):
-            break
+            raise UnsupportedPNGError(
+                f"Truncated PNG chunk '{ctype.decode('latin1', errors='replace')}'."
+            )
         cdata = png_bytes[data_start:data_end]
-        if ctype == b"IHDR" and len(cdata) == 13:
+        if ctype == b"IHDR":
+            if len(cdata) != 13:
+                raise UnsupportedPNGError("Invalid PNG IHDR chunk length.")
             width, height, bit_depth, color_type, compression, filter_m, interlace = struct.unpack(
                 "!IIBBBBB", cdata
             )
             if compression != 0 or filter_m != 0:
-                return None
+                raise UnsupportedPNGError(
+                    f"Unsupported PNG compression={compression} or filter={filter_m}."
+                )
             has_ihdr = True
         elif ctype == b"PLTE":
             plte = cdata
         elif ctype == b"tRNS":
             trns = cdata
         elif ctype == b"IDAT":
+            compressed_total += length
+            if compressed_total > MAX_PNG_COMPRESSED_BYTES:
+                raise UnsupportedPNGError(
+                    f"Compressed PNG IDAT payload ({compressed_total} bytes) exceeds limit "
+                    f"of {MAX_PNG_COMPRESSED_BYTES} bytes."
+                )
             idat_chunks.append(cdata)
         elif ctype == b"IEND":
             break
         pos = data_end + 4
 
-    if not has_ihdr or width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
-        return None
-    if not idat_chunks:
-        return None
-
+    if not has_ihdr or width <= 0 or height <= 0:
+        raise UnsupportedPNGError("PNG missing valid positive IHDR dimensions.")
+    if width > MAX_PNG_DIMENSION or height > MAX_PNG_DIMENSION:
+        raise UnsupportedPNGError(
+            f"PNG size {width}x{height} exceeds maximum dimension ({MAX_PNG_DIMENSION})."
+        )
+    if width * height > MAX_PNG_PIXELS:
+        raise UnsupportedPNGError(
+            f"PNG pixel count {width * height} exceeds maximum limit of {MAX_PNG_PIXELS} pixels."
+        )
+    if bit_depth != 8:
+        raise UnsupportedPNGError(
+            f"Unsupported PNG bit depth {bit_depth}; only 8-bit PNGs are supported."
+        )
+    if interlace != 0:
+        raise UnsupportedPNGError(
+            f"Unsupported PNG interlace mode {interlace}; Adam7 interlaced PNGs are not supported."
+        )
     bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
     bpp = bpp_map.get(color_type)
     if bpp is None:
-        return None
+        raise UnsupportedPNGError(
+            f"Unsupported PNG color_type={color_type}; supported color types: "
+            f"{sorted(SUPPORTED_PNG_COLOR_TYPES)}."
+        )
+    if color_type == 3 and not plte:
+        raise UnsupportedPNGError(
+            "Indexed PNG (color_type=3) is missing required PLTE palette chunk."
+        )
+    if not idat_chunks:
+        raise UnsupportedPNGError("PNG contains no IDAT image data chunks.")
 
+    return width, height, color_type, bpp, interlace, plte, trns, idat_chunks
+
+
+def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray]:
+    """Decode validated non-interlaced 8-bit PNG (color types 0, 2, 3, 4, 6) into RGBA bytes.
+
+    Raises UnsupportedPNGError on non-PNG inputs, unsupported bit depths/interlacing/color types,
+    excessive image dimensions, or bounded zlib decompression errors/bombs.
+    """
+    width, height, color_type, bpp, _interlace, plte, trns, idat_chunks = _parse_png_chunks(
+        png_bytes
+    )
+
+    expected_raw_bytes = (width * bpp + 1) * height
+    if expected_raw_bytes > MAX_PNG_DECOMPRESSED_BYTES:
+        raise UnsupportedPNGError(
+            f"Decoded PNG scanline buffer ({expected_raw_bytes} bytes) exceeds limit "
+            f"({MAX_PNG_DECOMPRESSED_BYTES} bytes)."
+        )
+
+    compressed = b"".join(idat_chunks)
+    decomp = zlib.decompressobj()
     try:
-        raw = zlib.decompress(b"".join(idat_chunks))
-    except zlib.error:
-        return None
+        raw = decomp.decompress(compressed, expected_raw_bytes)
+        if not decomp.eof or decomp.unconsumed_tail:
+            raise UnsupportedPNGError(
+                "PNG IDAT decompression exceeded scanline bound (decompression bomb)."
+            )
+    except zlib.error as exc:
+        raise UnsupportedPNGError(f"Corrupt PNG IDAT zlib stream: {exc}") from exc
 
     unfiltered = _unfilter_scanlines(raw, width, height, bpp)
     if unfiltered is None:
-        return None
+        raise UnsupportedPNGError("Unsupported or truncated PNG scanline filter data.")
 
     if color_type == 6:
         return width, height, unfiltered
@@ -375,10 +454,27 @@ def compare_png_screenshots(
         return {"compared": False, "reason": f"Baseline screenshot not found: {baseline_path}"}
 
     baseline_png = baseline_path.read_bytes()
-    cur_sha = hashlib.sha256(current_png).hexdigest()
-    base_sha = hashlib.sha256(baseline_png).hexdigest()
     cur_dims = read_png_dimensions(current_png)
     base_dims = read_png_dimensions(baseline_png)
+    try:
+        _parse_png_chunks(current_png)
+        _parse_png_chunks(baseline_png)
+    except UnsupportedPNGError as exc:
+        return {
+            "compared": False,
+            "unsupported_format": True,
+            "identical": False,
+            "dimension_mismatch": False,
+            "error_type": type(exc).__name__,
+            "reason": str(exc),
+            "pixel_threshold": pixel_threshold,
+            "max_diff_ratio": max_diff_ratio,
+            "current_dimensions": cur_dims,
+            "baseline_dimensions": base_dims,
+        }
+
+    cur_sha = hashlib.sha256(current_png).hexdigest()
+    base_sha = hashlib.sha256(baseline_png).hexdigest()
 
     if cur_sha == base_sha:
         return {
@@ -408,16 +504,17 @@ def compare_png_screenshots(
             "baseline_dimensions": base_dims,
         }
 
-    cur_decoded = decode_png_rgba(current_png)
-    base_decoded = decode_png_rgba(baseline_png)
-    if cur_decoded is None or base_decoded is None:
+    try:
+        cur_decoded = decode_png_rgba(current_png)
+        base_decoded = decode_png_rgba(baseline_png)
+    except UnsupportedPNGError as exc:
         return {
-            "compared": True,
+            "compared": False,
+            "unsupported_format": True,
             "identical": False,
             "dimension_mismatch": False,
-            "decode_fallback": True,
-            "diff_ratio": 1.0,
-            "exceeds_threshold": True,
+            "error_type": type(exc).__name__,
+            "reason": str(exc),
             "pixel_threshold": pixel_threshold,
             "max_diff_ratio": max_diff_ratio,
             "current_dimensions": cur_dims,
@@ -540,7 +637,19 @@ def analyze_page_visual_qa(
                 ignore_regions=combined_regions,
                 diff_output_path=diff_output_path,
             )
-            if shot_comparison.get("compared") and (
+            if shot_comparison.get("unsupported_format"):
+                combined_issues.append(
+                    {
+                        "check": "visual_format_error",
+                        "severity": "serious",
+                        "element": "viewport",
+                        "message": str(
+                            shot_comparison.get("reason")
+                            or "Unsupported screenshot image format for visual comparison"
+                        ),
+                    }
+                )
+            elif shot_comparison.get("compared") and (
                 shot_comparison.get("exceeds_threshold")
                 or shot_comparison.get("dimension_mismatch")
             ):

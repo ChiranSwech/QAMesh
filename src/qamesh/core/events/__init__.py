@@ -4,6 +4,7 @@ from qamesh.core.events.redaction import (
     redact_event,
     redact_evidence_ref,
     redact_execution_error,
+    redact_path,
     redact_run,
 )
 from qamesh.core.events.schema_v1 import (
@@ -64,6 +65,7 @@ __all__ = [
     "redact_event",
     "redact_evidence_ref",
     "redact_execution_error",
+    "redact_path",
     "redact_run",
     "should_propagate_trace",
 ]

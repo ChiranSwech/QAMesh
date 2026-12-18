@@ -348,6 +348,7 @@ def test_explore_capture_compile_visual_qa_and_non_silent_healing(
 def test_mcp_phase5_6_tools_coverage_resources_and_author_governance(
     tmp_path: Path,
     local_test_server: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg_path = tmp_path / "qamesh.yaml"
     db_path = tmp_path / "data" / "qamesh.db"
@@ -444,19 +445,33 @@ engines:
                 },
             )
 
-        # With AUTHOR profile, explicit approved=True is still required before saving to disk
+        # With AUTHOR profile, caller-supplied approved=True alone fails without out-of-band token
         author_server = create_mcp_server(
             config_path=cfg_path,
             root_dir=tmp_path,
             permission_profile=PermissionProfile.AUTHOR,
         )
-        with pytest.raises(ToolError):
+        with pytest.raises(ToolError, match="Trusted human authorization"):
             await author_server.call_tool(
                 "generate_test_draft",
                 {
                     "trace_path": trace_path,
                     "output_path": "tests/generated/test_flow.py",
-                    "approved": False,
+                    "approved": True,
+                },
+            )
+
+        monkeypatch.setenv("QAMESH_APPROVAL_TOKEN", "e2e-approval-secret")
+        monkeypatch.setenv("QAMESH_APPROVER", "alice.qa@ci-host")
+
+        # Sensitive / non-test destination blocked even with valid out-of-band token
+        with pytest.raises(ToolError):
+            await author_server.call_tool(
+                "generate_test_draft",
+                {
+                    "trace_path": trace_path,
+                    "output_path": "src/test_pwn.py",
+                    "approval_token": "e2e-approval-secret",
                 },
             )
 
@@ -466,12 +481,14 @@ engines:
                 {
                     "trace_path": trace_path,
                     "output_path": "tests/generated/test_flow.py",
-                    "approved": True,
+                    "approval_token": "e2e-approval-secret",
                 },
             )
         )
         assert (tmp_path / "tests" / "generated" / "test_flow.py").is_file()
         assert written_res["written_to"] is not None
+        assert written_res["approved_by"] == "alice.qa@ci-host"
+        assert written_res["approved_at"] is not None
 
         gaps_res = _extract_structured(await exec_server.call_tool("identify_test_gaps", {}))
         assert gaps_res["discovered_routes"] >= 1

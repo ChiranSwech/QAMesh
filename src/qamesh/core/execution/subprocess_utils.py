@@ -148,6 +148,8 @@ def run_managed_subprocess(
     else:
         popen_kwargs["start_new_session"] = True
 
+    if context is not None:
+        context.check_cancelled()
     started_at = time.monotonic()
     proc: subprocess.Popen[str] = subprocess.Popen(list(cmd), **popen_kwargs)
     posix_pgid: int | None = None
@@ -247,7 +249,12 @@ def run_managed_subprocess(
     finally:
         if unregister is not None:
             unregister()
-        if proc.poll() is None:
+        cancelled_or_expired = (
+            cancel_triggered_by_hook.is_set()
+            or (context is not None and context.cancel_event.is_set())
+            or _is_deadline_expired()
+        )
+        if proc.poll() is None or (posix_pgid is not None and cancelled_or_expired):
             _safe_terminate()
         t_out.join(timeout=1.0)
         t_err.join(timeout=1.0)
