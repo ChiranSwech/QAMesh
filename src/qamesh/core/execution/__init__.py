@@ -10,6 +10,7 @@ from qamesh.core.execution.approval import (
     verify_trusted_approval,
 )
 from qamesh.core.execution.context import compute_file_sha256, new_run_id, prepare_artifacts_dir
+from qamesh.core.execution.isolated_worker import ProcessIsolationUnsupportedError
 from qamesh.core.execution.locks import SessionLockError, SessionLockManager
 from qamesh.core.execution.policy import (
     RESTRICTED_COMMAND_OVERRIDE_KEYS,
@@ -38,6 +39,7 @@ __all__ = [
     "ExecutionRunner",
     "ExecutionRunnerError",
     "PermissionDeniedError",
+    "ProcessIsolationUnsupportedError",
     "SessionLockError",
     "SessionLockManager",
     "compute_file_sha256",

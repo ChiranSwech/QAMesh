@@ -237,10 +237,11 @@ def test_dashboard_static_assets_bundled_and_ui_parity(
                 compare_btn = page.get_by_role("button", name=re.compile(r"compare", re.I)).first
                 compare_btn.click()
                 selects = page.locator("select")
+                selects.nth(1).wait_for(state="visible", timeout=5000)
                 assert selects.count() >= 2
                 selects.nth(0).select_option(run_a.run_id)
                 selects.nth(1).select_option(run_b.run_id)
-                page.wait_for_timeout(400)
+                page.get_by_text("ok_check").first.wait_for(state="visible", timeout=5000)
                 body_text = page.locator("body").inner_text()
                 assert "Regression" in body_text or "regression" in body_text.lower()
                 assert "ok_check" in body_text
@@ -248,16 +249,23 @@ def test_dashboard_static_assets_bundled_and_ui_parity(
                 # Open Run B -> Domain Insights -> inspect HTTP cURL & Lightbox
                 runs_btn = page.get_by_role("button", name=re.compile(r"runs|overview", re.I)).first
                 runs_btn.click()
-                page.locator(f"button:has-text('{run_b.run_id}')").first.click()
+                run_b_btn = page.locator(f"button:has-text('{run_b.run_id}')").first
+                run_b_btn.wait_for(state="visible", timeout=5000)
+                run_b_btn.click()
                 insights_btn = page.get_by_role("button", name=re.compile(r"insights", re.I)).first
+                insights_btn.wait_for(state="visible", timeout=5000)
                 insights_btn.click()
-                page.wait_for_timeout(400)
+                page.get_by_text("HTTP & API Exchanges").first.wait_for(
+                    state="visible", timeout=5000
+                )
                 insights_text = page.locator("body").inner_text()
                 assert "HTTP & API Exchanges" in insights_text
 
                 curl_toggle = page.get_by_role("button", name="cURL", exact=True).first
                 curl_toggle.click()
-                page.wait_for_timeout(200)
+                page.get_by_text(re.compile(r"curl -X")).first.wait_for(
+                    state="visible", timeout=5000
+                )
                 assert "curl -X" in page.locator("body").inner_text()
 
                 shot_btn = page.locator(".shot-preview-btn").first

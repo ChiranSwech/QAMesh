@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeftRight, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
 import { dashboardClient, type DataSourceMode } from "./api/client";
 import type {
@@ -8,12 +8,23 @@ import type {
   ScreenshotGalleryItem,
   TraceDetailPayload,
 } from "./api/types";
-import { InspectorPanel } from "./components/InspectorPanel";
-import { LightboxModal } from "./components/LightboxModal";
-import { RunCompareView } from "./components/RunCompareView";
-import { RunTimelineView } from "./components/RunTimelineView";
-import { TrendsView } from "./components/TrendsView";
 import { collectRunScreenshots } from "./utils/domainParsers";
+
+const InspectorPanel = lazy(() =>
+  import("./components/InspectorPanel").then((m) => ({ default: m.InspectorPanel }))
+);
+const LightboxModal = lazy(() =>
+  import("./components/LightboxModal").then((m) => ({ default: m.LightboxModal }))
+);
+const RunCompareView = lazy(() =>
+  import("./components/RunCompareView").then((m) => ({ default: m.RunCompareView }))
+);
+const RunTimelineView = lazy(() =>
+  import("./components/RunTimelineView").then((m) => ({ default: m.RunTimelineView }))
+);
+const TrendsView = lazy(() =>
+  import("./components/TrendsView").then((m) => ({ default: m.TrendsView }))
+);
 
 export function App() {
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
@@ -204,50 +215,62 @@ export function App() {
         </main>
       ) : overview && compareMode && !selectedRun ? (
         <main className="main-single">
-          <RunCompareView
-            runs={overview.runs}
-            onOpenRunEvent={(runId, eventId) => void openRun(runId, eventId)}
-            onBack={backToTrends}
-          />
+          <Suspense fallback={<div className="panel muted">Loading run comparison view...</div>}>
+            <RunCompareView
+              runs={overview.runs}
+              onOpenRunEvent={(runId, eventId) => void openRun(runId, eventId)}
+              onBack={backToTrends}
+            />
+          </Suspense>
         </main>
       ) : overview && selectedRun ? (
         <main className="main-split">
           <div className="main-primary">
-            <RunTimelineView
-              detail={selectedRun}
-              selectedEventId={selectedEvent?.event_id ?? null}
-              onSelectEvent={setSelectedEvent}
-              onSelectTrace={(tid) => void openTrace(tid)}
-              onOpenShot={openShotInLightbox}
-              onBack={backToTrends}
-            />
+            <Suspense fallback={<div className="panel muted">Loading run timeline...</div>}>
+              <RunTimelineView
+                detail={selectedRun}
+                selectedEventId={selectedEvent?.event_id ?? null}
+                onSelectEvent={setSelectedEvent}
+                onSelectTrace={(tid) => void openTrace(tid)}
+                onOpenShot={openShotInLightbox}
+                onBack={backToTrends}
+              />
+            </Suspense>
           </div>
-          <InspectorPanel
-            runDetail={selectedRun}
-            event={selectedEvent}
-            traceDetail={selectedTrace}
-            evidenceExcerpts={selectedRun.evidence_excerpts}
-            evidenceUrls={selectedRun.evidence_urls}
-            onSelectSpanEvent={(runId, eventId) => void openRun(runId, eventId)}
-            onOpenShot={openShotInLightbox}
-          />
+          <Suspense fallback={<aside className="panel inspector-panel muted">Loading inspector...</aside>}>
+            <InspectorPanel
+              runDetail={selectedRun}
+              event={selectedEvent}
+              traceDetail={selectedTrace}
+              evidenceExcerpts={selectedRun.evidence_excerpts}
+              evidenceUrls={selectedRun.evidence_urls}
+              onSelectSpanEvent={(runId, eventId) => void openRun(runId, eventId)}
+              onOpenShot={openShotInLightbox}
+            />
+          </Suspense>
         </main>
       ) : overview ? (
         <main className="main-single">
-          <TrendsView
-            overview={overview}
-            onSelectRun={(rid) => void openRun(rid)}
-            onSelectTrace={(tid) => void openTrace(tid)}
-          />
+          <Suspense fallback={<div className="panel muted">Loading trends dashboard...</div>}>
+            <TrendsView
+              overview={overview}
+              onSelectRun={(rid) => void openRun(rid)}
+              onSelectTrace={(tid) => void openTrace(tid)}
+            />
+          </Suspense>
         </main>
       ) : null}
 
-      <LightboxModal
-        items={runScreenshots}
-        activeIndex={lightboxIndex}
-        onClose={() => setLightboxIndex(null)}
-        onStep={(idx) => setLightboxIndex(idx)}
-      />
+      {lightboxIndex !== null && runScreenshots.length > 0 && (
+        <Suspense fallback={null}>
+          <LightboxModal
+            items={runScreenshots}
+            activeIndex={lightboxIndex}
+            onClose={() => setLightboxIndex(null)}
+            onStep={(idx) => setLightboxIndex(idx)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

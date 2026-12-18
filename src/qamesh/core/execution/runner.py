@@ -34,8 +34,9 @@ from qamesh.core.events.schema_v1 import (
 from qamesh.core.events.trace import is_valid_trace_id
 from qamesh.core.execution.context import new_run_id, prepare_artifacts_dir
 from qamesh.core.execution.isolated_worker import (
-    resolve_adapter_import_spec,
+    ProcessIsolationUnsupportedError,
     run_engine_in_isolated_process,
+    validate_process_isolation_request,
 )
 from qamesh.core.execution.locks import SessionLockManager
 from qamesh.core.execution.worker_guard import ACTIVE_WORKER_GUARD
@@ -177,20 +178,44 @@ class ExecutionRunner:
             requested=engines,
             engine_options_override=engine_options_override,
         )
+        enabled_providers = self._resolve_enabled_providers()
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else self._config.execution.default_timeout_seconds
+        )
         adapter_isolated: set[str] = set()
         if (
             self._config.execution.worker_isolation == "process"
             or self._config.execution.isolated_engines
         ):
-            for adapter, _ in engine_specs:
+            session_locks_obj: Any = self._session_locks
+            if not isinstance(session_locks_obj, SessionLockManager):
+                raise ExecutionRunnerError(
+                    f"Session lock implementation '{type(session_locks_obj).__name__}' is not "
+                    "process-safe; isolated execution requires file-backed SessionLockManager."
+                )
+            for adapter, merged_opts in engine_specs:
                 eng_name = adapter.metadata.name
                 if (
                     self._config.execution.worker_isolation == "process"
                     or eng_name in self._config.execution.isolated_engines
                 ):
                     try:
-                        resolve_adapter_import_spec(adapter)
-                    except ValueError as exc:
+                        validate_process_isolation_request(
+                            adapter=adapter,
+                            request=ExecutionRequest(
+                                run_id="preflight",
+                                trace_id="a" * 32,
+                                suite_name=suite_name,
+                                test_filters=tuple(test_filters),
+                                environment=self._config.environment,
+                                timeout_seconds=max(0.001, effective_timeout),
+                                options=merged_opts,
+                            ),
+                            ai_providers=enabled_providers,
+                        )
+                    except (ProcessIsolationUnsupportedError, ValueError) as exc:
                         raise ExecutionRunnerError(str(exc)) from exc
                     adapter_isolated.add(eng_name)
 
@@ -202,15 +227,9 @@ class ExecutionRunner:
                     f"'{conflict.run_id}' is still stopping or completing deferred teardown."
                 )
 
-        enabled_providers = self._resolve_enabled_providers()
         run_id = new_run_id()
         resolved_trace_id = trace_id if trace_id is not None else new_trace_id()
         started_at = datetime.now(UTC)
-        effective_timeout = (
-            timeout_seconds
-            if timeout_seconds is not None
-            else self._config.execution.default_timeout_seconds
-        )
         deadline_at = started_at + timedelta(seconds=effective_timeout)
         deadline_monotonic = time.monotonic() + effective_timeout
         run_artifacts_dir = prepare_artifacts_dir(self._config.execution.artifacts_dir, run_id)
@@ -233,6 +252,7 @@ class ExecutionRunner:
         self._store.create_run(initial_run)
 
         all_events: list[EventSchemaV1] = []
+        run_shared_state: dict[str, Any] = {}
         saw_engine_crash = False
         unresolved_workers: list[str] = []
         teardown_pending: list[str] = []
@@ -240,12 +260,18 @@ class ExecutionRunner:
         active_contexts: list[EngineContext] = []
         prev_sigterm: Any = None
         installed_sigterm = False
+        sigterm_event = threading.Event()
+        sigterm_signum: list[int] = []
         if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
 
             def _handle_sigterm(signum: int, _frame: Any) -> None:
+                # Defer raising KeyboardInterrupt out of raw CPython signal frames so
+                # Condition/Event acquire-restore locks are never left unlocked on Python 3.14+.
+                if not sigterm_signum:
+                    sigterm_signum.append(signum)
+                sigterm_event.set()
                 for active_ctx in list(active_contexts):
                     active_ctx.trigger_cancel()
-                raise KeyboardInterrupt(f"Execution terminated by signal {signum}")
 
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -253,6 +279,9 @@ class ExecutionRunner:
 
         try:
             for adapter, merged_options in engine_specs:
+                if sigterm_event.is_set():
+                    sig = sigterm_signum[0] if sigterm_signum else int(signal.SIGTERM)
+                    raise KeyboardInterrupt(f"Execution terminated by signal {sig}")
                 name = adapter.metadata.name
                 engine_artifacts = run_artifacts_dir / name
                 engine_artifacts.mkdir(parents=True, exist_ok=True)
@@ -343,6 +372,7 @@ class ExecutionRunner:
                     artifacts_dir=engine_artifacts,
                     on_event=_on_event,
                     session_locks=self._session_locks,
+                    shared_state=run_shared_state,
                     ai_providers=enabled_providers,
                     deadline_monotonic=deadline_monotonic,
                 )
@@ -523,11 +553,19 @@ class ExecutionRunner:
                 worker.start()
 
                 try:
-                    while not worker_done.wait(timeout=0.05):
+                    while True:
+                        if sigterm_event.is_set():
+                            sig = sigterm_signum[0] if sigterm_signum else int(signal.SIGTERM)
+                            raise KeyboardInterrupt(f"Execution terminated by signal {sig}")
+                        if worker_done.wait(timeout=0.05):
+                            break
                         if time.monotonic() >= deadline_monotonic:
                             timed_out = True
                             context.trigger_cancel()
                             break
+                    if sigterm_event.is_set():
+                        sig = sigterm_signum[0] if sigterm_signum else int(signal.SIGTERM)
+                        raise KeyboardInterrupt(f"Execution terminated by signal {sig}")
 
                     if timed_out:
                         worker.join(timeout=grace_seconds)

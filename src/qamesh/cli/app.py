@@ -1382,7 +1382,11 @@ def explore_approve_command(
                 "Apply approved healing patch" if apply_patch else "Approve healing proposal"
             )
             target_label = f" onto '{target_file}'" if apply_patch and target_file else ""
-            if not typer.confirm(f"{prompt_action}{target_label}?", default=False):
+            if not typer.confirm(
+                f"{prompt_action}{target_label}?",
+                default=False,
+                err=json_output,
+            ):
                 typer.echo(
                     "Healing proposal action cancelled: human confirmation required.", err=True
                 )
@@ -1418,8 +1422,13 @@ def explore_approve_command(
         _print_json(result)
         return
 
-    identity_tag = (
-        "verified" if result.get("approved_identity_verified") else "unverified-claim/token"
+    identity_tag = str(
+        result.get("approved_identity_assurance")
+        or (
+            "independently-authenticated"
+            if result.get("approved_identity_verified")
+            else result.get("approved_identity_source") or "unverified-claim/token"
+        )
     )
     typer.echo(
         f"Healing proposal {result['proposal_id']} -> {result['status']} "

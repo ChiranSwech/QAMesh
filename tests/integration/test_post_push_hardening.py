@@ -853,7 +853,7 @@ def test_healing_yaml_target_restrictions_and_approval_identity_provenance(
     parsed_yaml = yaml.safe_load(yaml_suite.read_text(encoding="utf-8"))
     assert parsed_yaml["scenarios"][0]["actions"][0]["selector"] == '[data-testid="new-cta"]'
 
-    # Trusted host identity QAMESH_APPROVER overrides caller spoofing and marks verified=True
+    # Host-asserted QAMESH_APPROVER overrides caller spoofing but remains verified=False
     prop2 = prop.model_copy(update={"proposal_id": "hp_trusted_2"})
     prop2_file = tmp_path / "healing-trusted.json"
     prop2_file.write_text(json.dumps({"healing_proposals": [prop2.model_dump(mode="json")]}))
@@ -867,8 +867,9 @@ def test_healing_yaml_target_restrictions_and_approval_identity_provenance(
         actor="spoofed@corp",
     )
     assert trusted_res["approved_by"] == "lead.qa@trusted-host"
-    assert trusted_res["approved_identity_verified"] is True
-    assert trusted_res["approved_identity_source"] == "trusted_env"
+    assert trusted_res["approved_identity_verified"] is False
+    assert trusted_res["approved_identity_source"] == "host_env"
+    assert trusted_res["approved_identity_assurance"] == "host_env_asserted"
     assert trusted_res["claimed_approver"] == "spoofed@corp"
 
     # Missing identity fails cleanly when env & OS identity are absent and no approver given
@@ -879,6 +880,7 @@ def test_healing_yaml_target_restrictions_and_approval_identity_provenance(
     monkeypatch.delenv("USER", raising=False)
     monkeypatch.delenv("USERNAME", raising=False)
     with (
+        patch("qamesh.core.execution.approval._get_kernel_os_username", return_value=None),
         patch("getpass.getuser", return_value=""),
         pytest.raises(PermissionDeniedError, match="Unable to resolve"),
     ):

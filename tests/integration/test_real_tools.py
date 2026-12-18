@@ -323,6 +323,10 @@ tests:
 
 @pytest.mark.real_tools
 def test_real_mobilewright_ts_bridge_execution(tmp_path: Path, local_test_server: Any) -> None:
+    """Verify @mobilewright/test TypeScript bridge and W3C traceparent using a virtual noopDriver.
+
+    Note: noopDriver is an in-process virtual driver (not a native Android/iOS device daemon).
+    """
     if shutil.which("npx") is None:
         _skip_or_fail_required("npx not installed on PATH")
     node_modules = _find_node_modules_with_pkg("@mobilewright/test") or _find_node_modules_with_pkg(
@@ -410,6 +414,40 @@ test('mobilewright runner propagates W3C traceparent cleanly', async ({{ device 
     finally:
         store.close()
         _cleanup_node_modules(link_target)
+
+
+@pytest.mark.real_tools
+def test_real_mobilewright_native_device_optional(tmp_path: Path) -> None:
+    """Optional real Android/iOS native mobilecli execution when device endpoint is configured.
+
+    Kept explicitly optional in headless CI (even under QAMESH_REQUIRE_REAL_TOOLS=1) when no
+    physical device/emulator daemon URL is provided in QAMESH_MOBILEWRIGHT_NATIVE_WS_URL.
+    """
+    native_ws_url = os.environ.get("QAMESH_MOBILEWRIGHT_NATIVE_WS_URL", "").strip()
+    if not native_ws_url:
+        pytest.skip(
+            "Optional native Android/iOS mobilecli device endpoint not configured "
+            "(set QAMESH_MOBILEWRIGHT_NATIVE_WS_URL to execute against hardware/emulator)"
+        )
+
+    runner, store = _make_runner(tmp_path, MobilewrightEnginePlugin(), "mobile")
+    try:
+        run, events = runner.run(
+            engines=["mobile"],
+            timeout_seconds=60.0,
+            engine_options_override={
+                "mobile": {
+                    "mode": "native",
+                    "ws_url": native_ws_url,
+                    "auto_start_daemon": False,
+                }
+            },
+        )
+        assert run.status in (RunStatus.PASSED, RunStatus.FAILED)
+        assert len(events) >= 1
+        assert events[0].layer == LayerType.MOBILE
+    finally:
+        store.close()
 
 
 @pytest.mark.real_tools

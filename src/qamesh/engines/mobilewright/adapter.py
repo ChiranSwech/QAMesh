@@ -166,6 +166,8 @@ class MobilewrightEngineAdapter:
             daemon_proc: subprocess.Popen[bytes] | None = None
             daemon_drain: threading.Thread | None = None
             daemon_chunks: list[bytes] = []
+            daemon_unexpected_rc: int | None = None
+            daemon_log_path: Path | None = None
             unregister_cancel = None
             if opts.auto_start_daemon:
                 started_proc, daemon_drain, daemon_chunks = self._start_daemon_and_wait(
@@ -180,17 +182,87 @@ class MobilewrightEngineAdapter:
             try:
                 events = self._run_cancellable_coro(
                     context,
-                    self._execute_native_matrix(opts, request, context, emitted_out=events),
+                    self._execute_native_matrix(
+                        opts,
+                        request,
+                        context,
+                        emitted_out=events,
+                        daemon_proc=daemon_proc,
+                        daemon_drain=daemon_drain,
+                        daemon_chunks=daemon_chunks,
+                    ),
                 )
+            except MobileCLITransportError as exc:
+                if daemon_proc is not None and not context.cancel_event.is_set():
+                    rc_now = daemon_proc.poll()
+                    if rc_now is not None and rc_now != 0:
+                        daemon_unexpected_rc = rc_now
+                        raise RuntimeError(
+                            f"mobilecli daemon terminated mid-execution with code {rc_now}: {exc}"
+                        ) from exc
+                raise
             finally:
                 if unregister_cancel is not None:
                     unregister_cancel()
                 if daemon_proc is not None:
+                    if not context.cancel_event.is_set():
+                        rc_now = daemon_proc.poll()
+                        if rc_now is not None and rc_now != 0:
+                            daemon_unexpected_rc = rc_now
                     terminate_process_tree(daemon_proc)
                 if daemon_drain is not None:
                     daemon_drain.join(timeout=1.0)
                 if daemon_chunks:
-                    self._write_daemon_log(context.artifacts_dir, daemon_chunks)
+                    daemon_log_path = self._write_daemon_log(context.artifacts_dir, daemon_chunks)
+
+            already_annotated = any(
+                ev.error is not None and ev.error.error_type == "MobileCLIDaemonTerminatedError"
+                for ev in events
+            )
+            if daemon_unexpected_rc is not None and not already_annotated:
+                log_ref = (
+                    EvidenceRef(
+                        kind=EvidenceKind.LOG,
+                        path=str(daemon_log_path),
+                        media_type="text/plain",
+                        sha256=compute_file_sha256(daemon_log_path),
+                        description=(
+                            f"mobilecli daemon stderr/stdout log (exit={daemon_unexpected_rc})"
+                        ),
+                    )
+                    if daemon_log_path is not None and daemon_log_path.is_file()
+                    else None
+                )
+                updated_events: list[EventSchemaV1] = []
+                annotated_any = False
+                for ev in events:
+                    if ev.status != EventStatus.PASSED and ev.error is not None:
+                        annotated_any = True
+                        new_ev = ev.model_copy(
+                            update={
+                                "status": EventStatus.ERROR,
+                                "error": ExecutionError(
+                                    error_type="MobileCLIDaemonTerminatedError",
+                                    message=(
+                                        f"{ev.error.message} (mobilecli daemon terminated with "
+                                        f"exit code {daemon_unexpected_rc})"
+                                    ),
+                                ),
+                                "evidence": [
+                                    *ev.evidence,
+                                    *([log_ref] if log_ref is not None else []),
+                                ],
+                            }
+                        )
+                        updated_events.append(new_ev)
+                    else:
+                        updated_events.append(ev)
+                if not annotated_any:
+                    raise RuntimeError(
+                        "mobilecli daemon terminated unexpectedly with exit code "
+                        f"{daemon_unexpected_rc}"
+                    )
+                events = updated_events
 
         if any(e.status == EventStatus.ERROR for e in events):
             run_status = RunStatus.ERROR
@@ -494,6 +566,9 @@ class MobilewrightEngineAdapter:
         context: EngineContext,
         *,
         emitted_out: list[EventSchemaV1] | None = None,
+        daemon_proc: subprocess.Popen[bytes] | None = None,
+        daemon_drain: threading.Thread | None = None,
+        daemon_chunks: list[bytes] | None = None,
     ) -> list[EventSchemaV1]:
         profiles = _resolve_device_profiles(opts)
         events = emitted_out if emitted_out is not None else []
@@ -546,6 +621,50 @@ class MobilewrightEngineAdapter:
                             request=request,
                             context=context,
                         )
+                        if (
+                            ev.error is not None
+                            and ev.error.error_type == "MobileCLITransportError"
+                            and daemon_proc is not None
+                            and not context.cancel_event.is_set()
+                        ):
+                            with suppress(subprocess.TimeoutExpired):
+                                daemon_proc.wait(timeout=0.15)
+                            daemon_rc = daemon_proc.poll()
+                            if daemon_rc is not None and daemon_rc != 0:
+                                if daemon_drain is not None:
+                                    daemon_drain.join(timeout=1.0)
+                                log_path = (
+                                    self._write_daemon_log(context.artifacts_dir, daemon_chunks)
+                                    if daemon_chunks is not None
+                                    else None
+                                )
+                                log_refs: list[EvidenceRef] = []
+                                if log_path is not None and log_path.is_file():
+                                    log_refs.append(
+                                        EvidenceRef(
+                                            kind=EvidenceKind.LOG,
+                                            path=str(log_path),
+                                            media_type="text/plain",
+                                            sha256=compute_file_sha256(log_path),
+                                            description=(
+                                                "mobilecli daemon stderr/stdout log "
+                                                f"(exit={daemon_rc})"
+                                            ),
+                                        )
+                                    )
+                                ev = ev.model_copy(
+                                    update={
+                                        "status": EventStatus.ERROR,
+                                        "error": ExecutionError(
+                                            error_type="MobileCLIDaemonTerminatedError",
+                                            message=(
+                                                f"{ev.error.message} (mobilecli daemon terminated "
+                                                f"with exit code {daemon_rc})"
+                                            ),
+                                        ),
+                                        "evidence": [*ev.evidence, *log_refs],
+                                    }
+                                )
                         context.emit(ev)
                         events.append(ev)
 
@@ -564,7 +683,15 @@ class MobilewrightEngineAdapter:
         traceparent = (
             format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
         )
-        devices = await client.list_devices()
+        try:
+            devices = await client.list_devices()
+        except MobileCLITransportError as exc:
+            rem_left = context.remaining_timeout()
+            if isinstance(exc.__cause__, TimeoutError) or (
+                rem_left is not None and rem_left <= 0.0
+            ):
+                raise TimeoutError(str(exc)) from exc
+            raise
         ended_at = datetime.now(UTC)
 
         artifacts_root = context.artifacts_dir
@@ -633,6 +760,7 @@ class MobilewrightEngineAdapter:
         error: ExecutionError | None = None
         session_id: str | None = None
         device_info = profile.to_device_info()
+        transport_broken = False
 
         try:
             session_info = await client.start_session(
@@ -689,8 +817,10 @@ class MobilewrightEngineAdapter:
                 if isinstance(echoed_tp, str) and echoed_tp:
                     correlated_traceparents.append(echoed_tp)
         except (TimeoutError, InterruptedError, asyncio.CancelledError):
+            transport_broken = True
             raise
         except MobileCLITransportError as exc:
+            transport_broken = True
             rem_left = context.remaining_timeout()
             if isinstance(exc.__cause__, TimeoutError) or (
                 rem_left is not None and rem_left <= 0.0
@@ -708,13 +838,21 @@ class MobilewrightEngineAdapter:
                 message=redact_text(str(exc)) or "Mobile scenario step failed",
             )
         finally:
-            if session_id is not None:
+            if (
+                session_id is not None
+                and not transport_broken
+                and not context.cancel_event.is_set()
+                and not context.is_finalized
+            ):
+                cleanup_timeout = min(opts.rpc_timeout_seconds, 2.0)
                 need_shot = opts.capture_screenshot == "always" or (
                     opts.capture_screenshot == "on_failure" and status != EventStatus.PASSED
                 )
                 if need_shot:
                     with suppress(Exception):
-                        shot_bytes = await client.capture_screenshot(session_id)
+                        shot_bytes = await client.capture_screenshot(
+                            session_id, timeout_seconds=cleanup_timeout
+                        )
                         if shot_bytes is not None:
                             final_shot = artifacts_root / "final.png"
                             final_shot.write_bytes(shot_bytes)
@@ -729,7 +867,9 @@ class MobilewrightEngineAdapter:
                             )
                 if opts.capture_ui_tree:
                     with suppress(Exception):
-                        ui_tree = await client.get_ui_tree(session_id)
+                        ui_tree = await client.get_ui_tree(
+                            session_id, timeout_seconds=cleanup_timeout
+                        )
                         if ui_tree is not None:
                             tree_path = artifacts_root / "ui-tree.json"
                             tree_path.write_text(

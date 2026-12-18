@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { ArrowLeft, GitBranch, Layers, Search } from "lucide-react";
 import type { EventSchemaV1, RunDetailPayload, ScreenshotGalleryItem } from "../api/types";
 import {
@@ -7,8 +7,11 @@ import {
   computeDurationStats,
   formatDuration,
 } from "../utils/chartData";
-import { DomainInsightsView } from "./DomainInsightsView";
-import { EChartBox } from "./EChartBox";
+import { LazyEChartBox as EChartBox } from "./LazyEChartBox";
+
+const DomainInsightsView = lazy(() =>
+  import("./DomainInsightsView").then((m) => ({ default: m.DomainInsightsView }))
+);
 
 interface RunTimelineViewProps {
   detail: RunDetailPayload;
@@ -96,11 +99,13 @@ export function RunTimelineView({
       </div>
 
       {runTab === "domains" ? (
-        <DomainInsightsView
-          detail={detail}
-          onSelectEvent={onSelectEvent}
-          onOpenShot={onOpenShot}
-        />
+        <Suspense fallback={<div className="panel muted">Loading domain insights...</div>}>
+          <DomainInsightsView
+            detail={detail}
+            onSelectEvent={onSelectEvent}
+            onOpenShot={onOpenShot}
+          />
+        </Suspense>
       ) : (
         <>
           <section className="layer-cards">

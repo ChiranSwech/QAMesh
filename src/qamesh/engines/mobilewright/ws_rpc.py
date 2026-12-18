@@ -127,6 +127,12 @@ class MobileCLIRPCClient:
         if parsed.scheme not in {"ws", "wss"} or not parsed.hostname:
             raise MobileCLITransportError(f"Invalid mobilecli WebSocket URL: '{self.ws_url}'")
 
+        for h_name, h_val in self.headers.items():
+            if "\r" in h_name or "\n" in h_name or "\r" in h_val or "\n" in h_val:
+                raise MobileCLITransportError(
+                    "Invalid CR/LF characters detected in mobilecli WebSocket header"
+                )
+
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         path = parsed.path or "/"
@@ -176,7 +182,11 @@ class MobileCLIRPCClient:
         lines = header_text.split("\r\n")
         status_line = lines[0] if lines else ""
         status_parts = status_line.strip().split()
-        if len(status_parts) < 2 or status_parts[1] != "101":
+        if (
+            len(status_parts) < 2
+            or not status_parts[0].upper().startswith("HTTP/")
+            or status_parts[1] != "101"
+        ):
             writer.close()
             raise MobileCLITransportError(
                 f"WebSocket server rejected upgrade ({status_line.strip()}) at '{self.ws_url}'"
@@ -187,6 +197,18 @@ class MobileCLIRPCClient:
             if ":" in line:
                 k, _, v = line.partition(":")
                 resp_headers[k.strip().lower()] = v.strip()
+
+        if resp_headers.get("upgrade", "").lower() != "websocket":
+            writer.close()
+            raise MobileCLITransportError(
+                f"WebSocket server at '{self.ws_url}' omitted 'Upgrade: websocket' header"
+            )
+        conn_tokens = {tok.strip().lower() for tok in resp_headers.get("connection", "").split(",")}
+        if "upgrade" not in conn_tokens:
+            writer.close()
+            raise MobileCLITransportError(
+                f"WebSocket server at '{self.ws_url}' omitted 'Connection: Upgrade' header"
+            )
 
         accept = resp_headers.get("sec-websocket-accept")
         if accept != expected_ws_accept(key):
@@ -383,9 +405,18 @@ class MobileCLIRPCClient:
         res = await self.call("action.execute", params)
         return res if isinstance(res, dict) else {"result": res}
 
-    async def capture_screenshot(self, session_id: str) -> bytes | None:
+    async def capture_screenshot(
+        self,
+        session_id: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> bytes | None:
         """Capture a PNG screenshot from the mobile device session."""
-        res = await self.call("device.screenshot", {"session_id": session_id})
+        res = await self.call(
+            "device.screenshot",
+            {"session_id": session_id},
+            timeout_seconds=timeout_seconds,
+        )
         if isinstance(res, dict):
             raw_b64 = res.get("png_base64") or res.get("data_base64") or res.get("data")
             if isinstance(raw_b64, str) and raw_b64:
@@ -394,9 +425,18 @@ class MobileCLIRPCClient:
             return base64.b64decode(res)
         return None
 
-    async def get_ui_tree(self, session_id: str) -> Any:
+    async def get_ui_tree(
+        self,
+        session_id: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> Any:
         """Retrieve the current mobile accessibility/view hierarchy tree."""
-        return await self.call("device.ui_tree", {"session_id": session_id})
+        return await self.call(
+            "device.ui_tree",
+            {"session_id": session_id},
+            timeout_seconds=timeout_seconds,
+        )
 
     async def close(self) -> None:
         """Send WebSocket Close frame and tear down socket resources."""

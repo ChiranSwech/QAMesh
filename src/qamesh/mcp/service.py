@@ -966,6 +966,7 @@ class QAMeshMCPService:
         approved_channel: str | None = None
         approved_identity_verified: bool | None = None
         approved_identity_source: str | None = None
+        approved_identity_assurance: str | None = None
         claimed_approver: str | None = None
         if output_path is not None:
             policy.require_author("generate_test_draft(output_path=...)")
@@ -991,6 +992,7 @@ class QAMeshMCPService:
             approved_channel = verification.channel
             approved_identity_verified = verification.identity_verified
             approved_identity_source = verification.identity_source
+            approved_identity_assurance = verification.identity_assurance
             claimed_approver = verification.claimed_approver
 
         return {
@@ -1002,6 +1004,7 @@ class QAMeshMCPService:
             "approved_channel": approved_channel,
             "approved_identity_verified": approved_identity_verified,
             "approved_identity_source": approved_identity_source,
+            "approved_identity_assurance": approved_identity_assurance,
             "claimed_approver": claimed_approver,
             "requires_approval": True,
             "content": rendered,

@@ -107,6 +107,12 @@ class EngineContext:
         """Return True once the parent runner has closed or finalized this run context."""
         return self.finalized_event.is_set()
 
+    @property
+    def has_cancel_hooks(self) -> bool:
+        """Return True if any cancellation cleanup hooks are registered on this context."""
+        with self._hook_lock:
+            return bool(self._cancel_hooks)
+
     def mark_finalized(self) -> None:
         """Mark the context finalized so late workers stop emitting or recording state."""
         self.finalized_event.set()

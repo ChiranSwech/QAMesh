@@ -1,7 +1,7 @@
 import { Activity, AlertTriangle, CheckCircle2, Clock, Layers } from "lucide-react";
 import type { DashboardOverview } from "../api/types";
 import { buildLayerBreakdownOption, buildTrendsChartOption, formatDuration } from "../utils/chartData";
-import { EChartBox } from "./EChartBox";
+import { LazyEChartBox as EChartBox } from "./LazyEChartBox";
 
 interface TrendsViewProps {
   overview: DashboardOverview;

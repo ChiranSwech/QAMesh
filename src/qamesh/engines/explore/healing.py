@@ -409,12 +409,15 @@ def apply_or_update_healing_proposal(
         resolved_actor = verification.approver
         actor_verified = verification.identity_verified
         actor_source = verification.identity_source
+        actor_assurance = verification.identity_assurance
         actor_claimed = verification.claimed_approver
     else:
-        resolved_actor, actor_verified, actor_source, actor_claimed = resolve_approver_provenance(
-            channel=channel,
-            interactive_confirmed=interactive_confirmed,
-            explicit_approver=actor,
+        resolved_actor, actor_verified, actor_source, actor_claimed, actor_assurance = (
+            resolve_approver_provenance(
+                channel=channel,
+                interactive_confirmed=interactive_confirmed,
+                explicit_approver=actor,
+            )
         )
     lock_dir = root_dir.resolve() / ".qamesh" / ".locks"
     locks = SessionLockManager(lock_dir=lock_dir)
@@ -454,6 +457,7 @@ def apply_or_update_healing_proposal(
         approved_channel_out = selected.approved_channel
         approved_verified_out = selected.approved_identity_verified
         approved_source_out = selected.approved_identity_source
+        approved_assurance_out = selected.approved_identity_assurance
         claimed_approver_out = selected.claimed_approver
         approval_digest_out = selected.approval_digest
 
@@ -464,6 +468,7 @@ def apply_or_update_healing_proposal(
             approved_channel_out = f"{channel}:reject"
             approved_verified_out = actor_verified
             approved_source_out = actor_source
+            approved_assurance_out = actor_assurance
             claimed_approver_out = actor_claimed
         elif apply_patch:
             secret = resolve_approval_secret(configured_approval_secret)
@@ -477,6 +482,7 @@ def apply_or_update_healing_proposal(
                 approved_at=selected.approved_at,
                 approved_identity_verified=selected.approved_identity_verified,
                 approved_identity_source=selected.approved_identity_source,
+                approved_identity_assurance=selected.approved_identity_assurance,
                 claimed_approver=selected.claimed_approver,
                 secret=secret,
             )
@@ -530,6 +536,7 @@ def apply_or_update_healing_proposal(
             approved_channel_out = verification.channel
             approved_verified_out = verification.identity_verified
             approved_source_out = verification.identity_source
+            approved_assurance_out = verification.identity_assurance
             claimed_approver_out = verification.claimed_approver
             approval_digest_out = compute_proposal_approval_digest(
                 proposal_id=selected.proposal_id,
@@ -540,6 +547,7 @@ def apply_or_update_healing_proposal(
                 approved_at=approved_at_out,
                 approved_identity_verified=approved_verified_out,
                 approved_identity_source=approved_source_out,
+                approved_identity_assurance=approved_assurance_out,
                 claimed_approver=claimed_approver_out,
                 secret=verification.secret_used,
             )
@@ -552,6 +560,7 @@ def apply_or_update_healing_proposal(
                 "approved_channel": approved_channel_out,
                 "approved_identity_verified": approved_verified_out,
                 "approved_identity_source": approved_source_out,
+                "approved_identity_assurance": approved_assurance_out,
                 "claimed_approver": claimed_approver_out,
                 "approval_digest": approval_digest_out,
                 "applied_target_file": applied_target,
@@ -587,6 +596,7 @@ def apply_or_update_healing_proposal(
         "approved_channel": updated.approved_channel,
         "approved_identity_verified": updated.approved_identity_verified,
         "approved_identity_source": updated.approved_identity_source,
+        "approved_identity_assurance": updated.approved_identity_assurance,
         "claimed_approver": updated.claimed_approver,
         "applied": applied,
         "applied_target_file": updated.applied_target_file,

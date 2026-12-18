@@ -1,8 +1,21 @@
 import { useEffect, useRef } from "react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { BarChart, LineChart, PieChart } from "echarts/charts";
+import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import type { EChartsOption } from "echarts";
 
-interface EChartBoxProps {
+echarts.use([
+  BarChart,
+  LineChart,
+  PieChart,
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  CanvasRenderer,
+]);
+
+export interface EChartBoxProps {
   option: EChartsOption;
   height?: number;
   onItemClick?: (data: Record<string, unknown>) => void;
@@ -37,7 +50,9 @@ export function EChartBox({ option, height = 280, onItemClick }: EChartBoxProps)
     if (!instance) {
       return;
     }
-    instance.setOption(option, { notMerge: true });
+    instance.setOption(option as Parameters<echarts.ECharts["setOption"]>[0], {
+      notMerge: true,
+    });
   }, [option]);
 
   useEffect(() => {
@@ -59,3 +74,5 @@ export function EChartBox({ option, height = 280, onItemClick }: EChartBoxProps)
 
   return <div ref={containerRef} style={{ width: "100%", height }} />;
 }
+
+export default EChartBox;

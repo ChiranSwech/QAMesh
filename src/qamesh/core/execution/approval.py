@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wintypes
 import getpass
 import hashlib
 import hmac
@@ -9,6 +11,7 @@ import json
 import os
 import re
 import socket
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -103,14 +106,24 @@ _DISALLOWED_MANIFEST_YAML_KEYS: frozenset[str] = frozenset(
 )
 
 
+_IDENTITY_ASSURANCE_TYPE = Literal[
+    "caller_claimed",
+    "host_env_asserted",
+    "host_os_process",
+    "host_os_session",
+    "independently_authenticated",
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalVerification:
-    """Verified approval provenance distinguishing trusted vs caller-claimed identity."""
+    """Verified approval provenance distinguishing host assertions from independent auth."""
 
     approver: str
     channel: str
     identity_verified: bool = False
     identity_source: str = "unverified"
+    identity_assurance: str = "caller_claimed"
     claimed_approver: str | None = None
     secret_used: str | None = None
 
@@ -140,7 +153,48 @@ def _validate_explicit_approver(explicit_approver: str | None) -> str | None:
     return candidate
 
 
-def _resolve_trusted_env_approver() -> str | None:
+def _get_kernel_os_username() -> str | None:
+    """Query kernel/Win32 process identity facilities without trusting env vars."""
+    if sys.platform == "win32":
+        try:
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                advapi32 = windll.advapi32
+                advapi32.GetUserNameW.argtypes = [wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+                advapi32.GetUserNameW.restype = wintypes.BOOL
+                size = wintypes.DWORD(257)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if advapi32.GetUserNameW(buf, ctypes.byref(size)):
+                    candidate = buf.value.strip()
+                    if candidate:
+                        return candidate
+        except Exception:
+            pass
+    else:
+        try:
+            import pwd
+
+            getuid_fn = getattr(os, "getuid", None)
+            if callable(getuid_fn):
+                uid = int(getuid_fn())
+                pw_name = str(pwd.getpwuid(uid).pw_name or "").strip()
+                if pw_name:
+                    return pw_name
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_host_env_approver() -> str | None:
+    """Read host-asserted QAMESH_APPROVER environment variable (never independently verified).
+
+    Trust assumptions:
+    - ``QAMESH_APPROVER`` is supplied by the process host environment (for example CI job
+      metadata or an operator's shell session), NOT verified by an external IdP or signature.
+    - Any local user or subprocess that controls process environment variables can set it,
+      so it must always be recorded as host-asserted (``identity_verified=False``,
+      ``identity_source="host_env"``) rather than independently authenticated.
+    """
     env_approver = os.environ.get(APPROVER_ENV_VAR, "").strip()
     if (
         env_approver
@@ -151,26 +205,33 @@ def _resolve_trusted_env_approver() -> str | None:
     return None
 
 
-def _resolve_os_operator_identity() -> str | None:
-    os_user = (os.environ.get("USER") or os.environ.get("USERNAME") or "").strip()
-    if not os_user:
-        try:
-            os_user = (getpass.getuser() or "").strip()
-        except Exception:
-            os_user = ""
-    if not os_user or os_user.lower() in _PLACEHOLDER_APPROVERS:
-        return None
+def _resolve_os_operator_identity_detail() -> tuple[str | None, bool]:
+    """Return ``(operator@host, from_kernel_facility)``, preferring OS kernel APIs."""
     host = socket.gethostname().strip() or "localhost"
-    return f"{os_user}@{host}"
+    kernel_user = _get_kernel_os_username()
+    if kernel_user and kernel_user.lower() not in _PLACEHOLDER_APPROVERS:
+        return f"{kernel_user}@{host}", True
+
+    env_user = (os.environ.get("USER") or os.environ.get("USERNAME") or "").strip()
+    if not env_user:
+        try:
+            env_user = (getpass.getuser() or "").strip()
+        except Exception:
+            env_user = ""
+    if not env_user or env_user.lower() in _PLACEHOLDER_APPROVERS:
+        return None, False
+    return f"{env_user}@{host}", False
 
 
 def resolve_approver_identity(explicit_approver: str | None = None) -> str:
     """Resolve a host-preferred operator identity, validating any explicit claim."""
     claimed = _validate_explicit_approver(explicit_approver)
-    trusted_env = _resolve_trusted_env_approver()
-    if trusted_env is not None:
-        return trusted_env
-    os_id = _resolve_os_operator_identity()
+    host_env = _resolve_host_env_approver()
+    if host_env is not None:
+        return host_env
+    os_id, from_kernel = _resolve_os_operator_identity_detail()
+    if os_id is not None and from_kernel:
+        return f"unverified:{claimed}" if claimed is not None else os_id
     if os_id is not None:
         return f"unverified:{claimed}" if claimed is not None else os_id
     if claimed is not None:
@@ -185,30 +246,51 @@ def resolve_approver_provenance(
     channel: Literal["cli", "mcp", "python"],
     interactive_confirmed: bool = False,
     explicit_approver: str | None = None,
-) -> tuple[str, bool, str, str | None]:
-    """Return (recorded_identity, is_verified, provenance_source, claimed_approver).
+) -> tuple[str, bool, str, str | None, str]:
+    """Return ``(recorded_identity, independently_authenticated, source, claimed, assurance)``.
 
-    Trusted host identity sources (``QAMESH_APPROVER`` or interactive local CLI OS user)
-    are preferred over caller-supplied parameters and never overwritten by claims.
-    Possessing a shared approval token without a trusted host identity binds an
-    explicitly unverified provenance record instead of masquerading as verified.
+    Identity provenance distinguishes:
+    - ``host_env`` (``QAMESH_APPROVER``): host-asserted env var; overrides caller claims
+      but is NEVER independently authenticated (``independently_authenticated=False``).
+    - ``os_kernel_interactive`` / ``os_env_interactive``: interactive CLI operator identity,
+      preferring OS kernel/token facilities (POSIX ``pwd.getpwuid(os.getuid())`` or Win32
+      ``GetUserNameW``) over spoofable ``USER``/``USERNAME`` env vars. Still local host-OS
+      asserted unless an external identity provider is introduced.
+    - ``caller_claimed`` / ``shared_token_process`` / ``host_os_process``: shared-token
+      possession proofs without independent user authentication.
     """
     claimed = _validate_explicit_approver(explicit_approver)
-    trusted_env = _resolve_trusted_env_approver()
-    if trusted_env is not None:
-        recorded_claim = claimed if (claimed is not None and claimed != trusted_env) else None
-        return trusted_env, True, "trusted_env", recorded_claim
+    host_env = _resolve_host_env_approver()
+    if host_env is not None:
+        recorded_claim = claimed if (claimed is not None and claimed != host_env) else None
+        return host_env, False, "host_env", recorded_claim, "host_env_asserted"
 
-    os_id = _resolve_os_operator_identity()
+    os_id, from_kernel = _resolve_os_operator_identity_detail()
     if channel == "cli" and interactive_confirmed and os_id is not None:
         recorded_claim = claimed if (claimed is not None and claimed != os_id) else None
-        return os_id, True, "trusted_os_interactive", recorded_claim
+        if from_kernel:
+            return os_id, False, "os_kernel_interactive", recorded_claim, "host_os_session"
+        return os_id, False, "os_env_interactive", recorded_claim, "host_env_asserted"
 
     if claimed is not None:
-        return f"unverified:{claimed}", False, "caller_claimed", claimed
+        return f"unverified:{claimed}", False, "caller_claimed", claimed, "caller_claimed"
 
     if os_id is not None:
-        return f"unverified-token:{os_id}", False, "shared_token_process", None
+        if from_kernel:
+            return (
+                f"host-os:{os_id}",
+                False,
+                "host_os_process",
+                None,
+                "host_os_process",
+            )
+        return (
+            f"unverified-token:{os_id}",
+            False,
+            "shared_token_env",
+            None,
+            "host_env_asserted",
+        )
 
     raise PermissionDeniedError(
         "Unable to resolve an approver identity: set QAMESH_APPROVER or run with a "
@@ -242,7 +324,7 @@ def verify_trusted_approval(
             )
         if not hmac.compare_digest(provided.encode("utf-8"), expected_secret.encode("utf-8")):
             raise PermissionDeniedError(f"Invalid approval_token for '{action}'.")
-        approver, verified, source, claimed = resolve_approver_provenance(
+        approver, verified, source, claimed, assurance = resolve_approver_provenance(
             channel=channel,
             interactive_confirmed=interactive_confirmed,
             explicit_approver=explicit_approver,
@@ -252,12 +334,13 @@ def verify_trusted_approval(
             channel=f"{channel}:token",
             identity_verified=verified,
             identity_source=source,
+            identity_assurance=assurance,
             claimed_approver=claimed,
             secret_used=expected_secret,
         )
 
     if channel == "cli" and interactive_confirmed:
-        approver, verified, source, claimed = resolve_approver_provenance(
+        approver, verified, source, claimed, assurance = resolve_approver_provenance(
             channel="cli",
             interactive_confirmed=True,
             explicit_approver=explicit_approver,
@@ -267,6 +350,7 @@ def verify_trusted_approval(
             channel="cli:interactive",
             identity_verified=verified,
             identity_source=source,
+            identity_assurance=assurance,
             claimed_approver=claimed,
             secret_used=expected_secret,
         )
@@ -289,6 +373,7 @@ def compute_proposal_approval_digest(
     approved_at: str,
     approved_identity_verified: bool | None = None,
     approved_identity_source: str | None = None,
+    approved_identity_assurance: str | None = None,
     claimed_approver: str | None = None,
     secret: str | None = None,
 ) -> str:
@@ -309,6 +394,8 @@ def compute_proposal_approval_digest(
         payload["approved_identity_verified"] = approved_identity_verified
         payload["approved_identity_source"] = approved_identity_source
         payload["claimed_approver"] = claimed_approver
+    if approved_identity_assurance is not None:
+        payload["approved_identity_assurance"] = approved_identity_assurance
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -332,6 +419,7 @@ def verify_proposal_approval_digest(
     approved_at: str | None,
     approved_identity_verified: bool | None = None,
     approved_identity_source: str | None = None,
+    approved_identity_assurance: str | None = None,
     claimed_approver: str | None = None,
     secret: str | None = None,
 ) -> None:
@@ -361,6 +449,7 @@ def verify_proposal_approval_digest(
             approved_at=approved_at,
             approved_identity_verified=approved_identity_verified,
             approved_identity_source=approved_identity_source,
+            approved_identity_assurance=approved_identity_assurance,
             claimed_approver=claimed_approver,
             secret=secret,
         )
@@ -374,6 +463,7 @@ def verify_proposal_approval_digest(
             approved_at=approved_at,
             approved_identity_verified=approved_identity_verified,
             approved_identity_source=approved_identity_source,
+            approved_identity_assurance=approved_identity_assurance,
             claimed_approver=claimed_approver,
             secret=None,
         )
