@@ -164,6 +164,111 @@ class TopLevelStateAdapterB:
         _ = context
 
 
+class TopLevelStateDeleterB:
+    """Second engine deleting keys added by A, modifying a key, and adding its own key."""
+
+    @property
+    def metadata(self) -> EngineMetadata:
+        return EngineMetadata(
+            name="iso_state_deleter_b",
+            version="1.0.0",
+            layer=LayerType.CORE,
+            description="Deletes and updates shared_state keys from A",
+            capabilities=frozenset({EngineCapability.EXECUTE}),
+        )
+
+    def validate_config(self, config: dict[str, Any]) -> None:
+        _ = config
+
+    def setup(self, context: EngineContext) -> None:
+        _ = context
+
+    def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
+        removed_exec = context.shared_state.pop("a_exec", "__missing__")
+        context.shared_state["a_setup"] = "modified-by-b"
+        context.shared_state["b_added"] = "present-from-b"
+        return EngineResult(
+            engine_name=self.metadata.name,
+            status=RunStatus.PASSED,
+            events=[
+                EventSchemaV1(
+                    run_id=request.run_id,
+                    trace_id=request.trace_id,
+                    span_id=new_span_id(),
+                    engine_name=self.metadata.name,
+                    layer=self.metadata.layer,
+                    suite_name=request.suite_name,
+                    test_case="state_deleter_b_case",
+                    status=EventStatus.PASSED,
+                    environment=request.environment,
+                    metadata={"removed_a_exec": removed_exec},
+                )
+            ],
+            exit_code=0,
+        )
+
+    def teardown(self, context: EngineContext) -> None:
+        context.shared_state.pop("a_teardown", None)
+
+
+class TopLevelStateVerifierC:
+    """Third engine inspecting final shared_state after upstream additions/deletions."""
+
+    @property
+    def metadata(self) -> EngineMetadata:
+        return EngineMetadata(
+            name="iso_state_verifier_c",
+            version="1.0.0",
+            layer=LayerType.CORE,
+            description="Confirms upstream shared_state deletions and additions",
+            capabilities=frozenset({EngineCapability.EXECUTE}),
+        )
+
+    def validate_config(self, config: dict[str, Any]) -> None:
+        _ = config
+
+    def setup(self, context: EngineContext) -> None:
+        _ = context
+
+    def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
+        non_json_keys = context.shared_state.get("_non_serializable_child_state_keys")
+        summary: dict[str, Any] = {
+            "has_a_exec": "a_exec" in context.shared_state,
+            "has_a_teardown": "a_teardown" in context.shared_state,
+            "has_a_setup": "a_setup" in context.shared_state,
+            "has_child_only_lock": "child_only_lock" in context.shared_state,
+            "a_setup": context.shared_state.get("a_setup"),
+            "b_added": context.shared_state.get("b_added"),
+            "child_json_ok": context.shared_state.get("child_json_ok"),
+            "non_serializable_keys": (
+                list(non_json_keys) if isinstance(non_json_keys, list) else []
+            ),
+            "keys": sorted(str(k) for k in context.shared_state),
+        }
+        return EngineResult(
+            engine_name=self.metadata.name,
+            status=RunStatus.PASSED,
+            events=[
+                EventSchemaV1(
+                    run_id=request.run_id,
+                    trace_id=request.trace_id,
+                    span_id=new_span_id(),
+                    engine_name=self.metadata.name,
+                    layer=self.metadata.layer,
+                    suite_name=request.suite_name,
+                    test_case="state_verifier_c_case",
+                    status=EventStatus.PASSED,
+                    environment=request.environment,
+                    metadata=summary,
+                )
+            ],
+            exit_code=0,
+        )
+
+    def teardown(self, context: EngineContext) -> None:
+        _ = context
+
+
 class TopLevelCancelHookAdapter:
     """Cooperative child adapter verifying register_cancel_hook and live on_event in child."""
 
@@ -257,6 +362,54 @@ class TopLevelNonJSONChildHandleAdapter:
     def teardown(self, context: EngineContext) -> None:
         context.shared_state.pop("internal_lock", None)
         context.shared_state["teardown_seen"] = True
+
+
+class TopLevelRetainedNonJSONChildAdapter:
+    """Deletes a parent key and retains non-JSON objects in child shared_state past teardown."""
+
+    @property
+    def metadata(self) -> EngineMetadata:
+        return EngineMetadata(
+            name="iso_retained_child_lock",
+            version="1.0.0",
+            layer=LayerType.CORE,
+            description="Verifies non-serializable child objects are not pickled or stale-merged",
+            capabilities=frozenset({EngineCapability.EXECUTE}),
+        )
+
+    def validate_config(self, config: dict[str, Any]) -> None:
+        _ = config
+
+    def setup(self, context: EngineContext) -> None:
+        context.shared_state.pop("a_exec", None)
+        # Replacing a serializable key with a non-JSON lock must drop the stale parent value.
+        context.shared_state["a_setup"] = threading.Lock()
+        context.shared_state["child_only_lock"] = threading.Lock()
+        context.shared_state["child_json_ok"] = "preserved"
+
+    def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
+        _ = context
+        return EngineResult(
+            engine_name=self.metadata.name,
+            status=RunStatus.PASSED,
+            events=[
+                EventSchemaV1(
+                    run_id=request.run_id,
+                    trace_id=request.trace_id,
+                    span_id=new_span_id(),
+                    engine_name=self.metadata.name,
+                    layer=self.metadata.layer,
+                    suite_name=request.suite_name,
+                    test_case="retained_child_lock_case",
+                    status=EventStatus.PASSED,
+                    environment=request.environment,
+                )
+            ],
+            exit_code=0,
+        )
+
+    def teardown(self, context: EngineContext) -> None:
+        _ = context
 
 
 class TopLevelNoProcessAdapter:
@@ -1382,5 +1535,221 @@ def test_rem021_dashboard_code_splitting_chunks_and_serving(tmp_path: Path) -> N
             server.shutdown()
             server.close()
             srv_thread.join(timeout=3.0)
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# REM-022 — Fail-closed Windows worker ACL enforcement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_rem022_windows_acl_fail_closed_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import qamesh.core.execution.isolated_worker as isolated_worker
+
+    cfg = _cfg(tmp_path, worker_isolation="process")
+    store = SQLiteStore(cfg.storage.sqlite_path)
+    runner = ExecutionRunner(
+        config=cfg,
+        registry=_registry_with(engines=[TopLevelStateAdapterA()]),
+        store=store,
+    )
+
+    real_run = subprocess.run
+    real_popen = subprocess.Popen
+    popen_calls: list[list[str]] = []
+
+    def _temp_names(pattern: str) -> set[str]:
+        return {p.name for p in Path(tempfile.gettempdir()).glob(pattern)}
+
+    def _spy_popen(cmd: list[str], **kwargs: Any) -> Any:
+        popen_calls.append(list(cmd))
+        return real_popen(cmd, **kwargs)
+
+    existing_dir = tmp_path / "payload_acl_dir"
+    existing_dir.mkdir()
+
+    try:
+        monkeypatch.setattr(isolated_worker.sys, "platform", "win32")
+        monkeypatch.setattr(isolated_worker.subprocess, "Popen", _spy_popen)
+
+        # 1. SID resolution failure aborts dir creation, payload write, and worker startup
+        monkeypatch.setattr(isolated_worker, "_get_current_windows_sid", lambda: None)
+        before_sid_dirs = _temp_names("qamesh_rem022_sid_*")
+        with pytest.raises(PermissionError, match="SID"):
+            create_secure_worker_dir(prefix="qamesh_rem022_sid_")
+        assert _temp_names("qamesh_rem022_sid_*") == before_sid_dirs
+
+        with pytest.raises(PermissionError, match="SID"):
+            write_secure_worker_payload(existing_dir, "request.json", {"secret": "tok_sid_999"})
+        assert not (existing_dir / "request.json").exists()
+
+        before_worker_dirs = _temp_names("qamesh_w_*")
+        with pytest.raises(PermissionError, match="SID"):
+            runner.run(engines=["iso_state_a"])
+        assert popen_calls == []
+        assert _temp_names("qamesh_w_*") == before_worker_dirs
+
+        # 2. Non-zero icacls return code aborts dir ACL, file ACL, and worker startup
+        monkeypatch.setattr(
+            isolated_worker,
+            "_get_current_windows_sid",
+            lambda: "S-1-5-21-1000-1001-1002-1001",
+        )
+
+        def _failing_icacls_run(cmd: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "icacls":
+                return subprocess.CompletedProcess(
+                    args=list(cmd),
+                    returncode=1,
+                    stdout="",
+                    stderr="Access is denied. Authorization: Bearer acl_stderr_secret_123",
+                )
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(isolated_worker.subprocess, "run", _failing_icacls_run)
+
+        before_nz_dirs = _temp_names("qamesh_rem022_nz_*")
+        with pytest.raises(PermissionError) as exc_dir:
+            create_secure_worker_dir(prefix="qamesh_rem022_nz_")
+        assert "acl_stderr_secret_123" not in str(exc_dir.value)
+        assert _temp_names("qamesh_rem022_nz_*") == before_nz_dirs
+
+        with pytest.raises(PermissionError) as exc_file:
+            write_secure_worker_payload(existing_dir, "request.json", {"secret": "tok_nz_999"})
+        assert "acl_stderr_secret_123" not in str(exc_file.value)
+        assert not (existing_dir / "request.json").exists()
+
+        with pytest.raises(PermissionError):
+            runner.run(engines=["iso_state_a"])
+        assert popen_calls == []
+        assert _temp_names("qamesh_w_*") == before_worker_dirs
+
+        # Even if directory ACL succeeds, failing file ACL removes dir + file and aborts
+        def _fail_file_only_icacls(cmd: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "icacls":
+                if len(cmd) > 1 and str(cmd[1]).endswith("request.json"):
+                    return subprocess.CompletedProcess(
+                        args=list(cmd),
+                        returncode=5,
+                        stdout="",
+                        stderr="file acl denied",
+                    )
+                return subprocess.CompletedProcess(
+                    args=list(cmd), returncode=0, stdout="ok", stderr=""
+                )
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(isolated_worker.subprocess, "run", _fail_file_only_icacls)
+        with pytest.raises(PermissionError, match="exit code 5"):
+            runner.run(engines=["iso_state_a"])
+        assert popen_calls == []
+        assert _temp_names("qamesh_w_*") == before_worker_dirs
+
+        # 3. Missing icacls (FileNotFoundError) aborts and cleans up temp dir + request file
+        def _missing_icacls_run(cmd: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "icacls":
+                raise FileNotFoundError("icacls executable not found")
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(isolated_worker.subprocess, "run", _missing_icacls_run)
+        before_nf_dirs = _temp_names("qamesh_rem022_nf_*")
+        with pytest.raises(PermissionError) as exc_nf_dir:
+            create_secure_worker_dir(prefix="qamesh_rem022_nf_")
+        assert isinstance(exc_nf_dir.value.__cause__, FileNotFoundError)
+        assert _temp_names("qamesh_rem022_nf_*") == before_nf_dirs
+
+        with pytest.raises(PermissionError) as exc_nf_file:
+            write_secure_worker_payload(existing_dir, "request.json", {"secret": "tok_nf_999"})
+        assert isinstance(exc_nf_file.value.__cause__, FileNotFoundError)
+        assert not (existing_dir / "request.json").exists()
+
+        with pytest.raises(PermissionError) as exc_nf_run:
+            runner.run(engines=["iso_state_a"])
+        assert isinstance(exc_nf_run.value.__cause__, FileNotFoundError)
+        assert popen_calls == []
+        assert _temp_names("qamesh_w_*") == before_worker_dirs
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# REM-023 — Synchronize shared-state deletions in process isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("isolation_mode", ["thread", "process"])
+def test_rem023_shared_state_deletion_sync_parity(
+    tmp_path: Path,
+    isolation_mode: str,
+) -> None:
+    cfg = _cfg(tmp_path, worker_isolation=isolation_mode)
+    reg = _registry_with(
+        engines=[
+            TopLevelStateAdapterA(),
+            TopLevelStateDeleterB(),
+            TopLevelStateVerifierC(),
+        ]
+    )
+    store = SQLiteStore(cfg.storage.sqlite_path)
+    runner = ExecutionRunner(config=cfg, registry=reg, store=store)
+
+    try:
+        run, events = runner.run(
+            engines=["iso_state_a", "iso_state_deleter_b", "iso_state_verifier_c"],
+            timeout_seconds=20.0,
+            engine_options_override={"iso_state_a": {"tag": "delete-me"}},
+        )
+        assert run.status == RunStatus.PASSED
+        by_case = {ev.test_case: ev for ev in events}
+
+        assert by_case["state_deleter_b_case"].metadata["removed_a_exec"] == "delete-me"
+        verifier_meta = by_case["state_verifier_c_case"].metadata
+        assert verifier_meta["has_a_exec"] is False
+        assert verifier_meta["has_a_teardown"] is False
+        assert verifier_meta["a_setup"] == "modified-by-b"
+        assert verifier_meta["b_added"] == "present-from-b"
+        assert "a_exec" not in verifier_meta["keys"]
+        assert "a_teardown" not in verifier_meta["keys"]
+    finally:
+        store.close()
+
+
+@pytest.mark.integration
+def test_rem023_retained_nonserializable_child_handle_and_stale_key_drop(
+    tmp_path: Path,
+) -> None:
+    cfg = _cfg(tmp_path, worker_isolation="process")
+    reg = _registry_with(
+        engines=[
+            TopLevelStateAdapterA(),
+            TopLevelRetainedNonJSONChildAdapter(),
+            TopLevelStateVerifierC(),
+        ]
+    )
+    store = SQLiteStore(cfg.storage.sqlite_path)
+    runner = ExecutionRunner(config=cfg, registry=reg, store=store)
+
+    try:
+        run, events = runner.run(
+            engines=["iso_state_a", "iso_retained_child_lock", "iso_state_verifier_c"],
+            timeout_seconds=20.0,
+            engine_options_override={"iso_state_a": {"tag": "drop-via-pop"}},
+        )
+        assert run.status == RunStatus.PASSED
+        by_case = {ev.test_case: ev for ev in events}
+        verifier_meta = by_case["state_verifier_c_case"].metadata
+
+        # Popped keys and keys overwritten with unserializable handles do not remain stale
+        assert verifier_meta["has_a_exec"] is False
+        assert verifier_meta["has_a_setup"] is False
+        assert verifier_meta["has_child_only_lock"] is False
+        assert verifier_meta["child_json_ok"] == "preserved"
+        assert verifier_meta["non_serializable_keys"] == ["a_setup", "child_only_lock"]
     finally:
         store.close()

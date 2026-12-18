@@ -350,31 +350,49 @@ def _get_current_windows_sid() -> str | None:
 
 
 def _restrict_windows_acl(path: Path, *, is_dir: bool) -> None:
+    """Enforce fail-closed current-user-only Windows ACLs; never fall back to inheritance."""
     sid = _get_current_windows_sid()
-    principal = f"*{sid}" if sid else os.environ.get("USERNAME", "").strip()
-    if not principal:
-        return
-    perm = f"{principal}:(OI)(CI)F" if is_dir else f"{principal}:F"
+    if not sid:
+        raise PermissionError(
+            f"Unable to resolve current Windows user SID to restrict ACL on '{path}'."
+        )
+    perm = f"*{sid}:(OI)(CI)F" if is_dir else f"*{sid}:F"
     creation_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    with suppress(OSError):
-        subprocess.run(
+    try:
+        res = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", perm],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=5.0,
             creationflags=creation_no_window,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PermissionError(
+            f"Failed to execute 'icacls' to restrict Windows ACL on '{path}': {exc}"
+        ) from exc
+    if res.returncode != 0:
+        detail = redact_text((res.stderr or res.stdout or "").strip())
+        suffix = f": {detail}" if detail else ""
+        raise PermissionError(
+            f"'icacls' failed with exit code {res.returncode} while restricting '{path}'{suffix}"
         )
 
 
 def create_secure_worker_dir(*, prefix: str = "qamesh_worker_") -> Path:
     """Create a dedicated temporary worker directory restricted to the current user."""
     worker_dir = Path(tempfile.mkdtemp(prefix=prefix))
-    if sys.platform == "win32":
-        _restrict_windows_acl(worker_dir, is_dir=True)
-    else:
-        os.chmod(worker_dir, stat.S_IRWXU)
+    try:
+        if sys.platform == "win32":
+            _restrict_windows_acl(worker_dir, is_dir=True)
+        else:
+            os.chmod(worker_dir, stat.S_IRWXU)
+    except BaseException:
+        shutil.rmtree(worker_dir, ignore_errors=True)
+        raise
     return worker_dir
 
 
@@ -397,20 +415,29 @@ def write_secure_worker_payload(
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
         )
+        os.close(fd)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(serialized)
-        finally:
             _restrict_windows_acl(target, is_dir=False)
+            with target.open("w", encoding="utf-8") as handle:
+                handle.write(serialized)
+        except BaseException:
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
     else:
         fd = os.open(
             str(target),
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             stat.S_IRUSR | stat.S_IWUSR,
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(serialized)
-        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(serialized)
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        except BaseException:
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
     return target
 
 
@@ -763,12 +790,17 @@ def run_engine_in_isolated_process(
 
     state_payload = ipc_state["state"]
     if state_payload is not None and isinstance(state_payload.get("shared_state"), dict):
-        context.shared_state.update(cast(dict[str, Any], state_payload["shared_state"]))
-        skipped_keys = state_payload.get("skipped_keys")
-        if isinstance(skipped_keys, list) and skipped_keys:
-            context.shared_state["_non_serializable_child_state_keys"] = list(
-                cast(list[str], skipped_keys)
-            )
+        returned_state = cast(dict[str, Any], state_payload["shared_state"])
+        skipped_keys_raw = state_payload.get("skipped_keys")
+        skipped_keys = (
+            [str(k) for k in cast(list[Any], skipped_keys_raw)]
+            if isinstance(skipped_keys_raw, list)
+            else []
+        )
+        context.shared_state.clear()
+        context.shared_state.update(returned_state)
+        if skipped_keys:
+            context.shared_state["_non_serializable_child_state_keys"] = skipped_keys
 
     termination_mode = (
         "hard_process_tree_terminated"
