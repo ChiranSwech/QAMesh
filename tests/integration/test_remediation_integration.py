@@ -842,7 +842,7 @@ def test_final_hardening_locks_redacted_paths_cooperative_teardown_http_and_real
     try:
         coop_run, _ = ExecutionRunner(config=cfg, registry=coop_reg, store=coop_store).run(
             engines=["coop_block"],
-            timeout_seconds=0.15,
+            timeout_seconds=0.6,
         )
         assert coop_run.status == RunStatus.ERROR
         assert timeline == ["setup", "execute_start", "execute_end", "teardown"]

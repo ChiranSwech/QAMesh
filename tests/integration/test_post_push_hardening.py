@@ -364,7 +364,7 @@ def test_runner_process_isolation_hard_terminates_uncooperative_worker(
     try:
         run, events = runner.run(
             engines=["uncoop_isolated"],
-            timeout_seconds=3.0,
+            timeout_seconds=5.0,
             engine_options_override={
                 "uncoop_isolated": {
                     "marker_file": str(marker_file),

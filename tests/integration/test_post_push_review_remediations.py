@@ -745,8 +745,14 @@ def test_rem018_request_file_permissions_cleanup_and_secret_hygiene(
         assert after_temp == before_temp
 
         # KeyboardInterrupt during isolated monitoring also terminates and cleans up temp dir
-        def _interrupt_sleep(_sec: float) -> None:
-            raise KeyboardInterrupt("simulated user ctrl-c")
+        real_sleep = time.sleep
+        sleep_calls = [0]
+
+        def _interrupt_sleep(sec: float) -> None:
+            sleep_calls[0] += 1
+            if sleep_calls[0] == 1:
+                raise KeyboardInterrupt("simulated user ctrl-c")
+            real_sleep(sec)
 
         with (
             patch("qamesh.core.execution.isolated_worker.time.sleep", side_effect=_interrupt_sleep),
@@ -759,6 +765,25 @@ def test_rem018_request_file_permissions_cleanup_and_secret_hygiene(
             )
         after_int_temp = {p.name for p in Path(tempfile.gettempdir()).glob("qamesh_w_*")}
         assert after_int_temp == before_temp
+
+        # Nested KeyboardInterrupt during termination cleanup still deletes temp worker dir
+        def _always_interrupt_sleep(_sec: float) -> None:
+            raise KeyboardInterrupt("nested ctrl-c during teardown")
+
+        with (
+            patch(
+                "qamesh.core.execution.isolated_worker.time.sleep",
+                side_effect=_always_interrupt_sleep,
+            ),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            runner_cancel.run(
+                engines=["iso_cancel_hook"],
+                timeout_seconds=10.0,
+                engine_options_override={"iso_cancel_hook": {"hook_marker": str(hook_marker)}},
+            )
+        after_nested_temp = {p.name for p in Path(tempfile.gettempdir()).glob("qamesh_w_*")}
+        assert after_nested_temp == before_temp
     finally:
         store.close()
 

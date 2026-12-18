@@ -93,11 +93,13 @@ def terminate_process_tree(
                 if proc.poll() is None:
                     proc.kill()
             return
-        deadline = time.monotonic() + grace_seconds
-        while proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.05)
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(target_pgid, signal.SIGKILL)
+        try:
+            deadline = time.monotonic() + grace_seconds
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+        finally:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(target_pgid, signal.SIGKILL)
         return
 
     if not proc_exited:

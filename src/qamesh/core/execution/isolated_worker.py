@@ -746,16 +746,20 @@ def run_engine_in_isolated_process(
                 terminate_process_tree(proc, pgid=posix_pgid)
         raise
     finally:
-        if proc is not None and proc.poll() is None:
-            hard_killed = True
-            terminate_process_tree(proc, pgid=posix_pgid)
-        closed_event.set()
-        context.mark_finalized()
-        if t_out is not None:
-            t_out.join(timeout=1.0)
-        if t_err is not None:
-            t_err.join(timeout=1.0)
-        shutil.rmtree(worker_dir, ignore_errors=True)
+        try:
+            try:
+                if proc is not None and proc.poll() is None:
+                    hard_killed = True
+                    terminate_process_tree(proc, pgid=posix_pgid)
+                if t_out is not None and not interrupted:
+                    t_out.join(timeout=1.0)
+                if t_err is not None and not interrupted:
+                    t_err.join(timeout=1.0)
+            finally:
+                closed_event.set()
+                context.mark_finalized()
+        finally:
+            shutil.rmtree(worker_dir, ignore_errors=True)
 
     state_payload = ipc_state["state"]
     if state_payload is not None and isinstance(state_payload.get("shared_state"), dict):
