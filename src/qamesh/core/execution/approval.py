@@ -174,12 +174,10 @@ def _get_kernel_os_username() -> str | None:
         try:
             import pwd
 
-            getuid_fn = getattr(os, "getuid", None)
-            if callable(getuid_fn):
-                uid = int(getuid_fn())
-                pw_name = str(pwd.getpwuid(uid).pw_name or "").strip()
-                if pw_name:
-                    return pw_name
+            uid = os.getuid()
+            pw_name = str(pwd.getpwuid(uid).pw_name or "").strip()
+            if pw_name:
+                return pw_name
         except Exception:
             pass
     return None
