@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import os
 import subprocess
@@ -176,6 +177,11 @@ def run_engine_in_isolated_process(
     env = dict(os.environ)
     cwd_str = str(Path.cwd().resolve())
     path_entries: list[str] = [cwd_str]
+    adapter_src = inspect.getsourcefile(type(adapter))
+    if adapter_src:
+        adapter_dir = str(Path(adapter_src).resolve().parent)
+        if "site-packages" not in adapter_dir and adapter_dir not in path_entries:
+            path_entries.append(adapter_dir)
     for entry in sys.path:
         if (
             entry
