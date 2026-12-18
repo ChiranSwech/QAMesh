@@ -159,7 +159,7 @@ class MobileCLIRPCClient:
         req_lines.extend(["", ""])
 
         writer.write("\r\n".join(req_lines).encode("latin-1"))
-        await writer.drain()
+        await asyncio.wait_for(writer.drain(), timeout=self.timeout_seconds)
 
         try:
             raw_headers = await asyncio.wait_for(
@@ -175,7 +175,8 @@ class MobileCLIRPCClient:
         header_text = raw_headers.decode("latin-1", errors="replace")
         lines = header_text.split("\r\n")
         status_line = lines[0] if lines else ""
-        if " 101 " not in status_line:
+        status_parts = status_line.strip().split()
+        if len(status_parts) < 2 or status_parts[1] != "101":
             writer.close()
             raise MobileCLITransportError(
                 f"WebSocket server rejected upgrade ({status_line.strip()}) at '{self.ws_url}'"
@@ -203,7 +204,7 @@ class MobileCLIRPCClient:
         frame = build_ws_frame(opcode, payload, masked=True)
         async with self._write_lock:
             self._writer.write(frame)
-            await self._writer.drain()
+            await asyncio.wait_for(self._writer.drain(), timeout=self.timeout_seconds)
 
     async def _read_loop(self) -> None:
         assert self._reader is not None
@@ -316,11 +317,12 @@ class MobileCLIRPCClient:
                 timeout=timeout_seconds or self.timeout_seconds,
             )
         except TimeoutError as exc:
-            self._pending.pop(req_id, None)
             raise MobileCLITransportError(
                 f"mobilecli JSON-RPC call '{method}' timed out after "
                 f"{timeout_seconds or self.timeout_seconds:.1f}s"
             ) from exc
+        finally:
+            self._pending.pop(req_id, None)
 
     async def list_devices(self) -> list[dict[str, Any]]:
         """Query attached devices/simulators from mobilecli."""
@@ -404,8 +406,9 @@ class MobileCLIRPCClient:
         if self._writer is not None:
             with suppress(Exception):
                 frame = build_ws_frame(_OP_CLOSE, b"", masked=True)
-                self._writer.write(frame)
-                await self._writer.drain()
+                async with self._write_lock:
+                    self._writer.write(frame)
+                    await asyncio.wait_for(self._writer.drain(), timeout=1.0)
         if self._reader_task is not None:
             self._reader_task.cancel()
             with suppress(BaseException):

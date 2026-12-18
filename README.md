@@ -494,7 +494,9 @@ uv run qamesh runs flakes --limit 30
 uv run qamesh plan risk --changed src/checkout.py --changed examples/storefront-qa/app.py
 ```
 
-**Exit codes** follow standard CI semantics: `0` = passed (`passed` / `skipped`), `1` = assertion or SLA test failure, `2` = configuration, validation, or engine runtime error.
+**Exit codes** follow standard CI semantics: `0` = passed (`passed` / `warn` / `skipped`), `1` = assertion or SLA test failure, `2` = configuration, validation, or engine runtime error, `130` = interrupted by `SIGINT` (`KeyboardInterrupt`) or `SIGTERM`.
+
+On `SIGINT` or `SIGTERM`, QAMesh triggers cooperative cancellation across active engine contexts, terminates managed subprocess groups cleanly while preserving partial events/logs, marks the run `interrupted` in SQLite, and automatically recovers stale orphaned `running` records on subsequent `runs` / `report` queries.
 
 ---
 
@@ -531,11 +533,14 @@ uv run qamesh report export --single-file --limit 30 --out .qamesh/standalone-re
 # Start the local web server backed directly by SQLite + artifacts API
 uv run qamesh report serve --port 8780
 
+# Optional: restrict remote Host headers and enforce Bearer token authentication
+uv run qamesh report serve --host 0.0.0.0 --port 8780 --allowed-host qa.internal --auth-token "$QAMESH_TOKEN"
+
 # Export a directory bundle (index.html + data/*.json + artifacts/ + standalone report.html)
 uv run qamesh report export --out .qamesh/report-bundle
 ```
 
-> If you develop the optional React UI inside `dashboard/`, build it with `pnpm --dir dashboard install && pnpm --dir dashboard run build`. Core installations without Node.js still produce the full interactive standalone HTML report at both `report.html` and `index.html`.
+> If you develop the optional React UI inside `dashboard/`, build it with `pnpm --dir dashboard install && pnpm --dir dashboard run build`. Core installations without Node.js still produce the full interactive standalone HTML report at both `report.html` and `index.html`. When `--auth-token` is enabled on `report serve`, the dashboard prompts for the Bearer token on `401` responses and surfaces SHA-256 verification status (`verified`, `INTEGRITY MISMATCH`, or `MISSING ON DISK`) consistently across both UIs.
 
 ### 3. Terminal, Markdown, and JSON Reports
 
@@ -583,7 +588,8 @@ Auto-activates specialized panels whenever matching layer evidence is present:
 
 ### 5. Run Comparison (Baseline Diff) & Report Utilities
 - Compare any **Baseline Run A** against **Target Run B** to isolate **New Regressions** (`Pass -> Fail`), **Fixes Verified** (`Fail -> Pass`), added/removed tests, and per-test duration deltas (`> +200 ms` highlighted).
-- Includes **Dark / Light theme switching** (`t`), **Print / Save PDF** (`@media print` executive layout), redacted JSON export, and `?` keyboard shortcuts help.
+- **Standalone & React Dashboard Parity:** Both views render matching KPI strips (including **P95 Latency** and status breakdown donuts), **SLA Gate** verdicts alongside `p90`/`p95`/checks telemetry in Performance, `expected_output` metrics in AI Evals, and matching `Added` / `Removed` / `> +200 ms` duration-delta comparisons.
+- **Explicit Healing Approval (`explore approve`):** Selector repair proposals (`HealingProposal`) follow a locked `pending_approval -> approved -> applied | rejected` state machine (`qamesh explore approve <proposal_file> --approved --target-file ...`), using atomic temp-file writes and quote-safe literal-only selector replacement without mutating historical failure records.
 
 ---
 
@@ -597,8 +603,9 @@ Start the MCP server locally via `stdio` (for Claude Code, Cursor, VS Code, Anti
 # Local stdio transport
 uv run qamesh mcp serve
 
-# Remote / shared HTTP transport
-uv run qamesh mcp serve --transport streamable-http --host 127.0.0.1 --port 8765
+```bash
+# Remote / shared HTTP transport with explicit Host allowlist & Bearer token auth
+uv run qamesh mcp serve --transport streamable-http --host 0.0.0.0 --port 8765 --allowed-host qa.internal --auth-token "$QAMESH_TOKEN"
 ```
 
 Example `.mcp.json` / client entry:
@@ -614,10 +621,10 @@ Example `.mcp.json` / client entry:
 }
 ```
 
-MCP tools expose deterministic execution and triage across all layers—including `run_suite`, `run_test`, `run_mobile_suite` (Mobilewright native RPC or TS bridge), `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`, `explore_device`, `compare_devices`, `inspect_failure`, and `correlate_evidence`—governed by `mcp.permission_profile`:
+MCP tools expose deterministic execution and triage across all layers—including `run_suite`, `run_test`, `run_mobile_suite` (Mobilewright native RPC or TS bridge), `run_api_tests`, `scan_accessibility`, `run_k6_profile`, `run_llm_evals`, `explore_device`, `compare_devices`, `inspect_failure`, and `correlate_evidence`—governed by `mcp.permission_profile`, fail-closed `Host`/`Origin` and Bearer auth checks, `http(s)`/`ws(s)` URL scheme filtering, closed runtime command/env override policies (`ExecutionPolicy`), and workspace/artifacts path confinement:
 - **`read_only`:** Inspection, trends, flakiness, route discovery, and failure clustering only.
-- **`execute`:** Permits deterministic test/suite/mobile/a11y/k6/evals/exploration execution.
-- **`author`:** Enables writing compiled test drafts to disk via `generate_test_draft` when `approved=True` is explicitly passed.
+- **`execute`:** Permits deterministic test/suite/mobile/a11y/k6/evals/exploration execution and non-overwriting Markdown/HTML/JSON report generation (`open_report`).
+- **`author`:** Enables writing compiled test drafts to disk via `generate_test_draft` and overwriting or writing arbitrary non-report files when `approved=True` is explicitly passed.
 
 ### Enterprise Notifiers (`qamesh.notifiers`)
 

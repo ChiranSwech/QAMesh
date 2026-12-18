@@ -63,6 +63,10 @@ export function InspectorPanel({
   const a11yAudits = event && runDetail ? parseA11yPayloads(runDetail, event) : [];
   const evalRecords = event && runDetail ? parseEvalRecords(runDetail, event) : [];
   const exploreData = event && runDetail ? parseExploreData(runDetail, event) : null;
+  const slaViolations =
+    event && Array.isArray(event.metadata.sla_violations)
+      ? (event.metadata.sla_violations as Array<{ metric?: string; message?: string }>)
+      : [];
 
   return (
     <aside className="panel inspector-panel">
@@ -133,6 +137,19 @@ export function InspectorPanel({
             </div>
           )}
 
+          {slaViolations.length > 0 && (
+            <div className="subbox">
+              <div className="subbox-title">Performance SLA Violations ({slaViolations.length})</div>
+              {slaViolations.map((v, idx) => (
+                <div className="error-box" key={`sla-${idx}`}>
+                  <div className="error-head">
+                    {v.metric ?? "SLA"}: {v.message ?? "Threshold exceeded"}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {Object.keys(event.metrics).length > 0 && (
             <div className="subbox">
               <div className="subbox-title">Metrics</div>
@@ -193,6 +210,21 @@ export function InspectorPanel({
                       <span className="badge badge-neutral">{rec.evaluation_mode}</span>
                     )}
                   </div>
+                  {rec.prompt && (
+                    <div className="small muted">
+                      <strong>Prompt:</strong> {rec.prompt}
+                    </div>
+                  )}
+                  {rec.actual_output && (
+                    <div className="small">
+                      <strong>Actual:</strong> {rec.actual_output}
+                    </div>
+                  )}
+                  {rec.expected_output && (
+                    <div className="small emerald">
+                      <strong>Expected:</strong> {rec.expected_output}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -250,9 +282,15 @@ export function InspectorPanel({
                           {excerpt?.integrity_verified === false && (
                             <span className="rose strong"> · INTEGRITY MISMATCH</span>
                           )}
+                          {excerpt?.integrity_verified === true && (
+                            <span className="emerald strong"> · VERIFIED</span>
+                          )}
                         </div>
                       )}
-                      {isImage && (
+                      {excerpt?.exists === false && (
+                        <div className="rose small strong">Artifact file missing on disk</div>
+                      )}
+                      {isImage && excerpt?.exists !== false && (
                         <button
                           type="button"
                           className="shot-preview shot-preview-btn"

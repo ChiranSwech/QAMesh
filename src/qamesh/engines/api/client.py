@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from qamesh.core.config.loader import REDACTED_VALUE, is_sensitive_key, redact_secrets, redact_text
 from qamesh.core.events.trace import (
     TRACEPARENT_HEADER,
     TRACESTATE_HEADER,
+    extract_origin,
     extract_traceparent,
     format_traceparent,
     format_tracestate,
+    merge_tracestate,
+    should_propagate_trace,
 )
 
 if TYPE_CHECKING:
@@ -73,12 +76,13 @@ def summarize_httpx_exchange(
 
     body_preview: Any = None
     content_type = response.headers.get("content-type", "")
-    if "application/json" in content_type.lower():
+    lower_ct = content_type.lower()
+    if "application/json" in lower_ct or "+json" in lower_ct:
         try:
             body_preview = redact_secrets(response.json())
         except Exception:
             body_preview = redact_text(response.text[:body_preview_limit])
-    elif content_type.startswith("text/"):
+    elif lower_ct.startswith("text/") or "xml" in lower_ct:
         body_preview = redact_text(response.text[:body_preview_limit])
 
     return {
@@ -104,18 +108,42 @@ def create_traced_client(
     timeout: float = 30.0,
     verify: bool = True,
     follow_redirects: bool = False,
+    trace_propagate_origins: Sequence[str] | None = None,
+    trace_propagate_all: bool | None = None,
 ) -> httpx.Client:
     """Create a synchronous httpx.Client preconfigured with W3C traceparent injection."""
     import httpx
 
     merged_headers = dict(headers or {})
     trace_headers = build_httpx_trace_headers(trace_id, span_id, run_id=run_id)
+    allowed_origins: set[str] = {
+        origin
+        for item in [base_url, *(trace_propagate_origins or ())]
+        if (origin := extract_origin(item)) is not None
+    }
+    effective_all = (
+        trace_propagate_all
+        if trace_propagate_all is not None
+        else (not bool(trace_propagate_origins) and base_url is None)
+    )
 
     def _inject_trace(request: httpx.Request) -> None:
+        if (allowed_origins or trace_propagate_all is False) and not should_propagate_trace(
+            str(request.url), allowed_origins, effective_all
+        ):
+            return
         if TRACEPARENT_HEADER not in request.headers:
             request.headers[TRACEPARENT_HEADER] = trace_headers[TRACEPARENT_HEADER]
-        if TRACESTATE_HEADER in trace_headers and TRACESTATE_HEADER not in request.headers:
-            request.headers[TRACESTATE_HEADER] = trace_headers[TRACESTATE_HEADER]
+        if TRACESTATE_HEADER in trace_headers:
+            existing_ts = request.headers.get(TRACESTATE_HEADER)
+            if existing_ts:
+                request.headers[TRACESTATE_HEADER] = merge_tracestate(
+                    existing_ts,
+                    trace_headers[TRACESTATE_HEADER],
+                    overwrite_vendor=False,
+                )
+            else:
+                request.headers[TRACESTATE_HEADER] = trace_headers[TRACESTATE_HEADER]
 
     client_kwargs: dict[str, Any] = {
         "headers": merged_headers,
@@ -139,18 +167,42 @@ def create_traced_async_client(
     timeout: float = 30.0,
     verify: bool = True,
     follow_redirects: bool = False,
+    trace_propagate_origins: Sequence[str] | None = None,
+    trace_propagate_all: bool | None = None,
 ) -> httpx.AsyncClient:
     """Create an async httpx.AsyncClient preconfigured with W3C traceparent injection."""
     import httpx
 
     merged_headers = dict(headers or {})
     trace_headers = build_httpx_trace_headers(trace_id, span_id, run_id=run_id)
+    allowed_origins: set[str] = {
+        origin
+        for item in [base_url, *(trace_propagate_origins or ())]
+        if (origin := extract_origin(item)) is not None
+    }
+    effective_all = (
+        trace_propagate_all
+        if trace_propagate_all is not None
+        else (not bool(trace_propagate_origins) and base_url is None)
+    )
 
     async def _inject_trace(request: httpx.Request) -> None:
+        if (allowed_origins or trace_propagate_all is False) and not should_propagate_trace(
+            str(request.url), allowed_origins, effective_all
+        ):
+            return
         if TRACEPARENT_HEADER not in request.headers:
             request.headers[TRACEPARENT_HEADER] = trace_headers[TRACEPARENT_HEADER]
-        if TRACESTATE_HEADER in trace_headers and TRACESTATE_HEADER not in request.headers:
-            request.headers[TRACESTATE_HEADER] = trace_headers[TRACESTATE_HEADER]
+        if TRACESTATE_HEADER in trace_headers:
+            existing_ts = request.headers.get(TRACESTATE_HEADER)
+            if existing_ts:
+                request.headers[TRACESTATE_HEADER] = merge_tracestate(
+                    existing_ts,
+                    trace_headers[TRACESTATE_HEADER],
+                    overwrite_vendor=False,
+                )
+            else:
+                request.headers[TRACESTATE_HEADER] = trace_headers[TRACESTATE_HEADER]
 
     client_kwargs: dict[str, Any] = {
         "headers": merged_headers,

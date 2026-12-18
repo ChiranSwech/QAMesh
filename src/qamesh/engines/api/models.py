@@ -42,6 +42,8 @@ class ApiEngineOptions(BaseModel):
     follow_redirects: bool = False
     default_headers: dict[str, str] = Field(default_factory=dict)
     propagate_traceparent: bool = True
+    trace_propagate_origins: list[str] = Field(default_factory=list)
+    trace_propagate_all: bool = False
     capture_network_evidence: bool = True
     requests: list[ApiRequestSpec] = Field(default_factory=list)
     pytest_paths: list[str] = Field(default_factory=list)

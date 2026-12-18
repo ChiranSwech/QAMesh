@@ -67,12 +67,20 @@ def normalize_deepeval_payload(
                 continue
             m_name = str(m.get("name") or "metric")
             raw_score = m.get("score")
-            m_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
+            m_score = (
+                float(raw_score)
+                if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+                else 0.0
+            )
             raw_thresh = m.get("threshold")
             m_thresh = (
-                float(raw_thresh) if isinstance(raw_thresh, (int, float)) else default_threshold
+                float(raw_thresh)
+                if isinstance(raw_thresh, (int, float)) and not isinstance(raw_thresh, bool)
+                else default_threshold
             )
-            m_passed = bool(m["success"]) if m.get("success") is not None else m_score >= m_thresh
+            m_passed = (
+                bool(m["success"]) if isinstance(m.get("success"), bool) else (m_score >= m_thresh)
+            )
             scores.append(
                 EvalMetricScore(
                     metric_name=m_name,
@@ -100,11 +108,18 @@ def normalize_deepeval_payload(
                 latency_ms=(
                     float(raw["runDuration"]) * 1000.0
                     if isinstance(raw.get("runDuration"), (int, float))
+                    and not isinstance(raw.get("runDuration"), bool)
                     else None
                 ),
-                prompt=str(raw["input"]) if raw.get("input") else None,
-                actual_output=str(raw["actualOutput"]) if raw.get("actualOutput") else None,
-                expected_output=str(raw["expectedOutput"]) if raw.get("expectedOutput") else None,
+                prompt=str(raw["input"]) if raw.get("input") not in (None, "") else None,
+                actual_output=(
+                    str(raw["actualOutput"]) if raw.get("actualOutput") not in (None, "") else None
+                ),
+                expected_output=(
+                    str(raw["expectedOutput"])
+                    if raw.get("expectedOutput") not in (None, "")
+                    else None
+                ),
                 metadata={"retrieval_context": raw.get("retrievalContext")},
             )
         )
@@ -179,19 +194,22 @@ def normalize_ragas_payload(
 
 
 def normalize_promptfoo_payload(
-    payload: dict[str, Any],
+    payload: dict[str, Any] | list[Any],
     *,
     default_threshold: float = 0.7,
     evaluation_mode: Literal["report_import", "promptfoo_cli"] = "report_import",
 ) -> list[EvalResultRecord]:
     """Normalize Promptfoo JSON report (`--output report.json`) into EvalResultRecord items."""
-    outer = payload.get("results")
-    if isinstance(outer, dict) and isinstance(outer.get("results"), list):
-        items = list(outer["results"])
-    elif isinstance(outer, list):
-        items = list(outer)
+    if isinstance(payload, list):
+        items = list(payload)
     else:
-        items = []
+        outer = payload.get("results")
+        if isinstance(outer, dict) and isinstance(outer.get("results"), list):
+            items = list(outer["results"])
+        elif isinstance(outer, list):
+            items = list(outer)
+        else:
+            items = []
 
     records: list[EvalResultRecord] = []
     for idx, raw in enumerate(items, start=1):
@@ -211,8 +229,16 @@ def normalize_promptfoo_payload(
                 assertion.get("type") or assertion.get("metric") or f"assertion_{c_idx}"
             )
             raw_c_score = comp.get("score")
-            c_score = float(raw_c_score) if isinstance(raw_c_score, (int, float)) else 0.0
-            c_pass = bool(comp.get("pass")) if comp.get("pass") is not None else True
+            c_score = (
+                float(raw_c_score)
+                if isinstance(raw_c_score, (int, float)) and not isinstance(raw_c_score, bool)
+                else 0.0
+            )
+            c_pass = (
+                bool(comp["pass"])
+                if isinstance(comp.get("pass"), bool)
+                else (c_score >= default_threshold)
+            )
             scores.append(
                 EvalMetricScore(
                     metric_name=metric_name,
@@ -226,21 +252,35 @@ def normalize_promptfoo_payload(
         overall_raw = (
             grading.get("score") if grading.get("score") is not None else raw.get("score", 0.0)
         )
-        overall = round(float(overall_raw or 0.0), 4)
+        overall = (
+            round(float(overall_raw), 4)
+            if isinstance(overall_raw, (int, float)) and not isinstance(overall_raw, bool)
+            else 0.0
+        )
+        explicit_pass: bool | None = None
+        if isinstance(grading.get("pass"), bool):
+            explicit_pass = grading["pass"]
+        elif isinstance(raw.get("success"), bool):
+            explicit_pass = raw["success"]
+
         if not scores:
             scores.append(
                 EvalMetricScore(
                     metric_name="promptfoo_overall",
                     score=overall,
                     threshold=default_threshold,
-                    passed=bool(raw.get("success", overall >= default_threshold)),
+                    passed=(
+                        explicit_pass
+                        if explicit_pass is not None
+                        else (overall >= default_threshold)
+                    ),
                     reason=str(grading["reason"]) if grading.get("reason") else None,
                 )
             )
-        passed = bool(
-            grading.get("pass")
-            if grading.get("pass") is not None
-            else raw.get("success", overall >= default_threshold)
+        passed = (
+            explicit_pass
+            if explicit_pass is not None
+            else (all(s.passed for s in scores) and overall >= default_threshold)
         )
 
         raw_test_case = raw.get("testCase")
@@ -286,7 +326,7 @@ def evaluate_deterministic_cases(
     """Evaluate offline EvalCaseSpec assertions deterministically without LLM API calls."""
     records: list[EvalResultRecord] = []
     for case in cases:
-        thresh = case.min_score or default_threshold
+        thresh = case.min_score if case.min_score is not None else default_threshold
         scores: list[EvalMetricScore] = []
 
         for m_name, m_val in case.metrics.items():

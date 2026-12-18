@@ -3,18 +3,69 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
+import re
 import urllib.parse
 from collections.abc import Sequence
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 SERVER_TOKEN_ENV_VAR = "QAMESH_SERVER_TOKEN"
+_HOST_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f@/\\]")
+
+
+def _extract_host_and_port(host_header: str) -> tuple[str, int | None] | None:
+    trimmed = host_header.strip().lower()
+    if not trimmed or _HOST_CONTROL_RE.search(trimmed):
+        return None
+
+    if trimmed.startswith("["):
+        match = re.fullmatch(r"\[([^\]]+)\](?::([0-9]{1,5}))?", trimmed)
+        if not match:
+            return None
+        raw_ip, raw_port = match.group(1), match.group(2)
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return None
+        hostname = str(ip_obj)
+    else:
+        if "]" in trimmed or trimmed.count(":") > 1:
+            return None
+        hostname, sep, raw_port_part = trimmed.partition(":")
+        raw_port = raw_port_part if sep else None
+        hostname = hostname.rstrip(".")
+        if not hostname:
+            return None
+        if raw_port is not None and not raw_port.isdigit():
+            return None
+
+    port: int | None = None
+    if raw_port is not None:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            return None
+        if port < 1 or port > 65535:
+            return None
+
+    return hostname, port
 
 
 def is_loopback_host(host: str) -> bool:
     """Return True if *host* refers to a local loopback interface."""
-    normalized = host.strip().lower().strip("[]")
-    return normalized in _LOOPBACK_HOSTS
+    normalized = host.strip().lower().strip("[]").rstrip(".")
+    if normalized in _LOOPBACK_HOSTS:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if ip_obj.is_loopback:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped.is_loopback
+    return False
 
 
 def resolve_server_auth_token(explicit_token: str | None = None) -> str | None:
@@ -60,16 +111,6 @@ def verify_bearer_authorization(
     return hmac.compare_digest(provided.encode("utf-8"), expected_token.encode("utf-8"))
 
 
-def _strip_host_port(host_header: str) -> str:
-    trimmed = host_header.strip().lower()
-    if trimmed.startswith("["):
-        end_bracket = trimmed.find("]")
-        if end_bracket != -1:
-            return trimmed[1:end_bracket]
-    hostname, _, _port = trimmed.partition(":")
-    return hostname
-
-
 def is_allowed_host(
     host_header: str | None,
     *,
@@ -79,26 +120,48 @@ def is_allowed_host(
     """Validate incoming HTTP Host header against bound host, loopback, or allowlist."""
     if not host_header or not host_header.strip():
         return False
-    raw = host_header.strip().lower()
-    hostname = _strip_host_port(raw)
+    parsed = _extract_host_and_port(host_header)
+    if parsed is None:
+        return False
+    hostname, port = parsed
+    canonical_netloc = (
+        f"[{hostname}]:{port}"
+        if ":" in hostname and port is not None
+        else f"[{hostname}]"
+        if ":" in hostname
+        else f"{hostname}:{port}"
+        if port is not None
+        else hostname
+    )
 
-    allowed_lower = {item.strip().lower() for item in extra_allowed_hosts if item.strip()}
-    for pattern in allowed_lower:
+    allowed_patterns = [item.strip().lower() for item in extra_allowed_hosts if item.strip()]
+    for pattern in allowed_patterns:
         if pattern.endswith(":*"):
-            base = pattern[:-2].strip("[]")
-            if hostname == base or raw.startswith(pattern[:-1]):
+            base_host = pattern[:-2].strip("[]").rstrip(".")
+            if hostname == base_host:
                 return True
-        elif raw == pattern or hostname == pattern.strip("[]"):
-            return True
+        else:
+            pat_parsed = _extract_host_and_port(pattern)
+            if pat_parsed is None:
+                continue
+            pat_host, pat_port = pat_parsed
+            if pat_port is not None:
+                if hostname == pat_host and port == pat_port:
+                    return True
+            elif hostname == pat_host:
+                return True
 
     if is_loopback_host(bound_host):
-        return hostname in _LOOPBACK_HOSTS
+        return is_loopback_host(hostname)
 
-    # Non-loopback wildcard bind (0.0.0.0 / ::) accepts concrete IP/hostname unless pinned.
-    norm_bound = bound_host.strip().lower().strip("[]")
+    norm_bound = bound_host.strip().lower().strip("[]").rstrip(".")
     if norm_bound in {"0.0.0.0", "::"}:
-        return bool(hostname)
-    return hostname == norm_bound or hostname in _LOOPBACK_HOSTS
+        # When wildcard bind specifies an allowlist, reject hosts outside it.
+        if allowed_patterns:
+            return False
+        return bool(canonical_netloc)
+
+    return hostname == norm_bound
 
 
 def is_allowed_origin(
@@ -113,30 +176,65 @@ def is_allowed_origin(
         return True
 
     cleaned = origin_header.strip().lower().rstrip("/")
-    parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
         return False
+    parsed = urllib.parse.urlparse(cleaned)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+
+    orig_host_parsed = _extract_host_and_port(parsed.netloc)
+    if orig_host_parsed is None:
+        return False
+    orig_host, orig_port = orig_host_parsed
 
     for pattern in extra_allowed_origins:
         norm = pattern.strip().lower().rstrip("/")
         if not norm:
             continue
         if norm.endswith(":*"):
-            if cleaned.startswith(norm[:-1]):
+            pat_parsed = urllib.parse.urlparse(norm[:-2])
+            pat_host_parsed = (
+                _extract_host_and_port(pat_parsed.netloc) if pat_parsed.netloc else None
+            )
+            if (
+                pat_host_parsed is not None
+                and parsed.scheme == pat_parsed.scheme
+                and orig_host == pat_host_parsed[0]
+            ):
                 return True
-        elif cleaned == norm:
-            return True
+        else:
+            pat_parsed = urllib.parse.urlparse(norm)
+            pat_host_parsed = (
+                _extract_host_and_port(pat_parsed.netloc) if pat_parsed.netloc else None
+            )
+            if (
+                pat_host_parsed is not None
+                and parsed.scheme == pat_parsed.scheme
+                and orig_host_parsed == pat_host_parsed
+            ):
+                return True
 
-    # Allow exact same-origin match against incoming Host header.
+    # Allow exact same-origin (host + port) match against validated incoming Host header.
     if host_header:
-        host_netloc = host_header.strip().lower()
-        if parsed.netloc == host_netloc:
-            return True
-
-    # When bound to loopback, allow loopback browser origins explicitly on local ports.
-    if is_loopback_host(bound_host):
-        origin_host = (parsed.hostname or "").lower().strip("[]")
-        if origin_host in _LOOPBACK_HOSTS:
-            return True
+        host_parsed = _extract_host_and_port(host_header)
+        if host_parsed is not None:
+            host_name, host_port = host_parsed
+            if orig_host == host_name and orig_port == host_port:
+                return True
+            if (
+                is_loopback_host(bound_host)
+                and is_loopback_host(orig_host)
+                and is_loopback_host(host_name)
+                and orig_port == host_port
+            ):
+                return True
 
     return False

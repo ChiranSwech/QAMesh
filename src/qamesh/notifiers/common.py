@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from qamesh.core.config import redact_secrets
+from qamesh.core.config import redact_secrets, redact_text
 from qamesh.core.contracts.notifier import NotificationPayload
 from qamesh.core.events.schema_v1 import EventSchemaV1, EventStatus, RunRecord, RunStatus
 
@@ -59,12 +59,15 @@ def request_json(
                 return status, raw_text
     except urllib.error.HTTPError as exc:
         raw_err = exc.read().decode("utf-8", errors="replace")[:500]
+        safe_url = redact_text(url)
         raise NotifierDeliveryError(
-            f"HTTP {exc.code} during {method.upper()} {url}: {redact_secrets(raw_err)}"
+            f"HTTP {exc.code} during {method.upper()} {safe_url}: {redact_secrets(raw_err)}"
         ) from exc
     except urllib.error.URLError as exc:
+        safe_url = redact_text(url)
+        safe_reason = redact_text(str(exc.reason))
         raise NotifierDeliveryError(
-            f"Transport error during {method.upper()} {url}: {exc.reason}"
+            f"Transport error during {method.upper()} {safe_url}: {safe_reason}"
         ) from exc
 
 

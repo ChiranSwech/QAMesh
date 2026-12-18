@@ -245,10 +245,10 @@ def doctor(
     }
 
     healthy = True
+    store: SQLiteStore | None = None
     try:
         cfg, registry, store = _load_runtime(config)
         store.initialize()
-        store.close()
         checks["config_valid"] = True
         checks["storage_ready"] = True
         checks["sqlite_path"] = str(cfg.storage.sqlite_path)
@@ -266,7 +266,10 @@ def doctor(
         ]
     except (ConfigError, PluginRegistryError, StorageError) as exc:
         healthy = False
-        checks["error"] = str(exc)
+        checks["error"] = redact_text(str(exc))
+    finally:
+        if store is not None:
+            store.close()
 
     checks["status"] = "ok" if healthy else "error"
 
@@ -602,7 +605,7 @@ def recover_runs_cmd(
         store.initialize()
         recovered = store.recover_stale_runs(max_age_seconds=max_age_seconds)
     except (ConfigError, StorageError) as exc:
-        typer.echo(f"Failed to recover stale runs: {exc}", err=True)
+        typer.echo(f"Failed to recover stale runs: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
@@ -641,13 +644,14 @@ def show_run_cmd(
         cfg = load_config(config_path=config)
         store = SQLiteStore(cfg.storage.sqlite_path)
         store.initialize()
+        store.recover_stale_runs()
         run_record = store.get_run(run_id)
         if run_record is None:
             typer.echo(f"Run '{run_id}' not found.", err=True)
             raise typer.Exit(code=2)
         events = store.list_events(run_id)
     except (ConfigError, StorageError) as exc:
-        typer.echo(f"Failed to load run '{run_id}': {exc}", err=True)
+        typer.echo(f"Failed to load run '{run_id}': {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
@@ -727,6 +731,7 @@ def report_run_cmd(
         cfg = load_config(config_path=config)
         store = SQLiteStore(cfg.storage.sqlite_path)
         store.initialize()
+        store.recover_stale_runs()
         run_record = store.get_run(run_id)
         if run_record is None:
             typer.echo(f"Run '{run_id}' not found.", err=True)
@@ -779,13 +784,14 @@ def trace_runs_cmd(
         cfg = load_config(config_path=config)
         store = SQLiteStore(cfg.storage.sqlite_path)
         store.initialize()
+        store.recover_stale_runs()
         runs = store.list_runs_by_trace(trace_id)
         events = store.list_events_by_trace(trace_id)
         if not runs and not events:
             typer.echo(f"No runs or events found for trace '{trace_id}'.", err=True)
             raise typer.Exit(code=2)
     except (ConfigError, StorageError, ValueError) as exc:
-        typer.echo(f"Failed to trace '{trace_id}': {exc}", err=True)
+        typer.echo(f"Failed to trace '{trace_id}': {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
@@ -821,9 +827,11 @@ def runs_flakes_cmd(
     store: SQLiteStore | None = None
     try:
         _, _, store = _load_runtime(config)
+        store.initialize()
+        store.recover_stale_runs()
         report = analyze_flakiness(store, limit=limit, engine=engine)
     except (ConfigError, StorageError) as exc:
-        typer.echo(f"Failed to analyze flakiness: {exc}", err=True)
+        typer.echo(f"Failed to analyze flakiness: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
         if store is not None:
@@ -872,6 +880,8 @@ def plan_risk_cmd(
     store: SQLiteStore | None = None
     try:
         cfg, registry, store = _load_runtime(config)
+        store.initialize()
+        store.recover_stale_runs()
         root_dir = config.resolve().parent if config is not None else Path.cwd()
         plan = select_risk_based_tests(
             config=cfg,
@@ -1006,6 +1016,13 @@ def mcp_serve_cmd(
             help="Additional allowed HTTP Origin header (repeatable).",
         ),
     ] = None,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-host",
+            help="Additional allowed HTTP Host header (repeatable).",
+        ),
+    ] = None,
     debug: Annotated[
         bool,
         typer.Option("--debug", help="Enable verbose MCP server logging on stderr."),
@@ -1046,6 +1063,7 @@ def mcp_serve_cmd(
                 auth_token=auth_token,
                 allow_insecure_remote=allow_insecure_remote,
                 allowed_origins=tuple(allowed_origin or ()),
+                allowed_hosts=tuple(allowed_host or ()),
                 debug=debug,
             )
         else:
@@ -1057,7 +1075,7 @@ def mcp_serve_cmd(
                 debug=debug,
             )
     except (ConfigError, RuntimeError, ValueError) as exc:
-        typer.echo(f"Failed to start QAMesh MCP server: {exc}", err=True)
+        typer.echo(f"Failed to start QAMesh MCP server: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
 
@@ -1101,6 +1119,13 @@ def report_serve_cmd(
             help="Additional allowed HTTP Origin header (repeatable).",
         ),
     ] = None,
+    allowed_host: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-host",
+            help="Additional allowed HTTP Host header (repeatable).",
+        ),
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
@@ -1123,6 +1148,7 @@ def report_serve_cmd(
             auth_token=auth_token,
             allow_insecure_remote=allow_insecure_remote,
             allowed_origins=tuple(allowed_origin or ()),
+            allowed_hosts=tuple(allowed_host or ()),
         )
         typer.echo(f"QAMesh Dashboard serving at {server.url}")
         if server.assets_dir is not None:
@@ -1182,6 +1208,8 @@ def report_export_cmd(
     store: SQLiteStore | None = None
     try:
         cfg, registry, store = _load_runtime(config)
+        store.initialize()
+        store.recover_stale_runs()
         root_dir = config.resolve().parent if config is not None else Path.cwd()
         if single_file:
             target_file = (
@@ -1268,7 +1296,7 @@ def explore_approve_command(
     approved: Annotated[
         bool,
         typer.Option("--approved/--no-approved", help="Confirm approval or patch application."),
-    ] = True,
+    ] = False,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Confirm approval non-interactively."),
@@ -1276,6 +1304,10 @@ def explore_approve_command(
     root: Annotated[
         Path | None,
         typer.Option("--root", help="Workspace root directory bounding target_file edits."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
     ] = None,
     json_output: Annotated[
         bool,
@@ -1286,12 +1318,38 @@ def explore_approve_command(
     from qamesh.engines.explore import apply_or_update_healing_proposal
 
     workspace_root = (root or Path.cwd()).resolve()
+    allowed_roots: list[Path] = [workspace_root]
+    try:
+        cfg_file = config.resolve() if config is not None else find_config_file(cwd=workspace_root)
+        cfg = load_config(config_path=cfg_file, cwd=workspace_root)
+        art_dir = (
+            cfg.execution.artifacts_dir
+            if cfg.execution.artifacts_dir.is_absolute()
+            else (workspace_root / cfg.execution.artifacts_dir)
+        )
+        allowed_roots.append(art_dir.resolve())
+    except ConfigError:
+        allowed_roots.append((workspace_root / ".qamesh" / "artifacts").resolve())
+
+    resolved_proposal = (
+        proposal_file if proposal_file.is_absolute() else (workspace_root / proposal_file)
+    ).resolve()
+    if not any(
+        resolved_proposal == base or base in resolved_proposal.parents for base in allowed_roots
+    ):
+        typer.echo(
+            f"Healing proposal action failed: proposal_file outside allowed workspace/artifacts: "
+            f"{redact_text(str(proposal_file))}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     decision: Literal["approved", "rejected"] = "rejected" if reject else "approved"
     effective_approved = approved or yes
 
     try:
         result = apply_or_update_healing_proposal(
-            proposal_file=proposal_file.resolve(),
+            proposal_file=resolved_proposal,
             root_dir=workspace_root,
             decision=decision,
             proposal_id=proposal_id,
@@ -1301,7 +1359,7 @@ def explore_approve_command(
             actor="cli_human",
         )
     except (ValueError, json.JSONDecodeError) as exc:
-        typer.echo(f"Healing proposal action failed: {exc}", err=True)
+        typer.echo(f"Healing proposal action failed: {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
 
     if json_output:

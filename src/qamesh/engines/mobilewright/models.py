@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class MobileDeviceProfile(BaseModel):
@@ -159,3 +159,11 @@ class MobilewrightEngineOptions(BaseModel):
     mobilewright_config: str | None = None
     ts_command: list[str] | None = None
     ts_args: list[str] = Field(default_factory=list)
+
+    @field_validator("ws_headers")
+    @classmethod
+    def _reject_header_crlf(cls, value: dict[str, str]) -> dict[str, str]:
+        for k, v in value.items():
+            if any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
+                raise ValueError("ws_headers keys and values must not contain CR/LF/NUL characters")
+        return value

@@ -106,6 +106,7 @@ def normalize_playwright_json_report(
     root_span: str | None = None,
     engine_name: str = "playwright",
     base_dir: Path | None = None,
+    artifacts_dir: Path | None = None,
 ) -> list[EventSchemaV1]:
     """Convert Playwright's official JSON reporter structure into EventSchemaV1 events."""
     resolved_root_span = root_span or new_span_id()
@@ -152,16 +153,28 @@ def normalize_playwright_json_report(
                 else:
                     test_case = " :: ".join(case_parts)
 
+                allowed_att_roots = tuple(
+                    p.resolve() for p in (base_dir, artifacts_dir) if p is not None
+                )
                 evidence_refs: list[EvidenceRef] = []
                 for att in latest.get("attachments") or []:
                     att_path_raw = att.get("path")
                     if not att_path_raw:
                         continue
-                    att_path = Path(str(att_path_raw))
-                    if not att_path.is_absolute() and base_dir is not None:
-                        candidate = base_dir / att_path
-                        if candidate.exists():
-                            att_path = candidate
+                    raw_att = Path(str(att_path_raw))
+                    candidate_att = (
+                        raw_att
+                        if (raw_att.is_absolute() or base_dir is None)
+                        else (base_dir / raw_att)
+                    )
+                    try:
+                        att_path = candidate_att.resolve()
+                    except OSError:
+                        continue
+                    if allowed_att_roots and not any(
+                        att_path == b or b in att_path.parents for b in allowed_att_roots
+                    ):
+                        continue
                     att_name = str(att.get("name") or att_path.name)
                     att_ct = str(att.get("contentType") or "application/octet-stream")
                     sha256 = compute_file_sha256(att_path) if att_path.is_file() else None
@@ -321,12 +334,16 @@ def run_playwright_ts_bridge(
         }
     )
 
+    rem_timeout = context.remaining_timeout(request.timeout_seconds)
+    effective_timeout = (
+        max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
+    )
     try:
         completed = run_managed_subprocess(
             cmd,
             cwd=project_dir,
             env=env,
-            timeout_seconds=request.timeout_seconds,
+            timeout_seconds=effective_timeout,
             context=context,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -360,7 +377,10 @@ def run_playwright_ts_bridge(
                     description="Playwright TS bridge execution error log",
                 )
             ],
-            error=ExecutionError(error_type=type(exc).__name__, message=str(exc)),
+            error=ExecutionError(
+                error_type=type(exc).__name__,
+                message=redact_text(str(exc)) or f"{type(exc).__name__}",
+            ),
             tags=["playwright", "web", "ts_bridge"],
             metadata={"mode": "ts_bridge", "traceparent": traceparent},
         )
@@ -370,7 +390,7 @@ def run_playwright_ts_bridge(
             status=RunStatus.ERROR,
             events=[err_event],
             exit_code=2,
-            summary={"mode": "ts_bridge", "error": str(exc)},
+            summary={"mode": "ts_bridge", "error": redact_text(str(exc))},
         )
 
     payload = _extract_json_payload(report_path, completed.stdout)
@@ -382,6 +402,7 @@ def run_playwright_ts_bridge(
             root_span=root_span,
             engine_name="playwright",
             base_dir=project_dir,
+            artifacts_dir=context.artifacts_dir,
         )
         for ev in events:
             context.emit(ev)

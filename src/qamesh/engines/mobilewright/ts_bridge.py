@@ -104,7 +104,9 @@ def _attachments_to_evidence(
     attachments: list[Any],
     *,
     base_dir: Path | None,
+    artifacts_dir: Path | None = None,
 ) -> list[EvidenceRef]:
+    allowed_roots = tuple(p.resolve() for p in (base_dir, artifacts_dir) if p is not None)
     refs: list[EvidenceRef] = []
     for att in attachments:
         if not isinstance(att, dict):
@@ -112,11 +114,14 @@ def _attachments_to_evidence(
         path_raw = att.get("path")
         if not path_raw:
             continue
-        att_path = Path(str(path_raw))
-        if not att_path.is_absolute() and base_dir is not None:
-            candidate = base_dir / att_path
-            if candidate.exists():
-                att_path = candidate
+        raw_att = Path(str(path_raw))
+        candidate = raw_att if (raw_att.is_absolute() or base_dir is None) else (base_dir / raw_att)
+        try:
+            att_path = candidate.resolve()
+        except OSError:
+            continue
+        if allowed_roots and not any(att_path == b or b in att_path.parents for b in allowed_roots):
+            continue
         att_name = str(att.get("name") or att_path.name)
         att_ct = str(att.get("contentType") or "application/octet-stream")
         sha256 = compute_file_sha256(att_path) if att_path.is_file() else None
@@ -139,6 +144,7 @@ def normalize_mobilewright_json_report(
     root_span: str | None = None,
     engine_name: str = "mobile",
     base_dir: Path | None = None,
+    artifacts_dir: Path | None = None,
 ) -> list[EventSchemaV1]:
     """Normalize Mobilewright TS JSON output (suite tree or flat test list) into EventSchemaV1."""
     resolved_root_span = root_span or new_span_id()
@@ -162,6 +168,7 @@ def normalize_mobilewright_json_report(
             refs = _attachments_to_evidence(
                 list(item.get("attachments") or []),
                 base_dir=base_dir,
+                artifacts_dir=artifacts_dir,
             )
             events.append(
                 EventSchemaV1(
@@ -237,12 +244,15 @@ def normalize_mobilewright_json_report(
                 refs = _attachments_to_evidence(
                     list(latest.get("attachments") or []),
                     base_dir=base_dir,
+                    artifacts_dir=artifacts_dir,
                 )
+                ev_span_id = new_span_id()
+                ev_traceparent = format_traceparent(request.trace_id, ev_span_id)
                 events.append(
                     EventSchemaV1(
                         run_id=request.run_id,
                         trace_id=request.trace_id,
-                        span_id=new_span_id(),
+                        span_id=ev_span_id,
                         parent_span_id=resolved_root_span,
                         engine_name=engine_name,
                         layer=LayerType.MOBILE,
@@ -260,7 +270,7 @@ def normalize_mobilewright_json_report(
                         metadata={
                             "mode": "ts_bridge",
                             "project_name": project_name or None,
-                            "traceparent": traceparent,
+                            "traceparent": ev_traceparent,
                         },
                     )
                 )
@@ -355,7 +365,10 @@ def run_mobilewright_ts_bridge(
                     description="Mobilewright TS bridge execution error log",
                 )
             ],
-            error=ExecutionError(error_type=type(exc).__name__, message=redact_text(str(exc))),
+            error=ExecutionError(
+                error_type=type(exc).__name__,
+                message=redact_text(str(exc)) or type(exc).__name__,
+            ),
             tags=["mobilewright", "ts-bridge"],
             metadata={
                 "mode": "ts_bridge",
@@ -384,11 +397,21 @@ def run_mobilewright_ts_bridge(
     stderr_path.write_text(redact_text(proc.stderr), encoding="utf-8")
 
     report_payload: dict[str, Any] | None = None
+    json_parse_error: str | None = None
     if json_report_path.is_file():
-        report_payload = json.loads(json_report_path.read_text(encoding="utf-8"))
+        try:
+            parsed_report = json.loads(json_report_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_report, dict):
+                report_payload = parsed_report
+        except json.JSONDecodeError as exc:
+            json_parse_error = (
+                f"Malformed Mobilewright JSON report ({json_report_path.name}): {exc}"
+            )
     elif proc.stdout.strip().startswith("{"):
         try:
-            report_payload = json.loads(proc.stdout)
+            parsed_stdout = json.loads(proc.stdout)
+            if isinstance(parsed_stdout, dict):
+                report_payload = parsed_stdout
         except json.JSONDecodeError:
             report_payload = None
 
@@ -400,19 +423,28 @@ def run_mobilewright_ts_bridge(
             root_span=root_span,
             engine_name="mobile",
             base_dir=project_dir,
+            artifacts_dir=run_artifacts_dir,
         )
 
     if not events:
-        status = EventStatus.PASSED if proc.returncode == 0 else EventStatus.ERROR
-        err = (
-            None
-            if status == EventStatus.PASSED
-            else ExecutionError(
-                error_type="MobilewrightBridgeError",
-                message=f"Mobilewright TS bridge exited with code {proc.returncode}",
-                stack_trace=(proc.stderr or proc.stdout)[-4000:] or None,
+        if json_parse_error is not None:
+            status = EventStatus.ERROR
+            err = ExecutionError(
+                error_type="MobilewrightReportParseError",
+                message=json_parse_error,
+                stack_trace=redact_text(proc.stderr or proc.stdout)[-4000:] or None,
             )
-        )
+        else:
+            status = EventStatus.PASSED if proc.returncode == 0 else EventStatus.ERROR
+            err = (
+                None
+                if status == EventStatus.PASSED
+                else ExecutionError(
+                    error_type="MobilewrightBridgeError",
+                    message=f"Mobilewright TS bridge exited with code {proc.returncode}",
+                    stack_trace=redact_text(proc.stderr or proc.stdout)[-4000:] or None,
+                )
+            )
         events = [
             EventSchemaV1(
                 run_id=request.run_id,

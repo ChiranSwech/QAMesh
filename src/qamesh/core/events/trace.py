@@ -136,6 +136,27 @@ def parse_traceparent(header_value: str, *, tracestate: str | None = None) -> Tr
     )
 
 
+def merge_tracestate(existing: str | None, member: str, *, overwrite_vendor: bool = True) -> str:
+    """Merge a W3C `tracestate` member cleanly while preserving foreign vendor entries."""
+    new_vendor, _, _ = member.partition("=")
+    entries: list[str] = []
+    has_vendor = False
+    if existing:
+        for raw_part in existing.split(","):
+            part = raw_part.strip()
+            if not part or "=" not in part:
+                continue
+            key, _, _ = part.partition("=")
+            if key.strip() == new_vendor.strip():
+                has_vendor = True
+                if overwrite_vendor:
+                    continue
+            entries.append(part)
+    if overwrite_vendor or not has_vendor:
+        entries.insert(0, member.strip())
+    return ",".join(entries[:32])
+
+
 def inject_traceparent_headers(
     headers: Mapping[str, str] | None,
     trace_id: str,
@@ -148,7 +169,7 @@ def inject_traceparent_headers(
     """Return a copy of headers with canonical W3C `traceparent` (and optional `tracestate`)."""
     merged: dict[str, str] = {}
     has_traceparent = False
-    has_tracestate = False
+    existing_tracestate_parts: list[str] = []
 
     if headers:
         for key, val in headers.items():
@@ -158,31 +179,38 @@ def inject_traceparent_headers(
                     continue
                 has_traceparent = True
             elif lower_key == TRACESTATE_HEADER:
-                if overwrite and tracestate is not None:
+                if val and val.strip():
+                    existing_tracestate_parts.append(val.strip())
+                if tracestate is not None:
                     continue
-                has_tracestate = True
             merged[key] = val
 
     if overwrite or not has_traceparent:
         merged[TRACEPARENT_HEADER] = format_traceparent(trace_id, span_id, sampled=sampled)
-    if tracestate is not None and (overwrite or not has_tracestate):
-        merged[TRACESTATE_HEADER] = tracestate
+    if tracestate is not None:
+        existing_joined = ",".join(existing_tracestate_parts) if existing_tracestate_parts else None
+        merged[TRACESTATE_HEADER] = merge_tracestate(
+            existing_joined,
+            tracestate,
+            overwrite_vendor=overwrite,
+        )
     return merged
 
 
 def extract_traceparent(headers: Mapping[str, str]) -> TraceContext | None:
     """Extract and parse W3C `traceparent` from case-insensitive HTTP headers."""
     traceparent_val: str | None = None
-    tracestate_val: str | None = None
+    tracestate_parts: list[str] = []
     for key, val in headers.items():
         lower_key = key.lower()
         if lower_key == TRACEPARENT_HEADER:
             traceparent_val = val
-        elif lower_key == TRACESTATE_HEADER:
-            tracestate_val = val
+        elif lower_key == TRACESTATE_HEADER and val and val.strip():
+            tracestate_parts.append(val.strip())
 
     if not traceparent_val:
         return None
+    tracestate_val = ", ".join(tracestate_parts) if tracestate_parts else None
     try:
         return parse_traceparent(traceparent_val, tracestate=tracestate_val)
     except ValueError:

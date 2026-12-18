@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import shutil
@@ -98,9 +99,10 @@ def build_run_detail_payload(
     run_id: str,
     *,
     evidence_url_map: dict[str, str] | None = None,
+    root_dir: Path | None = None,
+    allowed_dirs: tuple[Path, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Assemble RunReport, full EventSchemaV1 list, and redacted evidence excerpts."""
-    store.initialize()
     run = store.get_run(run_id)
     if run is None:
         return None
@@ -112,10 +114,16 @@ def build_run_detail_payload(
 
     for ev in events:
         for ref in ev.evidence:
-            excerpt = read_evidence_excerpt(ref, max_bytes=32768)
+            excerpt = read_evidence_excerpt(
+                ref,
+                max_bytes=32768,
+                root_dir=root_dir,
+                allowed_dirs=allowed_dirs,
+            )
             excerpts[ref.evidence_id] = excerpt.model_dump(mode="json")
-            if evidence_url_map and ref.evidence_id in evidence_url_map:
-                urls[ref.evidence_id] = evidence_url_map[ref.evidence_id]
+            if evidence_url_map is not None:
+                if ref.evidence_id in evidence_url_map:
+                    urls[ref.evidence_id] = evidence_url_map[ref.evidence_id]
             else:
                 urls[ref.evidence_id] = f"/api/evidence/{ref.evidence_id}"
 
@@ -127,16 +135,27 @@ def build_run_detail_payload(
     }
 
 
-def build_trace_detail_payload(store: RunStore, trace_id: str) -> dict[str, Any] | None:
+def build_trace_detail_payload(
+    store: RunStore,
+    trace_id: str,
+    *,
+    root_dir: Path | None = None,
+    allowed_dirs: tuple[Path, ...] | None = None,
+) -> dict[str, Any] | None:
     """Assemble TraceReport and CorrelatedEvidence for a W3C trace_id."""
-    store.initialize()
     runs = store.list_runs_by_trace(trace_id)
     events = store.list_events_by_trace(trace_id)
     if not runs and not events:
         return None
 
     trace_report = build_trace_report(trace_id, runs, events)
-    correlated = correlate_trace_evidence(store, trace_id=trace_id, max_excerpt_bytes=16384)
+    correlated = correlate_trace_evidence(
+        store,
+        trace_id=trace_id,
+        max_excerpt_bytes=16384,
+        root_dir=root_dir,
+        allowed_dirs=allowed_dirs,
+    )
     return {
         "trace_report": trace_report.model_dump(mode="json"),
         "correlated": correlated.model_dump(mode="json"),
@@ -160,21 +179,36 @@ def _copy_evidence_safe(
             return False
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if "json" in media_type.lower() or source_path.suffix.lower() == ".json":
+        raw_text = source_path.read_text(encoding="utf-8", errors="replace")
         try:
-            parsed = json.loads(source_path.read_text(encoding="utf-8", errors="replace"))
+            parsed = json.loads(raw_text)
             redacted = redact_secrets(parsed)
             dest_path.write_text(json.dumps(redacted, indent=2, default=str), encoding="utf-8")
             return True
         except Exception:
-            pass
-    if media_type.lower().startswith("text/") or source_path.suffix.lower() in {
-        ".log",
-        ".txt",
-        ".md",
-        ".yaml",
-        ".yml",
-        ".ndjson",
-    }:
+            dest_path.write_text(redact_text(raw_text), encoding="utf-8")
+            return True
+    if (
+        media_type.lower().startswith("text/")
+        or "xml" in media_type.lower()
+        or "javascript" in media_type.lower()
+        or source_path.suffix.lower()
+        in {
+            ".log",
+            ".txt",
+            ".md",
+            ".yaml",
+            ".yml",
+            ".ndjson",
+            ".har",
+            ".xml",
+            ".csv",
+            ".py",
+            ".ts",
+            ".js",
+            ".html",
+        }
+    ):
         sanitized = redact_text(source_path.read_text(encoding="utf-8", errors="replace"))
         dest_path.write_text(sanitized, encoding="utf-8")
         return True
@@ -184,13 +218,15 @@ def _copy_evidence_safe(
 
 def render_fallback_html(title: str, heading: str, body_html: str) -> str:
     """Render a minimal fallback HTML page when Vite dist assets are absent."""
+    safe_title = html.escape(title, quote=True)
+    safe_heading = html.escape(heading, quote=True)
     return (
         "<!doctype html>\n"
         '<html lang="en">\n'
         "<head>\n"
         '  <meta charset="utf-8" />\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
-        f"  <title>{title}</title>\n"
+        f"  <title>{safe_title}</title>\n"
         "  <style>\n"
         "    body { font-family: system-ui, sans-serif; background: #0b1120;\n"
         "           color: #e2e8f0; margin: 2rem; }\n"
@@ -202,7 +238,7 @@ def render_fallback_html(title: str, heading: str, body_html: str) -> str:
         "</head>\n"
         "<body>\n"
         '  <div class="card">\n'
-        f"    <h1>{heading}</h1>\n"
+        f"    <h1>{safe_heading}</h1>\n"
         f"    {body_html}\n"
         "    <p>Build frontend assets with:</p>\n"
         "    <pre><code>pnpm --dir dashboard install &amp;&amp; "
@@ -255,7 +291,15 @@ def export_static_bundle(
         if target is None:
             raise ValueError(f"Run '{run_id}' not found")
         target_runs = [target]
-        overview["runs"] = [target.model_dump(mode="json")]
+        redacted_target = redact_run(target)
+        overview["runs"] = [redacted_target.model_dump(mode="json")]
+        trends_obj = overview.get("trends")
+        if isinstance(trends_obj, dict):
+            recent_pts = trends_obj.get("recent_runs")
+            if isinstance(recent_pts, list):
+                trends_obj["recent_runs"] = [
+                    pt for pt in recent_pts if isinstance(pt, dict) and pt.get("run_id") == run_id
+                ]
     else:
         target_runs = store.list_runs(limit=limit)
 
@@ -291,6 +335,8 @@ def export_static_bundle(
             store,
             run.run_id,
             evidence_url_map=evidence_url_map,
+            root_dir=resolved_root,
+            allowed_dirs=(resolved_artifacts, resolved_root),
         )
         if run_payload is not None:
             (runs_dir / f"{run.run_id}.json").write_text(
@@ -305,6 +351,8 @@ def export_static_bundle(
                         store,
                         run_id=run.run_id,
                         event_id=ev.event_id,
+                        root_dir=resolved_root,
+                        allowed_dirs=(resolved_artifacts, resolved_root),
                     )
                     (failures_dir / f"{ev.event_id}.json").write_text(
                         json.dumps(inspected.model_dump(mode="json"), indent=2, default=str),
@@ -316,7 +364,12 @@ def export_static_bundle(
 
         if run.trace_id not in seen_traces:
             seen_traces.add(run.trace_id)
-            trace_payload = build_trace_detail_payload(store, run.trace_id)
+            trace_payload = build_trace_detail_payload(
+                store,
+                run.trace_id,
+                root_dir=resolved_root,
+                allowed_dirs=(resolved_artifacts, resolved_root),
+            )
             if trace_payload is not None:
                 (traces_dir / f"{run.trace_id}.json").write_text(
                     json.dumps(trace_payload, indent=2, default=str),

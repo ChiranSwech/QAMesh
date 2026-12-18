@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from qamesh.core.config.loader import redact_secrets, redact_text
 from qamesh.core.events.schema_v1 import (
     EvidenceKind,
     new_span_id,
@@ -25,9 +26,12 @@ from qamesh.core.events.schema_v1 import (
 from qamesh.core.events.trace import (
     TRACEPARENT_HEADER,
     TRACESTATE_HEADER,
+    extract_origin,
     extract_traceparent,
     format_traceparent,
     format_tracestate,
+    merge_tracestate,
+    should_propagate_trace,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +59,7 @@ class _ActiveTestState:
     stdout: str = ""
     stderr: str = ""
     _prev_traceparent_env: str | None = None
+    _prev_tracestate_env: str | None = None
 
 
 _ACTIVE_STATE: contextvars.ContextVar[_ActiveTestState | None] = contextvars.ContextVar(
@@ -92,6 +97,13 @@ class _QAMeshPytestRecorder:
         )
         self.base_url: str | None = os.environ.get("QAMESH_BASE_URL") or None
         self.auto_traceparent: bool = os.environ.get("QAMESH_AUTO_TRACEPARENT", "1") != "0"
+        self.propagate_all: bool = os.environ.get("QAMESH_TRACE_PROPAGATE_ALL", "0") == "1"
+        raw_origins = os.environ.get("QAMESH_TRACE_PROPAGATE_ORIGINS", "")
+        self.trace_origins: set[str] = {
+            origin
+            for item in [self.base_url, *(x.strip() for x in raw_origins.split(",") if x.strip())]
+            if (origin := extract_origin(item)) is not None
+        }
         self.tests: list[dict[str, Any]] = []
         self.session_errors: list[dict[str, Any]] = []
         self._orig_sync_send: Any = None
@@ -122,10 +134,24 @@ class _QAMeshPytestRecorder:
         ) -> httpx.Response:
             state = _ACTIVE_STATE.get()
             if state is not None:
-                if TRACEPARENT_HEADER not in request.headers:
-                    request.headers[TRACEPARENT_HEADER] = state.traceparent
-                if state.tracestate and TRACESTATE_HEADER not in request.headers:
-                    request.headers[TRACESTATE_HEADER] = state.tracestate
+                allow = not self.trace_origins or should_propagate_trace(
+                    str(request.url),
+                    self.trace_origins,
+                    self.propagate_all,
+                )
+                if allow:
+                    if TRACEPARENT_HEADER not in request.headers:
+                        request.headers[TRACEPARENT_HEADER] = state.traceparent
+                    if state.tracestate:
+                        existing_ts = request.headers.get(TRACESTATE_HEADER)
+                        if existing_ts:
+                            request.headers[TRACESTATE_HEADER] = merge_tracestate(
+                                existing_ts,
+                                state.tracestate,
+                                overwrite_vendor=False,
+                            )
+                        else:
+                            request.headers[TRACESTATE_HEADER] = state.tracestate
 
             started = time.perf_counter()
             try:
@@ -162,10 +188,24 @@ class _QAMeshPytestRecorder:
         ) -> httpx.Response:
             state = _ACTIVE_STATE.get()
             if state is not None:
-                if TRACEPARENT_HEADER not in request.headers:
-                    request.headers[TRACEPARENT_HEADER] = state.traceparent
-                if state.tracestate and TRACESTATE_HEADER not in request.headers:
-                    request.headers[TRACESTATE_HEADER] = state.tracestate
+                allow = not self.trace_origins or should_propagate_trace(
+                    str(request.url),
+                    self.trace_origins,
+                    self.propagate_all,
+                )
+                if allow:
+                    if TRACEPARENT_HEADER not in request.headers:
+                        request.headers[TRACEPARENT_HEADER] = state.traceparent
+                    if state.tracestate:
+                        existing_ts = request.headers.get(TRACESTATE_HEADER)
+                        if existing_ts:
+                            request.headers[TRACESTATE_HEADER] = merge_tracestate(
+                                existing_ts,
+                                state.tracestate,
+                                overwrite_vendor=False,
+                            )
+                        else:
+                            request.headers[TRACESTATE_HEADER] = state.tracestate
 
             started = time.perf_counter()
             try:
@@ -272,8 +312,11 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         started_at=datetime.now(UTC),
         tags=tags,
         _prev_traceparent_env=os.environ.get("TRACEPARENT"),
+        _prev_tracestate_env=os.environ.get("TRACESTATE"),
     )
-    os.environ["TRACEPARENT"] = traceparent
+    if recorder.auto_traceparent:
+        os.environ["TRACEPARENT"] = traceparent
+        os.environ["TRACESTATE"] = merge_tracestate(os.environ.get("TRACESTATE"), tracestate)
     _ACTIVE_STATE.set(state)
     item.stash[_STATE_STASH_KEY] = state
 
@@ -342,14 +385,16 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
         net_path = recorder.artifacts_dir / f"{_safe_slug(state.nodeid)}_{state.span_id}_net.json"
         net_path.write_text(
             json.dumps(
-                {
-                    "run_id": recorder.run_id,
-                    "trace_id": state.trace_id,
-                    "span_id": state.span_id,
-                    "traceparent": state.traceparent,
-                    "nodeid": state.nodeid,
-                    "requests": state.network_calls,
-                },
+                redact_secrets(
+                    {
+                        "run_id": recorder.run_id,
+                        "trace_id": state.trace_id,
+                        "span_id": state.span_id,
+                        "traceparent": state.traceparent,
+                        "nodeid": state.nodeid,
+                        "requests": state.network_calls,
+                    }
+                ),
                 indent=2,
                 default=str,
             ),
@@ -369,6 +414,10 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
         os.environ.pop("TRACEPARENT", None)
     else:
         os.environ["TRACEPARENT"] = state._prev_traceparent_env
+    if state._prev_tracestate_env is None:
+        os.environ.pop("TRACESTATE", None)
+    else:
+        os.environ["TRACESTATE"] = state._prev_tracestate_env
     _ACTIVE_STATE.set(None)
 
     if recorder.report_path is not None:
@@ -432,7 +481,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         "tests": recorder.tests,
         "session_errors": recorder.session_errors,
     }
-    recorder.report_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    recorder.report_path.write_text(
+        json.dumps(redact_secrets(payload), indent=2, default=str),
+        encoding="utf-8",
+    )
 
 
 @pytest.fixture()
@@ -544,15 +596,49 @@ def qamesh_browser_context(
         launch_kwargs["channel"] = channel
 
     browser = browser_type.launch(**launch_kwargs)
-    context_kwargs: dict[str, Any] = {
-        "extra_http_headers": {
-            TRACEPARENT_HEADER: traceparent,
-            TRACESTATE_HEADER: tracestate,
-        }
-    }
+    context_kwargs: dict[str, Any] = {}
     if qamesh_base_url:
         context_kwargs["base_url"] = qamesh_base_url
     context = browser.new_context(**context_kwargs)
+
+    recorder = _get_recorder(request.session)
+    allowed_origins: set[str] = set(recorder.trace_origins)
+    if qamesh_base_url and (origin := extract_origin(qamesh_base_url)) is not None:
+        allowed_origins.add(origin)
+
+    if recorder.auto_traceparent:
+
+        def _route_handler(route: Any, pw_req: Any) -> None:
+            if (
+                not allowed_origins
+                and not recorder.propagate_all
+                and getattr(pw_req, "resource_type", "") == "document"
+                and (first_origin := extract_origin(pw_req.url)) is not None
+            ):
+                allowed_origins.add(first_origin)
+
+            if should_propagate_trace(pw_req.url, allowed_origins, recorder.propagate_all):
+                headers = dict(pw_req.headers)
+                lower_keys = {k.lower() for k in headers}
+                if TRACEPARENT_HEADER not in lower_keys:
+                    headers[TRACEPARENT_HEADER] = traceparent
+                existing_ts_key = next(
+                    (k for k in headers if k.lower() == TRACESTATE_HEADER),
+                    None,
+                )
+                if existing_ts_key is not None:
+                    headers[existing_ts_key] = merge_tracestate(
+                        headers[existing_ts_key],
+                        tracestate,
+                        overwrite_vendor=False,
+                    )
+                else:
+                    headers[TRACESTATE_HEADER] = tracestate
+                route.continue_(headers=headers)
+            else:
+                route.continue_()
+
+        context.route("**/*", _route_handler)
 
     console_entries: list[str] = []
     network_entries: list[dict[str, Any]] = []
@@ -566,15 +652,16 @@ def qamesh_browser_context(
     def _on_response(resp: Any) -> None:
         req = resp.request
         resp_headers = resp.headers
-        network_entries.append(
-            {
-                "method": req.method,
-                "url": req.url,
-                "status": resp.status,
-                "request_traceparent": req.headers.get(TRACEPARENT_HEADER),
-                "response_traceparent": resp_headers.get(TRACEPARENT_HEADER),
-            }
-        )
+        entry = {
+            "method": req.method,
+            "url": req.url,
+            "status": resp.status,
+            "request_traceparent": req.headers.get(TRACEPARENT_HEADER),
+            "response_traceparent": resp_headers.get(TRACEPARENT_HEADER),
+        }
+        network_entries.append(entry)
+        if state is not None:
+            state.network_calls.append(entry)
 
     def _attach_page_listeners(page: Page) -> None:
         page.on("console", _on_console)
@@ -623,7 +710,10 @@ def qamesh_browser_context(
 
             if console_entries and state is not None:
                 log_path = qamesh_artifacts_dir / f"{slug}_{qamesh_span_id}_console.log"
-                log_path.write_text("\n".join(console_entries), encoding="utf-8")
+                log_path.write_text(
+                    "\n".join(redact_text(line) for line in console_entries),
+                    encoding="utf-8",
+                )
                 state.evidence.append(
                     {
                         "kind": EvidenceKind.LOG.value,
@@ -635,7 +725,10 @@ def qamesh_browser_context(
                 )
             if network_entries and state is not None:
                 net_path = qamesh_artifacts_dir / f"{slug}_{qamesh_span_id}_browser_net.json"
-                net_path.write_text(json.dumps(network_entries, indent=2), encoding="utf-8")
+                net_path.write_text(
+                    json.dumps(redact_secrets(network_entries), indent=2, default=str),
+                    encoding="utf-8",
+                )
                 state.evidence.append(
                     {
                         "kind": EvidenceKind.NETWORK.value,

@@ -72,7 +72,29 @@ class CapturedExplorationStep(BaseModel):
     persona: str
     url_before: str
     url_after: str
-    action: Literal["goto", "click", "fill", "press", "tap"]
+    action: Literal[
+        "goto",
+        "click",
+        "fill",
+        "press",
+        "select",
+        "tap",
+        "double_tap",
+        "long_press",
+        "swipe",
+        "scroll",
+        "back",
+        "press_key",
+        "type_text",
+        "open_url",
+        "launch_app",
+        "terminate_app",
+        "wait_for_element",
+        "assert_visible",
+        "assert_text",
+        "get_ui_tree",
+        "screenshot",
+    ]
     selector: str
     fallback_selectors: list[str] = Field(default_factory=list)
     value: str | None = None

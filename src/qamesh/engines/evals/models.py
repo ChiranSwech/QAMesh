@@ -53,7 +53,7 @@ class EvalCaseSpec(BaseModel):
     expected_output: str | None = None
     retrieval_context: list[str] = Field(default_factory=list)
     metrics: dict[str, float] = Field(default_factory=dict)
-    min_score: float = Field(default=0.7, ge=0.0, le=1.0)
+    min_score: float | None = Field(default=None, ge=0.0, le=1.0)
     model_name: str | None = None
     tags: list[str] = Field(default_factory=list)
 

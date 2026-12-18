@@ -19,7 +19,7 @@ export function RunCompareView({ runs, onOpenRunEvent, onBack }: RunCompareViewP
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    const missing = [runAId, runBId].filter((id) => id && !(id in cache));
+    const missing = [...new Set([runAId, runBId].filter((id) => id && !(id in cache)))];
     if (missing.length === 0) {
       return;
     }
@@ -53,7 +53,7 @@ export function RunCompareView({ runs, onOpenRunEvent, onBack }: RunCompareViewP
     return () => {
       cancelled = true;
     };
-  }, [runAId, runBId, cache]);
+  }, [runAId, runBId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const diff = useMemo(() => {
     const detA = cache[runAId];
@@ -230,6 +230,90 @@ export function RunCompareView({ runs, onOpenRunEvent, onBack }: RunCompareViewP
             </section>
           )}
 
+          {diff.added.length > 0 && (
+            <section className="panel">
+              <div className="panel-header">
+                <h3>Added Tests ({diff.added.length})</h3>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Test Case</th>
+                      <th>Layer / Engine</th>
+                      <th>Candidate B</th>
+                      <th>Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diff.added.map((eventB) => (
+                      <tr key={eventB.event_id}>
+                        <td>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onOpenRunEvent(diff.runBId, eventB.event_id)}
+                          >
+                            {eventB.test_case}
+                          </button>
+                        </td>
+                        <td className="mono">
+                          {eventB.layer}/{eventB.engine_name}
+                        </td>
+                        <td>
+                          <span className={`badge badge-${eventB.status}`}>{eventB.status}</span>
+                        </td>
+                        <td className="mono">{formatDuration(eventB.duration_ms)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {diff.removed.length > 0 && (
+            <section className="panel">
+              <div className="panel-header">
+                <h3>Removed Tests ({diff.removed.length})</h3>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Test Case</th>
+                      <th>Layer / Engine</th>
+                      <th>Baseline A</th>
+                      <th>Duration</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diff.removed.map((eventA) => (
+                      <tr key={eventA.event_id}>
+                        <td>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onOpenRunEvent(diff.runAId, eventA.event_id)}
+                          >
+                            {eventA.test_case}
+                          </button>
+                        </td>
+                        <td className="mono">
+                          {eventA.layer}/{eventA.engine_name}
+                        </td>
+                        <td>
+                          <span className={`badge badge-${eventA.status}`}>{eventA.status}</span>
+                        </td>
+                        <td className="mono">{formatDuration(eventA.duration_ms)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
           <section className="panel">
             <div className="panel-header">
               <h3>Duration Deltas ({diff.deltas.length} matched tests)</h3>
@@ -260,7 +344,7 @@ export function RunCompareView({ runs, onOpenRunEvent, onBack }: RunCompareViewP
                       <td className="mono">{formatDuration(row.durationBMs)}</td>
                       <td
                         className={`mono ${
-                          row.diffMs > 25 ? "rose" : row.diffMs < -25 ? "emerald" : "muted"
+                          row.diffMs > 200 ? "amber" : row.diffMs < -200 ? "emerald" : "muted"
                         }`}
                       >
                         {row.diffMs >= 0 ? "+" : ""}

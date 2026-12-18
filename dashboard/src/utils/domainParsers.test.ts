@@ -311,4 +311,62 @@ describe("domainParsers and run comparison", () => {
     expect(diff.added.map((e) => e.test_case)).toEqual(["t3"]);
     expect(diff.deltas[0].diffMs).toBe(250);
   });
+
+  it("disambiguates parameterized duplicate test_case keys in computeRunDiff", () => {
+    const baseRun = {
+      schema_version: "1.0.0",
+      project_name: "p",
+      environment: "test",
+      engines: ["api"],
+      trace_id: "a".repeat(32),
+      started_at: "2026-06-01T00:00:00Z",
+      ended_at: "2026-06-01T00:00:01Z",
+      duration_ms: 1000,
+      total_events: 2,
+      passed_events: 2,
+      failed_events: 0,
+      skipped_events: 0,
+      error_events: 0,
+      metadata: {},
+    };
+    const detailA: RunDetailPayload = {
+      report: {
+        schema_version: "1.0.0",
+        run: { ...baseRun, run_id: "dup_a", status: "passed" },
+        layers: [],
+        failure_clusters: [],
+        spans: [],
+        evidence_count: 0,
+        evidence_by_kind: {},
+      },
+      events: [
+        _makeEvent({ run_id: "dup_a", event_id: "da1", test_case: "param_case", status: "passed", duration_ms: 10 }),
+        _makeEvent({ run_id: "dup_a", event_id: "da2", test_case: "param_case", status: "passed", duration_ms: 20 }),
+      ],
+      evidence_excerpts: {},
+      evidence_urls: {},
+    };
+    const detailB: RunDetailPayload = {
+      report: {
+        schema_version: "1.0.0",
+        run: { ...baseRun, run_id: "dup_b", status: "failed", passed_events: 1, failed_events: 1 },
+        layers: [],
+        failure_clusters: [],
+        spans: [],
+        evidence_count: 0,
+        evidence_by_kind: {},
+      },
+      events: [
+        _makeEvent({ run_id: "dup_b", event_id: "db1", test_case: "param_case", status: "failed", duration_ms: 30 }),
+        _makeEvent({ run_id: "dup_b", event_id: "db2", test_case: "param_case", status: "passed", duration_ms: 25 }),
+      ],
+      evidence_excerpts: {},
+      evidence_urls: {},
+    };
+
+    const diff = computeRunDiff(detailA, detailB);
+    expect(diff.deltas).toHaveLength(2);
+    expect(diff.regressions).toHaveLength(1);
+    expect(diff.regressions[0].eventB.event_id).toBe("db1");
+  });
 });

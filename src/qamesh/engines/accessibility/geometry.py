@@ -111,7 +111,7 @@ GEOMETRY_EVAL_JS = r"""
   if (checkClipping) {
     const candidates = Array.from(
       document.querySelectorAll("body *")
-    ).slice(0, 400).filter(isVisible);
+    ).filter(isVisible).slice(0, 400);
 
     for (const el of candidates) {
       const rect = el.getBoundingClientRect();

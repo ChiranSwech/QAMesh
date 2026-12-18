@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -13,13 +14,25 @@ from qamesh.core.events.schema_v1 import StrictSchemaModel
 RESTRICTED_COMMAND_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
         "ts_command",
+        "ts_args",
         "k6_command",
         "k6_binary",
+        "k6_args",
         "pa11y_command",
+        "pa11y_args",
         "promptfoo_command",
+        "promptfoo_args",
+        "promptfoo_config",
         "mobilecli_binary",
         "daemon_args",
         "executable_path",
+        "pytest_args",
+        "playwright_config",
+        "mobilewright_config",
+        "axe_script_path",
+        "inline_script",
+        "channel",
+        "env",
     }
 )
 
@@ -99,3 +112,25 @@ class ExecutionPolicy(StrictSchemaModel):
         if requested_seconds <= 0:
             raise ExecutionPolicyError("timeout_seconds must be positive")
         return min(requested_seconds, self.max_timeout_seconds)
+
+    @staticmethod
+    def validate_url_scheme(
+        raw_url: str,
+        *,
+        allow_ws: bool = False,
+        label: str = "url",
+    ) -> None:
+        """Reject dangerous non-HTTP(S)/WS(S) schemes (such as file:// or javascript:)."""
+        trimmed = raw_url.strip()
+        if not trimmed or trimmed.startswith("/"):
+            return
+        parsed = urllib.parse.urlparse(trimmed)
+        if not parsed.scheme:
+            return
+        allowed: set[str] = {"http", "https"}
+        if allow_ws:
+            allowed.update({"ws", "wss"})
+        if parsed.scheme.lower() not in allowed:
+            raise ExecutionPolicyError(
+                f"Unsafe URL scheme '{parsed.scheme}' rejected for {label}: {raw_url!r}"
+            )

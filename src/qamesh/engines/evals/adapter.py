@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,8 @@ class EvalsEngineAdapter:
     """Normalizes DeepEval, Ragas, Promptfoo, and deterministic AI evals into EventSchemaV1."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -99,12 +101,14 @@ class EvalsEngineAdapter:
         EvalsEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["evals_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("EvalsEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("EvalsEngineAdapter.execute called before setup()")
 
         opts = EvalsEngineOptions.model_validate(request.options)
         root_span = new_span_id()
@@ -120,7 +124,7 @@ class EvalsEngineAdapter:
             records.extend(normalize_ragas_payload(payload, default_threshold=opts.pass_threshold))
         if opts.promptfoo_report_path:
             payload = json.loads(Path(opts.promptfoo_report_path).read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
+            if isinstance(payload, (dict, list)):
                 records.extend(
                     normalize_promptfoo_payload(payload, default_threshold=opts.pass_threshold)
                 )
@@ -296,11 +300,15 @@ class EvalsEngineAdapter:
         env["PROMPTFOO_OUTPUT_PATH"] = str(out_path)
 
         started_at = datetime.now(UTC)
+        rem_timeout = context.remaining_timeout(request.timeout_seconds)
+        effective_timeout = (
+            max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
+        )
         try:
             proc = run_managed_subprocess(
                 cmd,
                 env=env,
-                timeout_seconds=request.timeout_seconds,
+                timeout_seconds=effective_timeout,
                 context=context,
             )
         except subprocess.TimeoutExpired as exc:
@@ -308,7 +316,7 @@ class EvalsEngineAdapter:
             timeout_log = eval_dir / "promptfoo-timeout.log"
             timeout_log.write_text(
                 redact_text(
-                    f"Promptfoo timed out after {request.timeout_seconds}s: {' '.join(cmd)}\n"
+                    f"Promptfoo timed out after {effective_timeout}s: {' '.join(cmd)}\n"
                     f"STDOUT:\n{exc.stdout or ''}\n\nSTDERR:\n{exc.stderr or ''}\n"
                 ),
                 encoding="utf-8",
@@ -337,7 +345,7 @@ class EvalsEngineAdapter:
                 ],
                 error=ExecutionError(
                     error_type="TimeoutExpired",
-                    message=f"Promptfoo evaluation exceeded timeout of {request.timeout_seconds}s",
+                    message=f"Promptfoo evaluation exceeded timeout of {effective_timeout}s",
                 ),
                 tags=["evals", "promptfoo", "timeout"],
             )
@@ -345,24 +353,43 @@ class EvalsEngineAdapter:
 
         if not out_path.is_file():
             if proc.stdout.strip().startswith("{"):
-                out_path.write_text(proc.stdout, encoding="utf-8")
+                out_path.write_text(redact_text(proc.stdout), encoding="utf-8")
             else:
                 raise RuntimeError(
                     f"Promptfoo exited with code {proc.returncode} without writing JSON output: "
                     f"{redact_text(proc.stderr[-500:])}"
                 )
 
-        payload = json.loads(out_path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
+        try:
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Promptfoo exited with code {proc.returncode} and wrote malformed JSON output "
+                f"at {out_path}: {exc}"
+            ) from exc
+        if isinstance(payload, dict):
+            out_path.write_text(
+                json.dumps(redact_secrets(payload), indent=2, default=str),
+                encoding="utf-8",
+            )
+        if not isinstance(payload, (dict, list)):
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"Promptfoo exited with code {proc.returncode} and non-JSON-object output: "
+                    f"{redact_text(proc.stderr[-500:] or proc.stdout[-500:])}"
+                )
             return [], None
-        return (
-            normalize_promptfoo_payload(
-                payload,
-                default_threshold=opts.pass_threshold,
-                evaluation_mode="promptfoo_cli",
-            ),
-            None,
+        normalized = normalize_promptfoo_payload(
+            payload,
+            default_threshold=opts.pass_threshold,
+            evaluation_mode="promptfoo_cli",
         )
+        if not normalized and proc.returncode != 0:
+            raise RuntimeError(
+                f"Promptfoo exited with code {proc.returncode} without producing results: "
+                f"{redact_text(proc.stderr[-500:] or proc.stdout[-500:])}"
+            )
+        return normalized, None
 
     def _run_llm_provider_eval(
         self,
@@ -401,6 +428,9 @@ class EvalsEngineAdapter:
         out: list[EvalResultRecord] = []
         for case in opts.cases:
             context.check_cancelled()
+            rem_llm = context.remaining_timeout()
+            if rem_llm is not None and rem_llm <= 0.0:
+                raise TimeoutError("Remaining run timeout expired before LLM eval case")
             threshold = case.min_score if case.min_score is not None else opts.pass_threshold
             total_latency = 0.0
             has_latency = False
@@ -410,11 +440,13 @@ class EvalsEngineAdapter:
             actual_output = case.actual_output
             model_name = case.model_name or default_model
             if actual_output is None:
+                rem_gen = context.remaining_timeout()
                 gen_resp = provider.complete(
                     LLMCompletionRequest(
                         prompt=case.prompt,
                         system_prompt="Provide a concise, accurate answer.",
                         model=model_name,
+                        timeout_seconds=max(0.001, rem_gen) if rem_gen is not None else None,
                     ),
                     config=provider_opts,
                 )
@@ -433,12 +465,16 @@ class EvalsEngineAdapter:
             if case.retrieval_context:
                 ctx_joined = "\n- ".join(case.retrieval_context)
                 judge_parts.append(f"Retrieval context:\n- {ctx_joined}")
+            rem_judge = context.remaining_timeout()
+            if rem_judge is not None and rem_judge <= 0.0:
+                raise TimeoutError("Remaining run timeout expired before LLM judge call")
             judge_resp = provider.complete(
                 LLMCompletionRequest(
                     prompt="\n\n".join(judge_parts),
                     system_prompt=rubric,
                     model=model_name,
                     json_mode=True,
+                    timeout_seconds=max(0.001, rem_judge) if rem_judge is not None else None,
                 ),
                 config=provider_opts,
             )
@@ -457,8 +493,8 @@ class EvalsEngineAdapter:
                     "'score'."
                 )
             score = round(min(1.0, max(0.0, float(raw_score))), 4)
-            passed_raw = parsed.get("passed")
-            passed = bool(passed_raw) if isinstance(passed_raw, bool) else (score >= threshold)
+            passed = score >= threshold
+            judge_passed_raw = parsed.get("passed")
             reason = str(parsed.get("reason") or "") or None
             fw_name = (
                 provider.metadata.name if case.framework == "deterministic" else case.framework
@@ -490,13 +526,19 @@ class EvalsEngineAdapter:
                         "provider": judge_resp.provider_name,
                         "rubric": rubric,
                         "tags": list(case.tags),
+                        **(
+                            {"judge_raw_passed": judge_passed_raw}
+                            if isinstance(judge_passed_raw, bool)
+                            else {}
+                        ),
                     },
                 )
             )
         return out
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["evals_teardown_ran"] = True
 
 

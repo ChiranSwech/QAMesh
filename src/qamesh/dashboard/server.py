@@ -97,10 +97,11 @@ def create_dashboard_server(
     allowed_hosts: Sequence[str] = (),
 ) -> DashboardServer:
     """Create a ThreadingHTTPServer serving live SQLite telemetry and dashboard UI."""
+    effective_allow_insecure = allow_insecure_remote or cfg.mcp.allow_insecure_remote
     resolved_token = validate_http_bind_security(
         host=host,
         auth_token=auth_token,
-        allow_insecure_remote=allow_insecure_remote,
+        allow_insecure_remote=effective_allow_insecure,
         service_name="QAMesh Dashboard server",
     )
     merged_origins = tuple([*cfg.mcp.allowed_origins, *allowed_origins])
@@ -161,7 +162,7 @@ def create_dashboard_server(
             self.end_headers()
             self.wfile.write(data)
 
-        def _authorize_request(self) -> bool:
+        def _authorize_request(self, *, require_auth: bool = True) -> bool:
             host_hdr = self.headers.get("Host")
             if not is_allowed_host(
                 host_hdr,
@@ -181,9 +182,13 @@ def create_dashboard_server(
                 self._send_json({"error": "Forbidden Origin header"}, HTTPStatus.FORBIDDEN)
                 return False
 
-            if resolved_token is not None and not verify_bearer_authorization(
-                self.headers.get("Authorization"),
-                resolved_token,
+            if (
+                require_auth
+                and resolved_token is not None
+                and not verify_bearer_authorization(
+                    self.headers.get("Authorization"),
+                    resolved_token,
+                )
             ):
                 self._send_json(
                     {"error": "Unauthorized"},
@@ -195,12 +200,11 @@ def create_dashboard_server(
             return True
 
         def do_GET(self) -> None:
-            if not self._authorize_request():
-                return
-
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             query = urllib.parse.parse_qs(parsed.query)
+            if not self._authorize_request(require_auth=path.startswith("/api/")):
+                return
 
             if path == "/api/health":
                 self._send_json(
@@ -220,7 +224,6 @@ def create_dashboard_server(
 
         def _handle_api(self, path: str, query: dict[str, list[str]]) -> None:
             store = SQLiteStore(resolved_db)
-            store.initialize()
             try:
                 limit_raw = (query.get("limit") or ["50"])[0]
                 try:
@@ -252,7 +255,12 @@ def create_dashboard_server(
 
                 if path.startswith("/api/runs/"):
                     run_id = urllib.parse.unquote(path.removeprefix("/api/runs/")).strip("/")
-                    payload = build_run_detail_payload(store, run_id)
+                    payload = build_run_detail_payload(
+                        store,
+                        run_id,
+                        root_dir=resolved_root,
+                        allowed_dirs=(resolved_artifacts, resolved_root),
+                    )
                     if payload is None:
                         self._send_json(
                             {"error": f"Run '{run_id}' not found"},
@@ -264,7 +272,12 @@ def create_dashboard_server(
 
                 if path.startswith("/api/traces/"):
                     trace_id = urllib.parse.unquote(path.removeprefix("/api/traces/")).strip("/")
-                    payload = build_trace_detail_payload(store, trace_id)
+                    payload = build_trace_detail_payload(
+                        store,
+                        trace_id,
+                        root_dir=resolved_root,
+                        allowed_dirs=(resolved_artifacts, resolved_root),
+                    )
                     if payload is None:
                         self._send_json(
                             {"error": f"Trace '{trace_id}' not found"},
@@ -277,7 +290,12 @@ def create_dashboard_server(
                 if path.startswith("/api/failures/"):
                     event_id = urllib.parse.unquote(path.removeprefix("/api/failures/")).strip("/")
                     try:
-                        inspection = inspect_failure_event(store, event_id=event_id)
+                        inspection = inspect_failure_event(
+                            store,
+                            event_id=event_id,
+                            root_dir=resolved_root,
+                            allowed_dirs=(resolved_artifacts, resolved_root),
+                        )
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
                         return
@@ -328,27 +346,43 @@ def create_dashboard_server(
                             return
 
                     if "json" in ref.media_type.lower() or file_path.suffix.lower() == ".json":
+                        raw_text = file_path.read_text(encoding="utf-8", errors="replace")
                         try:
-                            parsed_json = json.loads(
-                                file_path.read_text(encoding="utf-8", errors="replace")
-                            )
+                            parsed_json = json.loads(raw_text)
                             redacted = redact_secrets(parsed_json)
                             self._send_json(redacted)
                             return
                         except Exception:
-                            pass
+                            self._send_bytes(
+                                redact_text(raw_text).encode("utf-8"),
+                                content_type="text/plain; charset=utf-8",
+                            )
+                            return
 
                     guessed_ct, _ = mimetypes.guess_type(str(file_path))
                     content_type = ref.media_type or guessed_ct or "application/octet-stream"
                     lower_ct = content_type.lower()
-                    if lower_ct.startswith("text/") or file_path.suffix.lower() in {
-                        ".log",
-                        ".txt",
-                        ".md",
-                        ".yaml",
-                        ".yml",
-                        ".ndjson",
-                    }:
+                    if (
+                        lower_ct.startswith("text/")
+                        or "xml" in lower_ct
+                        or "javascript" in lower_ct
+                        or file_path.suffix.lower()
+                        in {
+                            ".log",
+                            ".txt",
+                            ".md",
+                            ".yaml",
+                            ".yml",
+                            ".ndjson",
+                            ".har",
+                            ".xml",
+                            ".csv",
+                            ".py",
+                            ".ts",
+                            ".js",
+                            ".html",
+                        }
+                    ):
                         sanitized_text = redact_text(
                             file_path.read_text(encoding="utf-8", errors="replace")
                         )

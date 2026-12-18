@@ -166,10 +166,48 @@ BUILTIN_WCAG_EVAL_JS = r"""
 
   // 9. color-contrast (WCAG 2.1 AA luminance check)
   function parseRgb(str) {
-    const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str || "");
-    if (!m) return null;
-    const alpha = m[4] !== undefined ? parseFloat(m[4]) : 1;
-    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: alpha };
+    if (!str) return null;
+    const commaMatch = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(str);
+    if (commaMatch) {
+      const alpha = commaMatch[4] !== undefined ? parseFloat(commaMatch[4]) : 1;
+      return {
+        r: Number(commaMatch[1]),
+        g: Number(commaMatch[2]),
+        b: Number(commaMatch[3]),
+        a: alpha,
+      };
+    }
+    const spaceRe = /rgba?\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.%]+))?\s*\)/;
+    const spaceMatch = spaceRe.exec(str);
+    if (spaceMatch) {
+      let alpha = 1;
+      if (spaceMatch[4] !== undefined) {
+        const rawA = spaceMatch[4];
+        alpha = rawA.endsWith("%") ? parseFloat(rawA) / 100 : parseFloat(rawA);
+      }
+      return {
+        r: Number(spaceMatch[1]),
+        g: Number(spaceMatch[2]),
+        b: Number(spaceMatch[3]),
+        a: alpha,
+      };
+    }
+    const srgbRe = /color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.%]+))?\s*\)/;
+    const srgbMatch = srgbRe.exec(str);
+    if (srgbMatch) {
+      let alpha = 1;
+      if (srgbMatch[4] !== undefined) {
+        const rawA = srgbMatch[4];
+        alpha = rawA.endsWith("%") ? parseFloat(rawA) / 100 : parseFloat(rawA);
+      }
+      return {
+        r: Math.round(Number(srgbMatch[1]) * 255),
+        g: Math.round(Number(srgbMatch[2]) * 255),
+        b: Math.round(Number(srgbMatch[3]) * 255),
+        a: alpha,
+      };
+    }
+    return null;
   }
 
   function luminance(c) {
@@ -191,12 +229,15 @@ BUILTIN_WCAG_EVAL_JS = r"""
   }
 
   const contrastFails = [];
-  const textSel = "p, span, a, button, label, h1, h2, h3, li";
-  for (const el of Array.from(document.querySelectorAll(textSel)).slice(0, 200)) {
+  const textSel = "p, span, a, button, label, h1, h2, h3, h4, h5, h6, li, td, th, dt, dd";
+  const visibleTextEls = Array.from(document.querySelectorAll(textSel)).filter((el) => {
     const txt = (el.innerText || "").trim();
-    if (!txt) continue;
+    if (!txt) return false;
     const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") continue;
+    return style && style.display !== "none" && style.visibility !== "hidden";
+  });
+  for (const el of visibleTextEls.slice(0, 200)) {
+    const style = window.getComputedStyle(el);
     const fg = parseRgb(style.color);
     const bg = effectiveBg(el);
     if (!fg || !bg || fg.a === 0) continue;

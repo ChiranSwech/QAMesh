@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import socket
 import threading
+import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from qamesh.core.contracts.engine import SessionLock
 from qamesh.core.execution.subprocess_utils import is_pid_alive
 
 
 def _lock_filename(resource_id: str) -> str:
-    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", resource_id).strip("_")[:100] or "lock"
-    return f"{safe}.lock"
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", resource_id).strip("_")[:88] or "lock"
+    digest = hashlib.sha256(resource_id.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}_{digest}.lock"
 
 
 class SessionLockError(Exception):
@@ -30,6 +35,7 @@ class SessionLockManager:
     def __init__(self, *, lock_dir: Path | None = None) -> None:
         self._guard = threading.Lock()
         self._owners: dict[str, str] = {}
+        self._owner_counts: dict[str, int] = {}
         self._lock_dir = lock_dir.resolve() if lock_dir is not None else None
 
     def _lock_path(self, resource_id: str) -> Path | None:
@@ -47,35 +53,68 @@ class SessionLockManager:
             return cast(dict[str, Any], raw)
         return None
 
+    @staticmethod
+    def _unlink_if_same_inode(lock_path: Path, expected_stat: os.stat_result) -> None:
+        with suppress(OSError):
+            current = lock_path.stat()
+            if (current.st_dev, current.st_ino) == (expected_stat.st_dev, expected_stat.st_ino):
+                lock_path.unlink(missing_ok=True)
+
     def _acquire_file_lock(self, lock_path: Path, resource_id: str, owner_id: str) -> None:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        current_host = socket.gethostname()
         payload = json.dumps(
             {
                 "resource_id": resource_id,
                 "owner_id": owner_id,
                 "pid": os.getpid(),
+                "hostname": current_host,
                 "acquired_at": datetime.now(UTC).isoformat(),
             }
         )
-        for _attempt in range(2):
+        for _attempt in range(3):
             try:
                 fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                        handle.write(payload)
+                except Exception:
+                    with suppress(OSError):
+                        lock_path.unlink(missing_ok=True)
+                    raise
                 return
             except FileExistsError:
+                try:
+                    existing_stat = lock_path.stat()
+                except FileNotFoundError:
+                    continue
+
+                raw_record = self._read_lock_record(lock_path)
+                if raw_record is None:
+                    # Brief pause in case creator just opened the file before writing payload
+                    time.sleep(0.05)
+                    raw_record = self._read_lock_record(lock_path)
+                    if raw_record is None:
+                        age = time.time() - existing_stat.st_mtime
+                        if age >= 0.5 or existing_stat.st_size == 0:
+                            self._unlink_if_same_inode(lock_path, existing_stat)
+                            continue
+
                 holder_owner = "unknown"
                 holder_pid: int | None = None
-                raw_record = self._read_lock_record(lock_path)
+                holder_host: str | None = None
                 if raw_record is not None:
                     holder_owner = str(raw_record.get("owner_id") or "unknown")
                     raw_pid = raw_record.get("pid")
                     holder_pid = int(raw_pid) if isinstance(raw_pid, int) else None
+                    raw_host = raw_record.get("hostname")
+                    holder_host = str(raw_host) if isinstance(raw_host, str) else None
 
-                if holder_pid is not None and not is_pid_alive(holder_pid):
-                    lock_path.unlink(missing_ok=True)
+                same_host = holder_host is None or holder_host == current_host
+                if same_host and holder_pid is not None and not is_pid_alive(holder_pid):
+                    self._unlink_if_same_inode(lock_path, existing_stat)
                     continue
-                if holder_pid == os.getpid() and holder_owner == owner_id:
+                if same_host and holder_pid == os.getpid() and holder_owner == owner_id:
                     return
                 raise SessionLockError(
                     f"Session '{resource_id}' is currently owned by '{holder_owner}' "
@@ -87,12 +126,16 @@ class SessionLockManager:
         if not lock_path.exists():
             return
         raw_record = self._read_lock_record(lock_path)
+        current_host = socket.gethostname()
         if raw_record is not None:
             holder_owner = str(raw_record.get("owner_id") or "")
             holder_pid = raw_record.get("pid")
+            holder_host = raw_record.get("hostname")
+            same_host = holder_host is None or holder_host == current_host
             if (
                 holder_owner
                 and holder_owner != owner_id
+                and same_host
                 and isinstance(holder_pid, int)
                 and is_pid_alive(holder_pid)
             ):
@@ -101,18 +144,47 @@ class SessionLockManager:
                 )
         lock_path.unlink(missing_ok=True)
 
-    def acquire(self, resource_id: str, owner_id: str) -> None:
+    def acquire(
+        self,
+        resource_id: str,
+        owner_id: str,
+        *,
+        wait_timeout_seconds: float = 0.0,
+    ) -> None:
         """Acquire exclusive ownership of a browser or device resource."""
-        with self._guard:
-            existing = self._owners.get(resource_id)
-            if existing is not None and existing != owner_id:
-                raise SessionLockError(
-                    f"Session '{resource_id}' is currently owned by '{existing}'"
-                )
-            lock_path = self._lock_path(resource_id)
-            if lock_path is not None:
-                self._acquire_file_lock(lock_path, resource_id, owner_id)
-            self._owners[resource_id] = owner_id
+        wait_deadline = (
+            time.monotonic() + max(0.0, wait_timeout_seconds)
+            if wait_timeout_seconds > 0.0
+            else None
+        )
+        delay = 0.02
+        while True:
+            try:
+                with self._guard:
+                    existing = self._owners.get(resource_id)
+                    if existing is not None:
+                        if existing == owner_id:
+                            self._owner_counts[resource_id] = (
+                                self._owner_counts.get(resource_id, 1) + 1
+                            )
+                            return
+                        raise SessionLockError(
+                            f"Session '{resource_id}' is currently owned by '{existing}'"
+                        )
+                    lock_path = self._lock_path(resource_id)
+                    if lock_path is not None:
+                        self._acquire_file_lock(lock_path, resource_id, owner_id)
+                    self._owners[resource_id] = owner_id
+                    self._owner_counts[resource_id] = 1
+                    return
+            except SessionLockError:
+                if wait_deadline is None:
+                    raise
+                rem = wait_deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise
+                time.sleep(min(delay, rem))
+                delay = min(0.1, delay * 1.5)
 
     def release(self, resource_id: str, owner_id: str) -> None:
         """Release ownership if held by the specified owner."""
@@ -127,9 +199,14 @@ class SessionLockManager:
                 raise SessionLockError(
                     f"Cannot release session '{resource_id}': owned by '{existing}'"
                 )
+            count = self._owner_counts.get(resource_id, 1) - 1
+            if count > 0:
+                self._owner_counts[resource_id] = count
+                return
             if lock_path is not None:
                 self._release_file_lock(lock_path, resource_id, owner_id)
             del self._owners[resource_id]
+            self._owner_counts.pop(resource_id, None)
 
     def current_owner(self, resource_id: str) -> str | None:
         """Return the current owner for a resource, if locked."""
@@ -139,21 +216,59 @@ class SessionLockManager:
                 return in_mem
             lock_path = self._lock_path(resource_id)
             if lock_path is not None and lock_path.is_file():
+                try:
+                    existing_stat = lock_path.stat()
+                except FileNotFoundError:
+                    return None
                 raw_record = self._read_lock_record(lock_path)
                 if raw_record is not None:
                     pid = raw_record.get("pid")
-                    if isinstance(pid, int) and not is_pid_alive(pid):
-                        lock_path.unlink(missing_ok=True)
+                    host = raw_record.get("hostname")
+                    same_host = host is None or host == socket.gethostname()
+                    if same_host and isinstance(pid, int) and not is_pid_alive(pid):
+                        self._unlink_if_same_inode(lock_path, existing_stat)
                         return None
                     return str(raw_record.get("owner_id") or "")
+                if (time.time() - existing_stat.st_mtime) >= 0.5 or existing_stat.st_size == 0:
+                    self._unlink_if_same_inode(lock_path, existing_stat)
                 return None
             return None
 
     @contextmanager
-    def hold(self, resource_id: str, owner_id: str) -> Generator[None]:
+    def hold(
+        self,
+        resource_id: str,
+        owner_id: str,
+        *,
+        wait_timeout_seconds: float = 0.0,
+    ) -> Generator[None]:
         """Context manager guaranteeing release of a session lock."""
-        self.acquire(resource_id, owner_id)
+        self.acquire(resource_id, owner_id, wait_timeout_seconds=wait_timeout_seconds)
         try:
             yield
         finally:
             self.release(resource_id, owner_id)
+
+
+@contextmanager
+def hold_session_lock(
+    locks: SessionLock | None,
+    resource_id: str,
+    owner_id: str,
+    *,
+    wait_timeout_seconds: float = 0.0,
+) -> Generator[None]:
+    """Acquire an optional SessionLock with bounded wait retries when supported."""
+    if locks is None:
+        yield
+        return
+    if isinstance(locks, SessionLockManager) and wait_timeout_seconds > 0.0:
+        with locks.hold(
+            resource_id,
+            owner_id,
+            wait_timeout_seconds=wait_timeout_seconds,
+        ):
+            yield
+        return
+    with locks.hold(resource_id, owner_id):
+        yield

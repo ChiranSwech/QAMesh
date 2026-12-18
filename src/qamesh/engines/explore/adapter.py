@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import threading
 import urllib.parse
 from concurrent.futures import (
     Future,
@@ -57,7 +58,8 @@ class ExplorationEngineAdapter:
     """Autonomous multi-device persona exploration, Visual QA, compilation, and replay."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -84,12 +86,14 @@ class ExplorationEngineAdapter:
         ExploreEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["explore_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("ExplorationEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("ExplorationEngineAdapter.execute called before setup()")
 
         opts = ExploreEngineOptions.model_validate(request.options)
         mode = self._resolve_mode(opts)
@@ -100,6 +104,7 @@ class ExplorationEngineAdapter:
         if mode == "replay":
             if not opts.replay_trace_path:
                 raise ValueError("Replay mode requires 'replay_trace_path'")
+            context.check_cancelled()
             trace_data = json.loads(Path(opts.replay_trace_path).read_text(encoding="utf-8"))
             trace = ExplorationTrace.model_validate(trace_data)
             ev = self._execute_replay(trace, opts, request, context, explore_root, root_span)
@@ -107,8 +112,6 @@ class ExplorationEngineAdapter:
             events = [ev]
         else:
             events = self._execute_swarm(mode, opts, request, context, explore_root, root_span)
-            for ev in events:
-                context.emit(ev)
 
         if any(e.status == EventStatus.ERROR for e in events):
             run_status = RunStatus.ERROR
@@ -353,7 +356,10 @@ class ExplorationEngineAdapter:
         if len(tasks) > 1 and opts.max_workers > 1:
             workers = min(opts.max_workers, len(tasks))
             ordered_events: list[EventSchemaV1 | None] = [None] * len(tasks)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            next_to_emit = 0
+            pool = ThreadPoolExecutor(max_workers=workers)
+            timed_out = False
+            try:
                 fut_to_idx: dict[Future[EventSchemaV1], int] = {
                     pool.submit(_run_one, task): idx for idx, task in enumerate(tasks)
                 }
@@ -362,19 +368,47 @@ class ExplorationEngineAdapter:
                     for fut in as_completed(fut_to_idx, timeout=pool_timeout):
                         idx = fut_to_idx[fut]
                         ordered_events[idx] = fut.result()
+                        while (
+                            next_to_emit < len(ordered_events)
+                            and ordered_events[next_to_emit] is not None
+                        ):
+                            ready_ev = ordered_events[next_to_emit]
+                            if ready_ev is not None:
+                                context.emit(ready_ev)
+                            next_to_emit += 1
                 except FuturesTimeoutError as exc:
+                    timed_out = True
                     context.trigger_cancel()
                     for pending_fut in fut_to_idx:
                         pending_fut.cancel()
                     raise TimeoutError(
                         "Parallel exploratory execution exceeded remaining run deadline"
                     ) from exc
+                except BaseException:
+                    timed_out = True
+                    context.trigger_cancel()
+                    for pending_fut in fut_to_idx:
+                        pending_fut.cancel()
+                    raise
+                finally:
+                    for idx in range(next_to_emit, len(ordered_events)):
+                        partial_ev = ordered_events[idx]
+                        if partial_ev is not None:
+                            context.emit(partial_ev)
+            finally:
+                pool.shutdown(wait=not timed_out, cancel_futures=True)
             return [ev for ev in ordered_events if ev is not None]
 
-        return [_run_one(t) for t in tasks]
+        emitted: list[EventSchemaV1] = []
+        for task in tasks:
+            ev = _run_one(task)
+            context.emit(ev)
+            emitted.append(ev)
+        return emitted
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["explore_teardown_ran"] = True
 
 

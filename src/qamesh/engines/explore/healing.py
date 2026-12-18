@@ -5,10 +5,14 @@ from __future__ import annotations
 import difflib
 import json
 import math
+import os
+import re
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from qamesh.core.execution.locks import SessionLockManager
 from qamesh.engines.explore.models import (
     CapturedExplorationStep,
     DOMCandidate,
@@ -213,18 +217,97 @@ def propose_non_silent_healing(
     )
 
 
+_CODE_EXTENSIONS: frozenset[str] = frozenset({".py", ".ts", ".js", ".tsx", ".jsx", ".mjs"})
+_STRING_LITERAL_RE = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+_VALID_HEALING_STATUSES: frozenset[str] = frozenset({"pending_approval", "approved"})
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _format_code_string_literal(value: str, preferred_quote: str) -> str:
+    if preferred_quote == '"' and '"' not in value and "\n" not in value and "\\" not in value:
+        return f'"{value}"'
+    if preferred_quote == "'" and "'" not in value and "\n" not in value and "\\" not in value:
+        return f"'{value}'"
+    # Fall back to safe single/double repr so quotes inside value stay syntactically valid
+    if "'" not in value and "\n" not in value and "\\" not in value:
+        return f"'{value}'"
+    return json.dumps(value)
+
+
+def _unescape_literal(raw_inner: str) -> str:
+    return raw_inner.replace(r"\"", '"').replace(r"\'", "'").replace(r"\\", "\\")
+
+
 def _locate_and_replace_selector(
     source_text: str,
     original_selector: str,
     proposed_selector: str,
+    *,
+    target_path: Path | None = None,
 ) -> str | None:
-    if original_selector in source_text:
-        return source_text.replace(original_selector, proposed_selector)
-    escaped_orig = json.dumps(original_selector)[1:-1]
-    escaped_prop = json.dumps(proposed_selector)[1:-1]
-    if escaped_orig != original_selector and escaped_orig in source_text:
-        return source_text.replace(escaped_orig, escaped_prop)
-    return None
+    if not original_selector:
+        return None
+    suffix = target_path.suffix.lower() if target_path is not None else ".py"
+    lines = source_text.splitlines(keepends=True)
+    replaced_count = 0
+    out_lines: list[str] = []
+
+    if suffix in {".yaml", ".yml"}:
+        selector_kv_re = re.compile(r"^(\s*(?:-\s+)?selector\s*:\s*)(.+?)(\r?\n?)$")
+        for line in lines:
+            match = selector_kv_re.match(line)
+            if match:
+                prefix, raw_val, eol = match.group(1), match.group(2).strip(), match.group(3)
+                unquoted = raw_val
+                if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in {"'", '"'}:
+                    unquoted = _unescape_literal(raw_val[1:-1])
+                if unquoted == original_selector:
+                    safe_val = json.dumps(proposed_selector)
+                    out_lines.append(f"{prefix}{safe_val}{eol}")
+                    replaced_count += 1
+                    continue
+            out_lines.append(line)
+    else:
+        for line in lines:
+            stripped = line.lstrip()
+            comment_prefix = "//" if suffix in {".ts", ".js", ".tsx", ".jsx", ".mjs"} else "#"
+            if stripped.startswith(comment_prefix):
+                out_lines.append(line)
+                continue
+
+            line_replaced = False
+
+            def _sub_literal(match: re.Match[str]) -> str:
+                nonlocal replaced_count, line_replaced
+                quote, inner = match.group(1), match.group(2)
+                if _unescape_literal(inner) == original_selector:
+                    replaced_count += 1
+                    line_replaced = True
+                    return _format_code_string_literal(proposed_selector, quote)
+                return match.group(0)
+
+            new_line = _STRING_LITERAL_RE.sub(_sub_literal, line)
+            out_lines.append(new_line if line_replaced else line)
+
+    if replaced_count == 0:
+        return None
+    return "".join(out_lines)
 
 
 def _resolve_target_within_root(target_file: Path, root_dir: Path) -> Path:
@@ -302,77 +385,94 @@ def apply_or_update_healing_proposal(
             "(approved=True)."
         )
 
-    selected = proposals[target_idx]
-    now_iso = datetime.now(UTC).isoformat()
+    lock_dir = root_dir.resolve() / ".qamesh" / ".locks"
+    locks = SessionLockManager(lock_dir=lock_dir)
+    lock_key = f"healing:{proposal_file.resolve()}"
 
-    applied = False
-    applied_target: str | None = selected.applied_target_file
-    updated_diff = selected.patch_diff
-
-    if decision == "rejected":
-        new_status: Literal["pending_approval", "approved", "applied", "rejected"] = "rejected"
-    else:
-        new_status = "approved"
-        if apply_patch:
-            candidate_target = target_file
-            if candidate_target is None:
-                inferred = (root_dir / selected.target_test).resolve()
-                if inferred.is_file() and inferred.is_relative_to(root_dir.resolve()):
-                    candidate_target = inferred
-            if candidate_target is None:
-                raise ValueError(
-                    "Applying a healing proposal requires --target-file pointing to an "
-                    "existing file under the workspace root."
-                )
-            resolved_target = _resolve_target_within_root(candidate_target, root_dir)
-            orig_text = resolved_target.read_text(encoding="utf-8")
-            patched_text = _locate_and_replace_selector(
-                orig_text,
-                selected.original_selector,
-                selected.proposed_selector,
+    with locks.hold(lock_key, actor, wait_timeout_seconds=5.0):
+        selected = proposals[target_idx]
+        if selected.status not in _VALID_HEALING_STATUSES:
+            raise ValueError(
+                f"Healing proposal '{selected.proposal_id}' is in terminal status "
+                f"'{selected.status}' and cannot be modified."
             )
-            if patched_text is None:
-                raise ValueError(
-                    f"Original selector {selected.original_selector!r} was not found in "
-                    f"'{resolved_target}'."
-                )
-            resolved_target.write_text(patched_text, encoding="utf-8")
-            diff_lines = difflib.unified_diff(
-                orig_text.splitlines(keepends=True),
-                patched_text.splitlines(keepends=True),
-                fromfile=f"a/{resolved_target.name}",
-                tofile=f"b/{resolved_target.name}",
+        if decision == "rejected" and selected.status != "pending_approval":
+            raise ValueError(
+                f"Only 'pending_approval' proposals can be rejected "
+                f"(current status: '{selected.status}')."
             )
-            rendered_diff = "".join(diff_lines)
-            if rendered_diff:
-                updated_diff = rendered_diff
-            new_status = "applied"
-            applied = True
-            applied_target = str(resolved_target)
 
-    updated = selected.model_copy(
-        update={
-            "status": new_status,
-            "approved_by": actor,
-            "approved_at": now_iso,
-            "applied_target_file": applied_target,
-            "patch_diff": updated_diff,
-            "original_failure_preserved": True,
-        }
-    )
-    proposals[target_idx] = updated
+        now_iso = datetime.now(UTC).isoformat()
 
-    if container_kind == "single":
-        out_payload: Any = updated.model_dump(mode="json")
-    elif container_kind == "list":
-        out_payload = [p.model_dump(mode="json") for p in proposals]
-    else:
-        assert wrapped_payload is not None
-        wrapped_payload["healing_proposals"] = [p.model_dump(mode="json") for p in proposals]
-        wrapped_payload["original_failure_preserved"] = True
-        out_payload = wrapped_payload
+        applied = False
+        applied_target: str | None = selected.applied_target_file
+        updated_diff = selected.patch_diff
 
-    proposal_file.write_text(json.dumps(out_payload, indent=2, default=str), encoding="utf-8")
+        if decision == "rejected":
+            new_status: Literal["pending_approval", "approved", "applied", "rejected"] = "rejected"
+        else:
+            new_status = "approved"
+            if apply_patch:
+                candidate_target = target_file
+                if candidate_target is None:
+                    inferred = (root_dir / selected.target_test).resolve()
+                    if inferred.is_file() and inferred.is_relative_to(root_dir.resolve()):
+                        candidate_target = inferred
+                if candidate_target is None:
+                    raise ValueError(
+                        "Applying a healing proposal requires --target-file pointing to an "
+                        "existing file under the workspace root."
+                    )
+                resolved_target = _resolve_target_within_root(candidate_target, root_dir)
+                orig_text = resolved_target.read_text(encoding="utf-8")
+                patched_text = _locate_and_replace_selector(
+                    orig_text,
+                    selected.original_selector,
+                    selected.proposed_selector,
+                    target_path=resolved_target,
+                )
+                if patched_text is None:
+                    raise ValueError(
+                        f"Original selector {selected.original_selector!r} was not found as a "
+                        f"complete selector literal in '{resolved_target}'."
+                    )
+                _atomic_write_text(resolved_target, patched_text)
+                diff_lines = difflib.unified_diff(
+                    orig_text.splitlines(keepends=True),
+                    patched_text.splitlines(keepends=True),
+                    fromfile=f"a/{resolved_target.name}",
+                    tofile=f"b/{resolved_target.name}",
+                )
+                rendered_diff = "".join(diff_lines)
+                if rendered_diff:
+                    updated_diff = rendered_diff
+                new_status = "applied"
+                applied = True
+                applied_target = str(resolved_target)
+
+        updated = selected.model_copy(
+            update={
+                "status": new_status,
+                "approved_by": actor,
+                "approved_at": now_iso,
+                "applied_target_file": applied_target,
+                "patch_diff": updated_diff,
+                "original_failure_preserved": True,
+            }
+        )
+        proposals[target_idx] = updated
+
+        if container_kind == "single":
+            out_payload: Any = updated.model_dump(mode="json")
+        elif container_kind == "list":
+            out_payload = [p.model_dump(mode="json") for p in proposals]
+        else:
+            assert wrapped_payload is not None
+            wrapped_payload["healing_proposals"] = [p.model_dump(mode="json") for p in proposals]
+            wrapped_payload["original_failure_preserved"] = True
+            out_payload = wrapped_payload
+
+        _atomic_write_text(proposal_file, json.dumps(out_payload, indent=2, default=str))
 
     return {
         "proposal_id": updated.proposal_id,

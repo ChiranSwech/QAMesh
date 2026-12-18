@@ -5,11 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from qamesh.core.config import redact_secrets
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -29,9 +32,13 @@ from qamesh.core.events.schema_v1 import (
     new_span_id,
 )
 from qamesh.core.events.trace import (
+    TRACEPARENT_HEADER,
+    TRACESTATE_HEADER,
+    extract_origin,
     format_traceparent,
     format_tracestate,
     inject_traceparent_headers,
+    should_propagate_trace,
 )
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.plugins.hookspecs import hookimpl
@@ -95,7 +102,8 @@ class ApiEngineAdapter:
     """Dual-mode API engine adapter supporting declarative HTTPX checks and pytest suites."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -120,12 +128,14 @@ class ApiEngineAdapter:
         ApiEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["api_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("ApiEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("ApiEngineAdapter.execute called before setup()")
 
         opts = ApiEngineOptions.model_validate(request.options)
         resolved_mode = self._resolve_mode(opts)
@@ -156,7 +166,8 @@ class ApiEngineAdapter:
         return self._execute_httpx_specs(opts, request, context)
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["api_teardown_ran"] = True
 
     @staticmethod
@@ -216,29 +227,60 @@ class ApiEngineAdapter:
                 summary={"mode": "httpx", "executed": 0, "skipped": 1},
             )
 
+        allowed_origins: set[str] = {
+            origin
+            for item in [opts.base_url, *opts.trace_propagate_origins, *(s.url for s in specs)]
+            if (origin := extract_origin(item)) is not None
+        }
+
+        def _strip_off_origin_trace(req: Any) -> None:
+            if not opts.propagate_traceparent or not opts.follow_redirects:
+                return
+            if not should_propagate_trace(
+                str(req.url),
+                allowed_origins,
+                opts.trace_propagate_all,
+            ):
+                if TRACEPARENT_HEADER in req.headers:
+                    del req.headers[TRACEPARENT_HEADER]
+                if TRACESTATE_HEADER in req.headers:
+                    del req.headers[TRACESTATE_HEADER]
+
+        rem_client = context.remaining_timeout(opts.timeout_seconds)
+        effective_client_timeout = (
+            max(0.001, rem_client) if rem_client is not None else opts.timeout_seconds
+        )
         client_kwargs: dict[str, Any] = {
             "headers": dict(opts.default_headers),
-            "timeout": opts.timeout_seconds,
+            "timeout": effective_client_timeout,
             "verify": opts.verify_ssl,
             "follow_redirects": opts.follow_redirects,
+            "event_hooks": {"request": [_strip_off_origin_trace]},
         }
         if opts.base_url:
             client_kwargs["base_url"] = opts.base_url
 
         with httpx.Client(**client_kwargs) as client:
-            for spec in specs:
-                context.check_cancelled()
-                ev = self._run_single_request(
-                    client=client,
-                    spec=spec,
-                    opts=opts,
-                    request=request,
-                    context=context,
-                    root_span=root_span,
-                    variables=extracted_vars,
-                )
-                context.emit(ev)
-                events.append(ev)
+            unregister_cancel = context.register_cancel_hook(client.close)
+            try:
+                for spec in specs:
+                    context.check_cancelled()
+                    rem_loop = context.remaining_timeout()
+                    if rem_loop is not None and rem_loop <= 0.0:
+                        raise TimeoutError("API execution exceeded remaining run deadline")
+                    ev = self._run_single_request(
+                        client=client,
+                        spec=spec,
+                        opts=opts,
+                        request=request,
+                        context=context,
+                        root_span=root_span,
+                        variables=extracted_vars,
+                    )
+                    context.emit(ev)
+                    events.append(ev)
+            finally:
+                unregister_cancel()
 
         if any(ev.status == EventStatus.ERROR for ev in events):
             run_status = RunStatus.ERROR
@@ -270,20 +312,44 @@ class ApiEngineAdapter:
         variables: dict[str, Any],
     ) -> EventSchemaV1:
         span_id = new_span_id()
-        traceparent = format_traceparent(request.trace_id, span_id)
+        traceparent = (
+            format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
+        )
         tracestate = format_tracestate(request.run_id)
         started_at = datetime.now(UTC)
 
         resolved_url = str(_interpolate_value(spec.url, variables))
         resolved_headers = _interpolate_value(dict(spec.headers), variables)
         if opts.propagate_traceparent:
-            resolved_headers = inject_traceparent_headers(
-                resolved_headers,
-                request.trace_id,
-                span_id,
-                tracestate=tracestate,
-                overwrite=False,
+            resolved_origin = extract_origin(
+                resolved_url if resolved_url.startswith(("http://", "https://")) else opts.base_url
             )
+            spec_origins: set[str] = {
+                origin
+                for item in [opts.base_url, *opts.trace_propagate_origins, resolved_origin]
+                if (origin := extract_origin(item)) is not None
+            }
+            target_full_url = (
+                resolved_url
+                if resolved_url.startswith(("http://", "https://"))
+                else (
+                    f"{opts.base_url.rstrip('/')}/{resolved_url.lstrip('/')}"
+                    if opts.base_url
+                    else resolved_url
+                )
+            )
+            if (
+                opts.trace_propagate_all
+                or not opts.trace_propagate_origins
+                or should_propagate_trace(target_full_url, spec_origins, opts.trace_propagate_all)
+            ):
+                resolved_headers = inject_traceparent_headers(
+                    resolved_headers,
+                    request.trace_id,
+                    span_id,
+                    tracestate=tracestate,
+                    overwrite=False,
+                )
         resolved_params = _interpolate_value(dict(spec.params), variables)
         resolved_json = (
             _interpolate_value(spec.json_body, variables) if spec.json_body is not None else None
@@ -368,6 +434,11 @@ class ApiEngineAdapter:
             )
 
         except Exception as exc:
+            rem_left = context.remaining_timeout()
+            if context.cancel_event.is_set():
+                context.check_cancelled()
+            if rem_left is not None and rem_left <= 0.0 and "timeout" in type(exc).__name__.lower():
+                raise TimeoutError(redact_text(str(exc))) from exc
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             ended_at = datetime.now(UTC)
             metrics["latency_ms"] = round(elapsed_ms, 3)
@@ -375,14 +446,17 @@ class ApiEngineAdapter:
                 err_path = context.artifacts_dir / f"{_safe_slug(spec.name)}_{span_id}_error.json"
                 err_path.write_text(
                     json.dumps(
-                        {
-                            "method": spec.method,
-                            "url": resolved_url,
-                            "request_traceparent": traceparent,
-                            "error_type": type(exc).__name__,
-                            "message": str(exc),
-                        },
+                        redact_secrets(
+                            {
+                                "method": spec.method,
+                                "url": resolved_url,
+                                "request_traceparent": traceparent,
+                                "error_type": type(exc).__name__,
+                                "message": str(exc),
+                            }
+                        ),
                         indent=2,
+                        default=str,
                     ),
                     encoding="utf-8",
                 )
@@ -398,7 +472,7 @@ class ApiEngineAdapter:
             status = EventStatus.FAILED
             error_obj = ExecutionError(
                 error_type=type(exc).__name__,
-                message=str(exc) or f"HTTP request failed for {spec.name}",
+                message=redact_text(str(exc)) or f"HTTP request failed for {spec.name}",
             )
 
         return EventSchemaV1(

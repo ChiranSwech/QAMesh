@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
+import tempfile
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -102,7 +105,91 @@ class QAMeshMCPService:
             self._root_dir = Path.cwd().resolve()
 
         self._profile_override = permission_profile
+        self._explicit_locks = session_locks is not None
         self._session_locks = session_locks or SessionLockManager()
+
+    def _locks_for_cfg(self, resolved_cfg: QAMeshConfig) -> SessionLockManager:
+        if self._explicit_locks:
+            return self._session_locks
+        lock_dir = resolved_cfg.execution.artifacts_dir.parent / ".locks"
+        return SessionLockManager(lock_dir=lock_dir)
+
+    def _validate_mcp_options(
+        self,
+        options_override: Mapping[str, Any] | None,
+        *,
+        policy: ExecutionPolicy,
+        artifacts_root: Path,
+        operation: str,
+    ) -> None:
+        if options_override is None:
+            return
+        policy.validate_options_override(options_override, operation=operation)
+        path_keys_workspace_only = {"ts_project_dir", "pytest_paths", "storage_state_path"}
+        path_keys_workspace_or_artifacts = {
+            "script_path",
+            "deepeval_report_path",
+            "ragas_report_path",
+            "promptfoo_report_path",
+            "replay_trace_path",
+            "baseline_screenshot_path",
+        }
+        url_http_keys = {"base_url", "url", "target_url", "start_urls"}
+        url_ws_keys = {"ws_url", "mobile_ws_url"}
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, Mapping):
+                mapping = cast(Mapping[object, object], node)
+                for raw_k, raw_v in mapping.items():
+                    key = str(raw_k).lower().replace("-", "_")
+                    if raw_v is None:
+                        continue
+                    if key in path_keys_workspace_only:
+                        items = raw_v if isinstance(raw_v, (list, tuple)) else [raw_v]
+                        for item in items:
+                            if item is not None:
+                                self._resolve_confined_path(
+                                    str(item),
+                                    allowed_roots=(self._root_dir,),
+                                    label=key,
+                                )
+                    elif key in path_keys_workspace_or_artifacts:
+                        self._resolve_confined_path(
+                            str(raw_v),
+                            allowed_roots=(self._root_dir, artifacts_root),
+                            label=key,
+                        )
+                    elif key in url_http_keys:
+                        items = raw_v if isinstance(raw_v, (list, tuple)) else [raw_v]
+                        for item in items:
+                            if isinstance(item, str):
+                                policy.validate_url_scheme(item, allow_ws=False, label=key)
+                    elif key in url_ws_keys and isinstance(raw_v, str):
+                        policy.validate_url_scheme(raw_v, allow_ws=True, label=key)
+                    else:
+                        _walk(raw_v)
+            elif isinstance(node, (list, tuple)):
+                for item in cast(list[object] | tuple[object, ...], node):
+                    _walk(item)
+
+        _walk(options_override)
+
+    @staticmethod
+    def _atomic_write(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
 
     @property
     def root_dir(self) -> Path:
@@ -147,7 +234,14 @@ class QAMeshMCPService:
         allowed_roots: tuple[Path, ...],
         label: str,
     ) -> Path:
-        candidate = Path(raw_path)
+        raw_str = str(raw_path)
+        if not raw_str or "\x00" in raw_str:
+            raise ValueError(f"{label} contains an invalid empty or NUL path")
+        # Reject Windows NTFS Alternate Data Streams (e.g. foo.txt:hidden)
+        drive_split = os.path.splitdrive(raw_str)[1]
+        if ":" in drive_split:
+            raise ValueError(f"{label} contains disallowed stream separator ':' in '{raw_str}'")
+        candidate = Path(raw_str)
         resolved = (
             candidate.resolve()
             if candidate.is_absolute()
@@ -307,14 +401,19 @@ class QAMeshMCPService:
         cfg, policy, _, registry, store = self._open_runtime()
         try:
             policy.require_execute("run_suite")
-            policy.validate_options_override(options_override, operation="run_suite")
             resolved_timeout = policy.resolve_timeout(timeout_seconds)
             resolved_cfg = self._with_resolved_storage(cfg)
+            self._validate_mcp_options(
+                options_override,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="run_suite",
+            )
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             overrides = (
                 cast(dict[str, dict[str, object]], options_override)
@@ -346,7 +445,6 @@ class QAMeshMCPService:
         cfg, policy, _, registry, store = self._open_runtime()
         try:
             policy.require_execute("run_test")
-            policy.validate_options_override(options_override, operation="run_test")
             if not test_filter.strip():
                 raise ValueError("test_filter must be a non-empty string")
             resolved_timeout = policy.resolve_timeout(timeout_seconds)
@@ -357,13 +455,18 @@ class QAMeshMCPService:
                 if engine is None:
                     raise ValueError("Specify 'engine' when supplying options_override to run_test")
                 scoped_overrides = {engine: cast(dict[str, object], options_override)}
-                policy.validate_options_override(scoped_overrides, operation="run_test")
+                self._validate_mcp_options(
+                    scoped_overrides,
+                    policy=policy,
+                    artifacts_root=resolved_cfg.execution.artifacts_dir,
+                    operation="run_test",
+                )
 
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=[engine] if engine else None,
@@ -415,11 +518,17 @@ class QAMeshMCPService:
                 api_options["base_url"] = base_url
 
             overrides = {"api": api_options} if api_options else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="run_api_tests",
+            )
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["api"],
@@ -463,11 +572,17 @@ class QAMeshMCPService:
                 mobile_opts["ws_url"] = ws_url
 
             overrides = {"mobile": mobile_opts} if mobile_opts else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="run_mobile_suite",
+            )
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["mobile"],
@@ -522,11 +637,17 @@ class QAMeshMCPService:
                 a11y_opts["thresholds"] = thresholds
 
             overrides = {"accessibility": a11y_opts} if a11y_opts else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="scan_accessibility",
+            )
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["accessibility"],
@@ -580,12 +701,18 @@ class QAMeshMCPService:
             if global_thresholds is not None:
                 k6_opts["global_thresholds"] = global_thresholds
             overrides = {"k6": k6_opts} if k6_opts else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="run_k6_profile",
+            )
 
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["k6"],
@@ -624,12 +751,18 @@ class QAMeshMCPService:
             if pass_threshold is not None:
                 eval_opts["pass_threshold"] = pass_threshold
             overrides = {"evals": eval_opts} if eval_opts else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="run_llm_evals",
+            )
 
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["evals"],
@@ -676,12 +809,18 @@ class QAMeshMCPService:
             if fail_on_visual_issues is not None:
                 exp_opts["fail_on_visual_issues"] = fail_on_visual_issues
             overrides = {"explore": exp_opts} if exp_opts else None
+            self._validate_mcp_options(
+                overrides,
+                policy=policy,
+                artifacts_root=resolved_cfg.execution.artifacts_dir,
+                operation="explore_device",
+            )
 
             runner = ExecutionRunner(
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["explore"],
@@ -743,7 +882,7 @@ class QAMeshMCPService:
                 config=resolved_cfg,
                 registry=registry,
                 store=store,
-                session_locks=self._session_locks,
+                session_locks=self._locks_for_cfg(resolved_cfg),
             )
             run_record, events = runner.run(
                 engines=["explore"],
@@ -825,8 +964,7 @@ class QAMeshMCPService:
                 allowed_roots=(self._root_dir,),
                 label="output_path",
             )
-            resolved_out.parent.mkdir(parents=True, exist_ok=True)
-            resolved_out.write_text(rendered, encoding="utf-8")
+            self._atomic_write(resolved_out, rendered)
             written_to = str(resolved_out)
 
         return {
@@ -922,12 +1060,15 @@ class QAMeshMCPService:
         cfg, _, _, _, store = self._open_runtime()
         try:
             limit = max_excerpt_bytes or min(16384, cfg.mcp.max_evidence_bytes)
+            artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
             inspection = inspect_failure_event(
                 store,
                 run_id=run_id,
                 event_id=event_id,
                 fingerprint=fingerprint,
                 max_excerpt_bytes=limit,
+                root_dir=self._root_dir,
+                allowed_dirs=(self._root_dir, artifacts_root),
             )
             return inspection.model_dump(mode="json")
         finally:
@@ -941,11 +1082,14 @@ class QAMeshMCPService:
     ) -> dict[str, Any]:
         cfg, _, _, _, store = self._open_runtime()
         try:
+            artifacts_root = self._resolve_path(cfg.execution.artifacts_dir)
             correlated = correlate_trace_evidence(
                 store,
                 run_id=run_id,
                 trace_id=trace_id,
                 max_excerpt_bytes=min(8192, cfg.mcp.max_evidence_bytes),
+                root_dir=self._root_dir,
+                allowed_dirs=(self._root_dir, artifacts_root),
             )
             return correlated.model_dump(mode="json")
         finally:
@@ -1201,8 +1345,15 @@ class QAMeshMCPService:
                     allowed_roots=(self._root_dir, artifacts_root),
                     label="output_path",
                 )
-                resolved_out.parent.mkdir(parents=True, exist_ok=True)
-                resolved_out.write_text(redact_text(content), encoding="utf-8")
+                in_artifacts = (
+                    resolved_out == artifacts_root or artifacts_root in resolved_out.parents
+                )
+                allowed_suffixes = {".md", ".markdown", ".txt", ".json", ".html"}
+                if not in_artifacts and resolved_out.suffix.lower() not in allowed_suffixes:
+                    policy.require_author("open_report(non_report_file=...)")
+                if not in_artifacts and resolved_out.exists():
+                    policy.require_author("open_report(overwrite_workspace_file=...)")
+                self._atomic_write(resolved_out, redact_text(content))
                 written_to = str(resolved_out)
 
             return {

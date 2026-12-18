@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { EventSchemaV1, QualityTrends } from "../api/types";
 import {
   buildLayerBreakdownOption,
+  buildStatusBreakdownOption,
   buildTimelineChartOption,
   buildTrendsChartOption,
+  computeDurationStats,
   computeTimelineItems,
   formatDuration,
   statusColor,
@@ -123,5 +125,77 @@ describe("chartData utilities", () => {
     const series = chart.series as Array<{ data: unknown[] }>;
     expect(series).toHaveLength(2);
     expect(series[1].data).toHaveLength(2);
+  });
+
+  it("escapes HTML in timeline tooltip formatter and computes P95 and status breakdown", () => {
+    const xssEvents: EventSchemaV1[] = [
+      {
+        schema_version: "1.0.0",
+        event_id: "ev_xss",
+        run_id: "r1",
+        trace_id: "a".repeat(32),
+        span_id: "1".repeat(16),
+        parent_span_id: null,
+        engine_name: "<script>alert(1)</script>",
+        layer: "web",
+        suite_name: "suite",
+        test_case: '<img src=x onerror="alert(2)">',
+        status: "warn",
+        started_at: "2026-03-01T10:00:00.000Z",
+        ended_at: "2026-03-01T10:00:00.050Z",
+        duration_ms: 50,
+        environment: "test",
+        device_info: {},
+        metrics: {},
+        evidence: [],
+        error: null,
+        error_fingerprint: null,
+        tags: [],
+        metadata: {},
+      },
+      {
+        schema_version: "1.0.0",
+        event_id: "ev_slow",
+        run_id: "r1",
+        trace_id: "a".repeat(32),
+        span_id: "2".repeat(16),
+        parent_span_id: null,
+        engine_name: "api",
+        layer: "api",
+        suite_name: "suite",
+        test_case: "slow_test",
+        status: "passed",
+        started_at: "2026-03-01T10:00:00.100Z",
+        ended_at: "2026-03-01T10:00:00.500Z",
+        duration_ms: 400,
+        environment: "test",
+        device_info: {},
+        metrics: {},
+        evidence: [],
+        error: null,
+        error_fingerprint: null,
+        tags: [],
+        metadata: {},
+      },
+    ];
+
+    const chart = buildTimelineChartOption(xssEvents);
+    const tooltip = chart.tooltip as { formatter?: (params: unknown) => string };
+    const htmlOut = tooltip.formatter?.({ dataIndex: 0 }) ?? "";
+    expect(htmlOut).not.toContain("<script>");
+    expect(htmlOut).not.toContain("<img");
+    expect(htmlOut).toContain("&lt;script&gt;");
+
+    const stats = computeDurationStats(xssEvents);
+    expect(stats.avgMs).toBe(225);
+    expect(stats.p95Ms).toBe(400);
+    expect(stats.maxMs).toBe(400);
+
+    const donut = buildStatusBreakdownOption(xssEvents);
+    const series = donut.series as Array<{ data: Array<{ name: string; value: number }> }>;
+    expect(series[0].data).toEqual([
+      { name: "PASSED", value: 1, itemStyle: { color: "#10b981" } },
+      { name: "WARN", value: 1, itemStyle: { color: "#eab308" } },
+    ]);
   });
 });

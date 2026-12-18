@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
-from contextlib import nullcontext, suppress
+import threading
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from qamesh.core.events.trace import (
     should_propagate_trace,
 )
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.locks import hold_session_lock
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines._pytest_bridge import run_pytest_suite
 from qamesh.engines.playwright.models import (
@@ -81,7 +83,8 @@ class PlaywrightEngineAdapter:
     """Multi-mode Playwright adapter for native Python, pytest, and JS/TS test suites."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -107,12 +110,14 @@ class PlaywrightEngineAdapter:
         PlaywrightEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["playwright_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("PlaywrightEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("PlaywrightEngineAdapter.execute called before setup()")
 
         opts = PlaywrightEngineOptions.model_validate(request.options)
         resolved_mode = self._resolve_mode(opts)
@@ -126,9 +131,13 @@ class PlaywrightEngineAdapter:
             lock_resource = f"playwright:ts:{Path(opts.ts_project_dir).resolve()}"
 
         lock_ctx = (
-            context.session_locks.hold(lock_resource, context.run_id)
-            if context.session_locks is not None and lock_resource is not None
-            else nullcontext()
+            hold_session_lock(
+                context.session_locks,
+                lock_resource,
+                context.run_id,
+            )
+            if lock_resource is not None
+            else hold_session_lock(None, "", context.run_id)
         )
 
         with lock_ctx:
@@ -156,6 +165,12 @@ class PlaywrightEngineAdapter:
                     extra_env["QAMESH_PLAYWRIGHT_EXECUTABLE"] = opts.executable_path
                 if opts.channel:
                     extra_env["QAMESH_PLAYWRIGHT_CHANNEL"] = opts.channel
+                if opts.trace_propagate_origins:
+                    extra_env["QAMESH_TRACE_PROPAGATE_ORIGINS"] = ",".join(
+                        opts.trace_propagate_origins
+                    )
+                if opts.trace_propagate_all:
+                    extra_env["QAMESH_TRACE_PROPAGATE_ALL"] = "1"
                 return run_pytest_suite(
                     engine_name=self.metadata.name,
                     layer=self.metadata.layer,
@@ -177,7 +192,8 @@ class PlaywrightEngineAdapter:
             return self._execute_native_scenarios(opts, request, context)
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["playwright_teardown_ran"] = True
 
     @staticmethod
@@ -319,7 +335,9 @@ class PlaywrightEngineAdapter:
         root_span: str,
     ) -> EventSchemaV1:
         span_id = new_span_id()
-        traceparent = format_traceparent(request.trace_id, span_id)
+        traceparent = (
+            format_traceparent(request.trace_id, span_id) if opts.propagate_traceparent else None
+        )
         tracestate = format_tracestate(request.run_id)
         slug = _safe_slug(scenario.name)
         started_at = datetime.now(UTC)
@@ -372,7 +390,7 @@ class PlaywrightEngineAdapter:
                 ):
                     headers = dict(pw_request.headers)
                     lower_keys = {k.lower() for k in headers}
-                    if TRACEPARENT_HEADER not in lower_keys:
+                    if TRACEPARENT_HEADER not in lower_keys and traceparent is not None:
                         headers[TRACEPARENT_HEADER] = traceparent
                     if TRACESTATE_HEADER not in lower_keys:
                         headers[TRACESTATE_HEADER] = tracestate
@@ -436,6 +454,8 @@ class PlaywrightEngineAdapter:
         page.on("console", _on_console)
         page.on("pageerror", _on_page_error)
 
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
         actions_executed = 0
         status = EventStatus.PASSED
         error_obj: ExecutionError | None = None
@@ -450,10 +470,19 @@ class PlaywrightEngineAdapter:
 
             for step_idx, step in enumerate(actions_to_run, start=1):
                 context.check_cancelled()
+                step_rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+                if step_rem_s is not None and step_rem_s <= 0.0:
+                    raise TimeoutError("Playwright scenario exceeded remaining run deadline")
+                step_timeout_ms = (
+                    max(1, round(step_rem_s * 1000.0))
+                    if step_rem_s is not None
+                    else opts.timeout_ms
+                )
+                page.set_default_timeout(step_timeout_ms)
                 execute_web_action(
                     page=page,
                     step=step,
-                    default_timeout_ms=effective_timeout_ms,
+                    default_timeout_ms=step_timeout_ms,
                     artifacts_dir=context.artifacts_dir,
                     slug=slug,
                     span_id=span_id,
@@ -474,7 +503,10 @@ class PlaywrightEngineAdapter:
                 thresholds = A11yRuleThresholds()
                 audit = audit_playwright_page(page, thresholds=thresholds)
                 a11y_path = context.artifacts_dir / f"{slug}_{span_id}_accessibility.json"
-                a11y_path.write_text(json.dumps(audit, indent=2, default=str), encoding="utf-8")
+                a11y_path.write_text(
+                    json.dumps(redact_secrets(audit), indent=2, default=str),
+                    encoding="utf-8",
+                )
                 explicit_evidence.append(
                     EvidenceRef(
                         kind=EvidenceKind.ACCESSIBILITY_TREE,
@@ -496,10 +528,16 @@ class PlaywrightEngineAdapter:
         except (TimeoutError, InterruptedError):
             raise
         except Exception as exc:
+            rem_left = context.remaining_timeout()
+            if context.cancel_event.is_set() or (
+                isinstance(exc, PlaywrightTimeoutError) and rem_left is not None and rem_left <= 0.0
+            ):
+                context.check_cancelled()
+                raise TimeoutError(redact_text(str(exc))) from exc
             status = EventStatus.FAILED
             error_obj = ExecutionError(
                 error_type=type(exc).__name__,
-                message=str(exc) or f"Playwright scenario '{scenario.name}' failed",
+                message=redact_text(str(exc)) or f"Playwright scenario '{scenario.name}' failed",
             )
         finally:
             ended_at = datetime.now(UTC)

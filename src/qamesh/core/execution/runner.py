@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from qamesh.core.config.models import QAMeshConfig
 from qamesh.core.contracts.engine import (
@@ -32,7 +35,7 @@ from qamesh.core.events.trace import is_valid_trace_id
 from qamesh.core.execution.context import new_run_id, prepare_artifacts_dir
 from qamesh.core.execution.locks import SessionLockManager
 from qamesh.core.plugins.registry import PluginRegistry
-from qamesh.core.storage.base import RunStore
+from qamesh.core.storage.base import RunStore, StorageError
 
 logger = logging.getLogger("qamesh.runner")
 
@@ -157,6 +160,10 @@ class ExecutionRunner:
                 f"Invalid W3C trace_id '{trace_id}': must be 32 non-zero lowercase hex chars"
             )
         self._store.initialize()
+        recover_fn = getattr(self._store, "recover_stale_runs", None)
+        if callable(recover_fn):
+            with suppress(StorageError):
+                recover_fn()
         engine_specs = self._resolve_engine_specs(
             requested=engines,
             engine_options_override=engine_options_override,
@@ -184,6 +191,7 @@ class ExecutionRunner:
             started_at=started_at,
             metadata={
                 "pid": os.getpid(),
+                "hostname": socket.gethostname(),
                 "deadline_at": deadline_at.isoformat(),
                 "timeout_seconds": effective_timeout,
             },
@@ -192,6 +200,19 @@ class ExecutionRunner:
 
         all_events: list[EventSchemaV1] = []
         saw_engine_crash = False
+        active_contexts: list[EngineContext] = []
+        prev_sigterm: Any = None
+        installed_sigterm = False
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+
+            def _handle_sigterm(signum: int, _frame: Any) -> None:
+                for active_ctx in list(active_contexts):
+                    active_ctx.trigger_cancel()
+                raise KeyboardInterrupt(f"Execution terminated by signal {signum}")
+
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
 
         try:
             for adapter, merged_options in engine_specs:
@@ -248,7 +269,8 @@ class ExecutionRunner:
                             ),
                         ),
                     )
-                    _record_event(timeout_event)
+                    with suppress(StorageError):
+                        _record_event(timeout_event)
                     all_events.extend(engine_events)
                     break
 
@@ -263,6 +285,7 @@ class ExecutionRunner:
                     ai_providers=enabled_providers,
                     deadline_monotonic=deadline_monotonic,
                 )
+                active_contexts[:] = [context]
                 request = ExecutionRequest(
                     run_id=run_id,
                     trace_id=resolved_trace_id,
@@ -340,7 +363,8 @@ class ExecutionRunner:
                                     ),
                                 ),
                             )
-                            _record_event(timeout_event)
+                            with suppress(StorageError):
+                                _record_event(timeout_event)
                     elif exc_holder:
                         raised_exc = exc_holder[0]
                         if isinstance(raised_exc, KeyboardInterrupt):
@@ -363,7 +387,8 @@ class ExecutionRunner:
                                 message=redact_text(str(raised_exc)) or "Unhandled engine error",
                             ),
                         )
-                        _record_event(crash_event)
+                        with suppress(StorageError):
+                            _record_event(crash_event)
                     elif result_holder:
                         result = result_holder[0]
                         for ev in result.events:
@@ -375,6 +400,11 @@ class ExecutionRunner:
                     saw_engine_crash = True
                     context.trigger_cancel()
                     worker_done.wait(timeout=0.5)
+                    if result_holder:
+                        res = result_holder[0]
+                        for ev in res.events:
+                            with suppress(StorageError):
+                                _record_event(ev)
                     interrupted_event = EventSchemaV1(
                         run_id=run_id,
                         trace_id=resolved_trace_id,
@@ -389,7 +419,8 @@ class ExecutionRunner:
                             message=f"Execution of engine '{name}' was interrupted",
                         ),
                     )
-                    _record_event(interrupted_event)
+                    with suppress(StorageError):
+                        _record_event(interrupted_event)
                     raise
                 finally:
                     try:
@@ -411,8 +442,10 @@ class ExecutionRunner:
                                 message=redact_text(str(teardown_exc)) or "Engine teardown failed",
                             ),
                         )
-                        _record_event(teardown_event)
+                        with suppress(StorageError):
+                            _record_event(teardown_event)
                     finally:
+                        active_contexts.clear()
                         with emit_lock:
                             closed_event.set()
                             all_events.extend(engine_events)
@@ -435,9 +468,15 @@ class ExecutionRunner:
                     forced_status=RunStatus.INTERRUPTED,
                 )
             )
-            self._store.update_run(interrupted_run)
+            try:
+                self._store.update_run(interrupted_run)
+            except StorageError:
+                logger.exception("Failed to persist interrupted run state for '%s'", run_id)
             self._dispatch_notifications(interrupted_run, safe_events)
             raise
+        finally:
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
         ended_at = datetime.now(UTC)
         safe_events = [redact_event(ev) for ev in all_events]
@@ -461,6 +500,7 @@ class ExecutionRunner:
         failed = sum(1 for ev in events if ev.status == EventStatus.FAILED)
         skipped = sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
         errored = sum(1 for ev in events if ev.status == EventStatus.ERROR)
+        warn_count = sum(1 for ev in events if ev.status == EventStatus.WARN)
 
         if forced_status is not None:
             status = forced_status
@@ -473,6 +513,8 @@ class ExecutionRunner:
 
         duration_ms = round(max(0.0, (ended_at - initial.started_at).total_seconds() * 1000.0), 3)
         meta = dict(initial.metadata)
+        if warn_count > 0:
+            meta["warn_events"] = warn_count
         if forced_status == RunStatus.INTERRUPTED:
             meta["interrupted"] = True
         return initial.model_copy(

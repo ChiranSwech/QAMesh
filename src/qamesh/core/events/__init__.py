@@ -31,6 +31,7 @@ from qamesh.core.events.trace import (
     inject_traceparent_headers,
     is_valid_span_id,
     is_valid_trace_id,
+    merge_tracestate,
     parse_traceparent,
     should_propagate_trace,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "inject_traceparent_headers",
     "is_valid_span_id",
     "is_valid_trace_id",
+    "merge_tracestate",
     "new_span_id",
     "new_trace_id",
     "parse_traceparent",

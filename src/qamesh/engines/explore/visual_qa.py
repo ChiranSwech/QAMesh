@@ -39,12 +39,17 @@ VISUAL_QA_DOM_JS = r"""
   }
 
   // 2. Occluded visible controls via elementFromPoint
+  const controlSel =
+    'button, a[href], input:not([type="hidden"]), ' +
+    'select, textarea, [role="button"], [role="link"]';
   const controls = Array.from(
-    document.querySelectorAll('button, a[href], input:not([type="hidden"]), [role="button"]')
-  );
-  for (const el of controls.slice(0, 60)) {
+    document.querySelectorAll(controlSel)
+  ).filter((el) => {
     const style = window.getComputedStyle(el);
-    if (style.display === "none" || style.visibility === "hidden") continue;
+    return style && style.display !== "none" && style.visibility !== "hidden";
+  });
+  for (const el of controls.slice(0, 120)) {
+    const style = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
     if (rect.width <= 1 || rect.height <= 1) continue;
     const cx = rect.left + rect.width / 2;
@@ -236,21 +241,28 @@ def decode_png_rgba(png_bytes: bytes) -> tuple[int, int, bytearray] | None:
     pixel_count = width * height
     rgba = bytearray(pixel_count * 4)
     if color_type == 2:
+        has_trns = len(trns) >= 6
+        tr_r, tr_g, tr_b = (
+            tuple(v & 0xFF for v in struct.unpack("!HHH", trns[:6])) if has_trns else (-1, -1, -1)
+        )
         for i in range(pixel_count):
             s = i * 3
             d = i * 4
-            rgba[d] = unfiltered[s]
-            rgba[d + 1] = unfiltered[s + 1]
-            rgba[d + 2] = unfiltered[s + 2]
-            rgba[d + 3] = 255
+            r, g, b = unfiltered[s], unfiltered[s + 1], unfiltered[s + 2]
+            rgba[d] = r
+            rgba[d + 1] = g
+            rgba[d + 2] = b
+            rgba[d + 3] = 0 if has_trns and (r, g, b) == (tr_r, tr_g, tr_b) else 255
     elif color_type == 0:
+        has_trns_gray = len(trns) >= 2
+        tr_gray = (struct.unpack("!H", trns[:2])[0] & 0xFF) if has_trns_gray else -1
         for i in range(pixel_count):
             v = unfiltered[i]
             d = i * 4
             rgba[d] = v
             rgba[d + 1] = v
             rgba[d + 2] = v
-            rgba[d + 3] = 255
+            rgba[d + 3] = 0 if has_trns_gray and v == tr_gray else 255
     elif color_type == 4:
         for i in range(pixel_count):
             s = i * 2

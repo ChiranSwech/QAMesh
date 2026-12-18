@@ -30,6 +30,7 @@ class LLMCompletionRequest(StrictSchemaModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=512, ge=1, le=32768)
     json_mode: bool = False
+    timeout_seconds: float | None = Field(default=None, gt=0.0)
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
 
 
@@ -53,6 +54,7 @@ class VisionAnalysisRequest(StrictSchemaModel):
     prompt: str = Field(min_length=1)
     url: str | None = None
     model: str | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0.0)
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
 
 

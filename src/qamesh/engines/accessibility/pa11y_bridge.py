@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import urllib.parse
@@ -101,6 +102,7 @@ def run_pa11y_bridge(
         effective_timeout = (
             max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
         )
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", target.name).strip("_")[:60] or "target"
         try:
             proc = run_managed_subprocess(
                 cmd,
@@ -110,7 +112,7 @@ def run_pa11y_bridge(
             )
         except subprocess.TimeoutExpired as exc:
             ended_at = datetime.now(UTC)
-            timeout_log = artifacts_root / f"{idx + 1}_{target.name}.pa11y-timeout.log"
+            timeout_log = artifacts_root / f"{idx + 1}_{slug}.pa11y-timeout.log"
             timeout_log.write_text(
                 redact_text(
                     f"Pa11y timed out after {effective_timeout}s: {' '.join(cmd)}\n"
@@ -162,6 +164,7 @@ def run_pa11y_bridge(
         ended_at = datetime.now(UTC)
 
         issues: list[dict[str, Any]] = []
+        parse_error: str | None = None
         raw_out = proc.stdout.strip()
         if raw_out:
             try:
@@ -170,10 +173,10 @@ def run_pa11y_bridge(
                     issues = [i for i in parsed if isinstance(i, dict)]
                 elif isinstance(parsed, dict) and isinstance(parsed.get("issues"), list):
                     issues = [i for i in parsed["issues"] if isinstance(i, dict)]
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                parse_error = f"Pa11y emitted malformed JSON output: {exc}"
 
-        report_path = artifacts_root / f"{idx + 1}_{target.name}.pa11y.json"
+        report_path = artifacts_root / f"{idx + 1}_{slug}.pa11y.json"
         report_payload = {
             "scanner": "pa11y",
             "standard": opts.pa11y_standard,
@@ -196,6 +199,13 @@ def run_pa11y_bridge(
                 error_type="Pa11yViolationError",
                 message=f"Pa11y detected {len(error_issues)} error(s) on '{resolved_url}'",
                 details={"issues": error_issues[:10]},
+            )
+        elif parse_error is not None:
+            status = EventStatus.ERROR
+            err = ExecutionError(
+                error_type="Pa11yParseError",
+                message=parse_error,
+                stack_trace=redact_text(proc.stderr or proc.stdout)[-2000:] or None,
             )
         elif proc.returncode not in {0, 2}:
             # Pa11y uses exit code 2 for accessibility errors, >=1 for runtime failures.

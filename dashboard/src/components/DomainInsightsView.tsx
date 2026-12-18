@@ -231,12 +231,14 @@ export function DomainInsightsView({
           <div className="domain-grid">
             {k6Entries.map(({ event, data }) => {
               const m = event.metrics;
+              const p90 = m.http_req_duration_p90 ?? 0;
               const p95 =
                 m.http_req_duration_p95 ??
                 m["http_req_duration{expected_response:true}_p95"] ??
                 0;
               const avg = m.http_req_duration_avg ?? 0;
               const rps = m.http_reqs_rate ?? 0;
+              const checks = m.checks_rate ?? m.checks_value ?? 1;
               const errRate = m.http_req_failed_rate ?? m.http_req_failed_value ?? 0;
               const viols = Array.isArray(event.metadata.sla_violations)
                 ? (event.metadata.sla_violations as Array<{ message?: string }>)
@@ -255,9 +257,11 @@ export function DomainInsightsView({
                   </div>
                   <div className="metrics-pills">
                     <span className="pill mono">avg: {formatDuration(avg)}</span>
+                    <span className="pill mono">p90: {formatDuration(p90)}</span>
                     <span className="pill mono">p95: {formatDuration(p95)}</span>
                     <span className="pill mono">RPS: {Number(rps).toFixed(1)}/s</span>
                     <span className="pill mono">err: {(Number(errRate) * 100).toFixed(2)}%</span>
+                    <span className="pill mono">checks: {(Number(checks) * 100).toFixed(1)}%</span>
                   </div>
                   {data.timeseries && typeof data.timeseries.point_count === "number" && (
                     <div className="small muted mono">
@@ -324,6 +328,11 @@ export function DomainInsightsView({
                 {record.actual_output && (
                   <div className="small">
                     <strong>Actual:</strong> {record.actual_output}
+                  </div>
+                )}
+                {record.expected_output && (
+                  <div className="small emerald">
+                    <strong>Expected:</strong> {record.expected_output}
                   </div>
                 )}
               </div>

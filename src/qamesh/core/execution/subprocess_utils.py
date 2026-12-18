@@ -48,12 +48,20 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
-def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float = 1.5) -> None:
+def terminate_process_tree(
+    proc: subprocess.Popen[Any],
+    *,
+    grace_seconds: float = 1.5,
+    pgid: int | None = None,
+) -> None:
     """Terminate *proc* and any child processes cleanly across Windows and POSIX."""
-    if proc.poll() is not None:
+    proc_exited = proc.poll() is not None
+    if proc_exited and pgid is None:
         return
 
     if sys.platform == "win32":
+        if proc_exited:
+            return
         with suppress(Exception):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -70,15 +78,29 @@ def terminate_process_tree(proc: subprocess.Popen[Any], *, grace_seconds: float 
                     proc.kill()
         return
 
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
+    target_pgid = pgid
+    if target_pgid is None and not proc_exited:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            target_pgid = os.getpgid(proc.pid)
+
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except Exception:
+            with suppress(Exception):
+                if proc.poll() is None:
+                    proc.kill()
+            return
         deadline = time.monotonic() + grace_seconds
         while proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
-        if proc.poll() is None:
-            os.killpg(pgid, signal.SIGKILL)
-    except Exception:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(target_pgid, signal.SIGKILL)
+        return
+
+    if not proc_exited:
         with suppress(Exception):
             proc.kill()
 
@@ -87,8 +109,10 @@ def _drain_stream(stream: IO[str] | None, chunks: list[str]) -> None:
     if stream is None:
         return
     try:
-        data = stream.read()
-        if data:
+        while True:
+            data = stream.read(4096)
+            if not data:
+                break
             chunks.append(data)
     except Exception:
         pass
@@ -107,6 +131,7 @@ def run_managed_subprocess(
 ) -> subprocess.CompletedProcess[str]:
     """Execute a subprocess with pipe-safe streaming, tree kill, timeout, and cancel support."""
     popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
@@ -123,7 +148,13 @@ def run_managed_subprocess(
     else:
         popen_kwargs["start_new_session"] = True
 
+    started_at = time.monotonic()
     proc: subprocess.Popen[str] = subprocess.Popen(list(cmd), **popen_kwargs)
+    posix_pgid: int | None = None
+    if sys.platform != "win32":
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            posix_pgid = os.getpgid(proc.pid)
+
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
     t_out = threading.Thread(target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True)
@@ -136,7 +167,7 @@ def run_managed_subprocess(
 
     def _safe_terminate() -> None:
         with terminate_guard:
-            terminate_process_tree(proc)
+            terminate_process_tree(proc, pgid=posix_pgid)
 
     def _on_cancel() -> None:
         cancel_triggered_by_hook.set()
@@ -147,12 +178,12 @@ def run_managed_subprocess(
     deadline: float | None = None
     if context is not None and context.deadline_monotonic is not None:
         deadline = (
-            min(context.deadline_monotonic, time.monotonic() + timeout_seconds)
+            min(context.deadline_monotonic, started_at + timeout_seconds)
             if timeout_seconds is not None
             else context.deadline_monotonic
         )
     elif timeout_seconds is not None:
-        deadline = time.monotonic() + timeout_seconds
+        deadline = started_at + timeout_seconds
 
     def _is_deadline_expired() -> bool:
         now = time.monotonic()
@@ -164,6 +195,11 @@ def run_managed_subprocess(
             and now >= context.deadline_monotonic
         )
 
+    def _effective_timeout_used() -> float:
+        if deadline is not None:
+            return round(max(0.0, deadline - started_at), 3)
+        return float(timeout_seconds or 0.0)
+
     try:
         while True:
             if cancel_triggered_by_hook.is_set() or (
@@ -173,10 +209,9 @@ def run_managed_subprocess(
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
                 if _is_deadline_expired():
-                    effective = timeout_seconds if timeout_seconds is not None else 0.0
                     raise subprocess.TimeoutExpired(
                         cmd=list(cmd),
-                        timeout=effective,
+                        timeout=_effective_timeout_used(),
                         output="".join(stdout_chunks),
                         stderr="".join(stderr_chunks),
                     )
@@ -186,10 +221,9 @@ def run_managed_subprocess(
                 _safe_terminate()
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
-                effective = timeout_seconds if timeout_seconds is not None else 0.0
                 raise subprocess.TimeoutExpired(
                     cmd=list(cmd),
-                    timeout=effective,
+                    timeout=_effective_timeout_used(),
                     output="".join(stdout_chunks),
                     stderr="".join(stderr_chunks),
                 )

@@ -117,19 +117,23 @@ def run_pytest_suite(
     if extra_env:
         env.update(extra_env)
 
+    rem_timeout = context.remaining_timeout(request.timeout_seconds)
+    effective_timeout = (
+        max(0.001, rem_timeout) if rem_timeout is not None else request.timeout_seconds
+    )
     try:
         completed = run_managed_subprocess(
             cmd,
             cwd=workdir,
             env=env,
-            timeout_seconds=request.timeout_seconds,
+            timeout_seconds=effective_timeout,
             context=context,
         )
     except subprocess.TimeoutExpired as exc:
         timeout_log = context.artifacts_dir / "pytest-timeout.log"
         timeout_log.write_text(
             redact_text(
-                f"Command timed out after {request.timeout_seconds}s: {' '.join(cmd)}\n"
+                f"Command timed out after {effective_timeout}s: {' '.join(cmd)}\n"
                 f"STDOUT:\n{exc.stdout or ''}\nSTDERR:\n{exc.stderr or ''}\n"
             ),
             encoding="utf-8",
@@ -156,7 +160,7 @@ def run_pytest_suite(
             ],
             error=ExecutionError(
                 error_type="TimeoutExpired",
-                message=f"Pytest execution exceeded {request.timeout_seconds}s",
+                message=f"Pytest execution exceeded {effective_timeout}s",
             ),
             tags=sorted({engine_name, "pytest", *(extra_tags or [])}),
         )
@@ -171,7 +175,51 @@ def run_pytest_suite(
 
     events: list[EventSchemaV1] = []
     if report_path.is_file():
-        report_data: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
+        try:
+            report_data: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            corrupt_log = context.artifacts_dir / "pytest-output.log"
+            corrupt_log.write_text(
+                redact_text(
+                    f"Malformed pytest report JSON ({exc})\nEXIT CODE: {completed.returncode}\n"
+                    f"STDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}\n"
+                ),
+                encoding="utf-8",
+            )
+            err_ev = EventSchemaV1(
+                run_id=request.run_id,
+                trace_id=request.trace_id,
+                span_id=new_span_id(),
+                parent_span_id=root_span,
+                engine_name=engine_name,
+                layer=layer,
+                suite_name=request.suite_name,
+                test_case="pytest::report_parse",
+                status=EventStatus.ERROR,
+                environment=request.environment,
+                evidence=[
+                    EvidenceRef(
+                        kind=EvidenceKind.LOG,
+                        path=str(corrupt_log),
+                        media_type="text/plain",
+                        sha256=compute_file_sha256(corrupt_log),
+                        description="Pytest malformed JSON report diagnostic log",
+                    )
+                ],
+                error=ExecutionError(
+                    error_type="PytestReportParseError",
+                    message=f"Malformed pytest JSON report: {exc}",
+                ),
+                tags=sorted({engine_name, "pytest", *(extra_tags or [])}),
+            )
+            context.emit(err_ev)
+            return EngineResult(
+                engine_name=engine_name,
+                status=RunStatus.ERROR,
+                events=[err_ev],
+                exit_code=2,
+                summary={"mode": "pytest", "error": str(exc)},
+            )
         for err_item in report_data.get("session_errors", []):
             nodeid = str(err_item.get("nodeid", "<collection>"))
             msg = str(err_item.get("message", "Pytest collection error"))
@@ -207,8 +255,18 @@ def run_pytest_suite(
                 ended_at = started_at
 
             evidence_refs: list[EvidenceRef] = []
+            allowed_ref_bases = (workdir.resolve(), context.artifacts_dir.resolve())
             for raw_ref in item.get("evidence", []):
-                ref_path = Path(str(raw_ref["path"]))
+                raw_path_obj = Path(str(raw_ref["path"]))
+                candidate_ref = (
+                    raw_path_obj if raw_path_obj.is_absolute() else (workdir / raw_path_obj)
+                )
+                try:
+                    ref_path = candidate_ref.resolve()
+                except OSError:
+                    continue
+                if not any(ref_path == b or b in ref_path.parents for b in allowed_ref_bases):
+                    continue
                 sha256 = raw_ref.get("sha256")
                 if not sha256 and ref_path.is_file():
                     sha256 = compute_file_sha256(ref_path)
@@ -269,8 +327,10 @@ def run_pytest_suite(
     if not events:
         stdout_log = context.artifacts_dir / "pytest-output.log"
         stdout_log.write_text(
-            f"EXIT CODE: {completed.returncode}\nSTDOUT:\n{completed.stdout}\n"
-            f"STDERR:\n{completed.stderr}\n",
+            redact_text(
+                f"EXIT CODE: {completed.returncode}\nSTDOUT:\n{completed.stdout}\n"
+                f"STDERR:\n{completed.stderr}\n"
+            ),
             encoding="utf-8",
         )
         # pytest exit code 5 means 0 tests collected (e.g. strict filter); report cleanly

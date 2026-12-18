@@ -47,12 +47,13 @@ def _is_within_allowed_dirs(
     allowed_dirs: tuple[Path, ...],
 ) -> bool:
     if not allowed_dirs:
-        return True
+        return False
     try:
         resolved = candidate.resolve()
+        resolved_bases = tuple(base.resolve() for base in allowed_dirs)
     except OSError:
         return False
-    return any(resolved == base or base in resolved.parents for base in allowed_dirs)
+    return any(resolved == base or base in resolved.parents for base in resolved_bases)
 
 
 def _guess_image_media_type(path: Path, declared: str) -> str:
@@ -76,12 +77,16 @@ def _encode_inline_image(
     *,
     allowed_dirs: tuple[Path, ...],
     remaining_budget: int,
+    root_dir: Path | None = None,
 ) -> tuple[str | None, int]:
     is_image = ref.kind == EvidenceKind.SCREENSHOT or ref.media_type.lower().startswith("image/")
     if not is_image or remaining_budget <= 0:
         return None, 0
 
-    src_path = Path(ref.path)
+    raw_src = Path(ref.path)
+    src_path = (
+        (root_dir / raw_src) if (root_dir is not None and not raw_src.is_absolute()) else raw_src
+    )
     if not src_path.is_file():
         return None, 0
     if not _is_within_allowed_dirs(src_path, allowed_dirs):
@@ -111,15 +116,22 @@ def _collect_evidence_bundle(
     events: Sequence[EventSchemaV1],
     *,
     allowed_dirs: tuple[Path, ...],
+    root_dir: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     excerpts: dict[str, dict[str, Any]] = {}
     media_urls: dict[str, str] = {}
     remaining_budget = _TOTAL_INLINE_IMAGE_BUDGET
+    scoped_allowed = allowed_dirs if allowed_dirs else None
 
     for ev in events:
         for ref in ev.evidence:
             if ref.evidence_id not in excerpts:
-                excerpt = read_evidence_excerpt(ref, max_bytes=_MAX_EXCERPT_BYTES)
+                excerpt = read_evidence_excerpt(
+                    ref,
+                    max_bytes=_MAX_EXCERPT_BYTES,
+                    root_dir=root_dir,
+                    allowed_dirs=scoped_allowed,
+                )
                 dumped = excerpt.model_dump(mode="json")
                 if isinstance(dumped.get("excerpt"), str):
                     dumped["excerpt"] = redact_secrets(dumped["excerpt"])
@@ -130,6 +142,7 @@ def _collect_evidence_bundle(
                     ref,
                     allowed_dirs=allowed_dirs,
                     remaining_budget=remaining_budget,
+                    root_dir=root_dir,
                 )
                 if data_uri is not None:
                     media_urls[ref.evidence_id] = data_uri
@@ -270,7 +283,11 @@ def format_run_report_html(
     """Render a single RunReport (and optional raw EventSchemaV1 records) as standalone HTML."""
     resolved_events = list(events) if events is not None else _event_to_synthetic(report)
     allowed_dirs = tuple(p.resolve() for p in (artifacts_dir, root_dir) if p is not None)
-    excerpts, media_urls = _collect_evidence_bundle(resolved_events, allowed_dirs=allowed_dirs)
+    excerpts, media_urls = _collect_evidence_bundle(
+        resolved_events,
+        allowed_dirs=allowed_dirs,
+        root_dir=root_dir,
+    )
 
     trace_id = report.run.trace_id
     trace_report = build_trace_report(trace_id, [report.run], resolved_events)
@@ -375,14 +392,21 @@ def build_standalone_html_from_store(
             tr_runs = store.list_runs_by_trace(run.trace_id)
             tr_events = store.list_events_by_trace(run.trace_id)
             tr_rep = build_trace_report(run.trace_id, tr_runs, tr_events)
-            corr = correlate_trace_evidence(store, trace_id=run.trace_id, max_excerpt_bytes=16384)
+            corr = correlate_trace_evidence(
+                store,
+                trace_id=run.trace_id,
+                max_excerpt_bytes=16384,
+                root_dir=root_dir,
+                allowed_dirs=allowed_dirs or None,
+            )
             traces[run.trace_id] = {
                 "trace_report": tr_rep.model_dump(mode="json"),
                 "correlated": corr.model_dump(mode="json"),
             }
 
-    trends = compute_quality_trends(store, limit=max(1, len(target_runs) or limit))
     if target_outside_recent:
+        target_reports = [build_run_report(r, events_by_run.get(r.run_id, [])) for r in target_runs]
+        trends_dump: dict[str, Any] = _synthesise_trends_from_runs(target_reports)
         ordered_runs = sorted(target_runs, key=lambda r: (r.started_at, r.run_id))
         ordered_events = [ev for r in ordered_runs for ev in events_by_run.get(r.run_id, [])]
         flakiness = compute_flakiness_from_events(
@@ -390,6 +414,8 @@ def build_standalone_html_from_store(
             runs_analyzed=len(ordered_runs),
         )
     else:
+        trends = compute_quality_trends(store, limit=limit)
+        trends_dump = trends.model_dump(mode="json")
         flakiness = analyze_flakiness(store, limit=limit)
     flakiness_dump: dict[str, Any] = flakiness.model_dump(mode="json")
 
@@ -402,7 +428,7 @@ def build_standalone_html_from_store(
         "active_run_id": target_runs[0].run_id if target_runs else None,
         "config": redact_secrets(config_redacted or {}),
         "runs": [r.model_dump(mode="json") for r in target_runs],
-        "trends": trends.model_dump(mode="json"),
+        "trends": trends_dump,
         "flakiness": flakiness_dump,
         "run_details": run_details,
         "traces": traces,

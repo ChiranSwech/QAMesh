@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -272,6 +273,8 @@ class SQLiteStore:
                         media_type, sha256, description, metadata_json
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(evidence_id) DO UPDATE SET
+                        event_id = excluded.event_id,
+                        run_id = excluded.run_id,
                         path = excluded.path,
                         media_type = excluded.media_type,
                         sha256 = excluded.sha256,
@@ -289,6 +292,20 @@ class SQLiteStore:
                 with conn:
                     for raw_event in events:
                         event = redact_event(raw_event)
+                        if upsert:
+                            keep_ids = [ref.evidence_id for ref in event.evidence]
+                            if keep_ids:
+                                placeholders = ",".join("?" for _ in keep_ids)
+                                conn.execute(
+                                    f"DELETE FROM evidence WHERE event_id = ? "
+                                    f"AND evidence_id NOT IN ({placeholders})",
+                                    (event.event_id, *keep_ids),
+                                )
+                            else:
+                                conn.execute(
+                                    "DELETE FROM evidence WHERE event_id = ?",
+                                    (event.event_id,),
+                                )
                         conn.execute(
                             event_sql,
                             (
@@ -339,6 +356,7 @@ class SQLiteStore:
         """Reconcile orphaned 'running' runs whose process exited or exceeded deadline."""
         recovered: list[RunRecord] = []
         now = datetime.now(UTC)
+        current_host = socket.gethostname()
         with self._lock:
             try:
                 conn = self._connection()
@@ -350,20 +368,30 @@ class SQLiteStore:
                     run = self._row_to_run(row)
                     meta = dict(run.metadata)
                     pid = meta.get("pid")
+                    run_host = meta.get("hostname")
+                    same_host = run_host is None or run_host == current_host
                     deadline_raw = meta.get("deadline_at")
-                    age = (now - run.started_at).total_seconds()
+                    started_at = (
+                        run.started_at
+                        if run.started_at.tzinfo is not None
+                        else run.started_at.replace(tzinfo=UTC)
+                    )
+                    age = (now - started_at).total_seconds()
 
                     stale = False
-                    if isinstance(pid, int) and not is_pid_alive(pid):
+                    if (same_host and isinstance(pid, int) and not is_pid_alive(pid)) or (
+                        max_age_seconds is not None and age >= max_age_seconds
+                    ):
                         stale = True
                     elif isinstance(deadline_raw, str):
                         try:
-                            if datetime.fromisoformat(deadline_raw) <= now:
+                            parsed_deadline = datetime.fromisoformat(deadline_raw)
+                            if parsed_deadline.tzinfo is None:
+                                parsed_deadline = parsed_deadline.replace(tzinfo=UTC)
+                            if parsed_deadline <= now:
                                 stale = True
                         except ValueError:
                             pass
-                    elif max_age_seconds is not None and age >= max_age_seconds:
-                        stale = True
 
                     if not stale:
                         continue
@@ -376,21 +404,54 @@ class SQLiteStore:
                     duration_ms = round(max(0.0, age * 1000.0), 3)
                     meta["recovered"] = True
                     meta["recovered_at"] = now.isoformat()
-                    updated = run.model_copy(
-                        update={
-                            "status": RunStatus.INTERRUPTED,
-                            "ended_at": now,
-                            "duration_ms": duration_ms,
-                            "total_events": len(events),
-                            "passed_events": passed,
-                            "failed_events": failed,
-                            "skipped_events": skipped,
-                            "error_events": errored,
-                            "metadata": meta,
-                        }
+                    updated = redact_run(
+                        run.model_copy(
+                            update={
+                                "status": RunStatus.INTERRUPTED,
+                                "ended_at": now,
+                                "duration_ms": duration_ms,
+                                "total_events": len(events),
+                                "passed_events": passed,
+                                "failed_events": failed,
+                                "skipped_events": skipped,
+                                "error_events": errored,
+                                "metadata": meta,
+                            }
+                        )
                     )
-                    self.update_run(updated)
-                    recovered.append(updated)
+                    with conn:
+                        cursor = conn.execute(
+                            """
+                            UPDATE runs SET
+                                engines_json = ?,
+                                status = ?,
+                                ended_at = ?,
+                                duration_ms = ?,
+                                total_events = ?,
+                                passed_events = ?,
+                                failed_events = ?,
+                                skipped_events = ?,
+                                error_events = ?,
+                                metadata_json = ?
+                            WHERE run_id = ? AND status = ?
+                            """,
+                            (
+                                json.dumps(updated.engines),
+                                updated.status.value,
+                                updated.ended_at.isoformat() if updated.ended_at else None,
+                                updated.duration_ms,
+                                updated.total_events,
+                                updated.passed_events,
+                                updated.failed_events,
+                                updated.skipped_events,
+                                updated.error_events,
+                                json.dumps(updated.metadata),
+                                updated.run_id,
+                                RunStatus.RUNNING.value,
+                            ),
+                        )
+                    if cursor.rowcount == 1:
+                        recovered.append(updated)
             except sqlite3.Error as exc:
                 raise StorageError(f"Failed to recover stale runs: {exc}") from exc
         return recovered

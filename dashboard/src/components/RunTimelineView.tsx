@@ -1,7 +1,12 @@
 import { useMemo, useState } from "react";
 import { ArrowLeft, GitBranch, Layers, Search } from "lucide-react";
 import type { EventSchemaV1, RunDetailPayload, ScreenshotGalleryItem } from "../api/types";
-import { buildTimelineChartOption, formatDuration } from "../utils/chartData";
+import {
+  buildStatusBreakdownOption,
+  buildTimelineChartOption,
+  computeDurationStats,
+  formatDuration,
+} from "../utils/chartData";
 import { DomainInsightsView } from "./DomainInsightsView";
 import { EChartBox } from "./EChartBox";
 
@@ -51,6 +56,7 @@ export function RunTimelineView({
   }, [events, statusFilter, layerFilter, query]);
 
   const timelineHeight = Math.max(220, Math.min(480, filteredEvents.length * 36 + 70));
+  const durStats = useMemo(() => computeDurationStats(events), [events]);
 
   return (
     <div className="stack">
@@ -78,6 +84,7 @@ export function RunTimelineView({
           <span className="mono strong">{run.run_id}</span>
           <span className={`badge badge-${run.status}`}>{run.status}</span>
           <span className="muted">Duration: {formatDuration(run.duration_ms)}</span>
+          <span className="pill mono">p95: {formatDuration(durStats.p95Ms)}</span>
           <button
             className="ghost-btn mono"
             onClick={() => onSelectTrace(run.trace_id)}
@@ -110,27 +117,36 @@ export function RunTimelineView({
             ))}
           </section>
 
-          <section className="panel">
-            <div className="panel-header">
-              <h3>Execution & Span Timeline</h3>
-              <span className="muted">Click a span bar to inspect evidence & W3C traceparent</span>
-            </div>
-            {filteredEvents.length === 0 ? (
-              <p className="muted">No events match the active filters.</p>
-            ) : (
-              <EChartBox
-                option={buildTimelineChartOption(filteredEvents)}
-                height={timelineHeight}
-                onItemClick={(data) => {
-                  if (typeof data.eventId === "string") {
-                    const match = events.find((ev) => ev.event_id === data.eventId);
-                    if (match) {
-                      onSelectEvent(match);
+          <section className="charts-grid">
+            <div className="panel">
+              <div className="panel-header">
+                <h3>Execution & Span Timeline</h3>
+                <span className="muted">Click a span bar to inspect evidence & W3C traceparent</span>
+              </div>
+              {filteredEvents.length === 0 ? (
+                <p className="muted">No events match the active filters.</p>
+              ) : (
+                <EChartBox
+                  option={buildTimelineChartOption(filteredEvents)}
+                  height={timelineHeight}
+                  onItemClick={(data) => {
+                    if (typeof data.eventId === "string") {
+                      const match = events.find((ev) => ev.event_id === data.eventId);
+                      if (match) {
+                        onSelectEvent(match);
+                      }
                     }
-                  }
-                }}
-              />
-            )}
+                  }}
+                />
+              )}
+            </div>
+            <div className="panel">
+              <div className="panel-header">
+                <h3>Execution Breakdown</h3>
+                <span className="muted">P95: {formatDuration(durStats.p95Ms)} · Max: {formatDuration(durStats.maxMs)}</span>
+              </div>
+              <EChartBox option={buildStatusBreakdownOption(events)} height={timelineHeight} />
+            </div>
           </section>
 
           <section className="panel">
@@ -159,6 +175,7 @@ export function RunTimelineView({
                   <option value="passed">passed</option>
                   <option value="failed">failed</option>
                   <option value="error">error</option>
+                  <option value="warn">warn</option>
                   <option value="skipped">skipped</option>
                 </select>
               </div>

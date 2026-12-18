@@ -25,6 +25,7 @@ Thumbs.db
 
 # Local planning notes & audit docs (kept local only)
 implementation_plan.md
+CHANGELOG.md
 docs/PROPOSAL.md
 docs/IMPLEMENTATION_AUDIT.md
 docs/IMPLEMENTATION_STATUS.md

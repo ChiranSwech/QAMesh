@@ -1,6 +1,15 @@
 import type { EChartsOption } from "echarts";
 import type { EventSchemaV1, EventStatus, QualityTrends, RunStatus } from "../api/types";
 
+export function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 export function statusColor(status: EventStatus | RunStatus | string): string {
   switch (status) {
     case "passed":
@@ -215,9 +224,9 @@ export function buildTimelineChartOption(events: EventSchemaV1[]): EChartsOption
           return "";
         }
         return [
-          `<strong>${item.label}</strong>`,
-          `Engine: ${item.engine} (${item.layer})`,
-          `Status: ${item.status.toUpperCase()}`,
+          `<strong>${escapeHtml(item.label)}</strong>`,
+          `Engine: ${escapeHtml(item.engine)} (${escapeHtml(item.layer)})`,
+          `Status: ${escapeHtml(item.status.toUpperCase())}`,
           `Start offset: +${formatDuration(item.startOffsetMs)}`,
           `Duration: ${formatDuration(item.durationMs)}`,
         ].join("<br/>");
@@ -259,6 +268,71 @@ export function buildTimelineChartOption(events: EventSchemaV1[]): EChartsOption
             color: statusColor(item.status),
             borderRadius: 4,
           },
+        })),
+      },
+    ],
+  };
+}
+
+export function computeDurationStats(events: EventSchemaV1[]): {
+  avgMs: number;
+  p95Ms: number;
+  maxMs: number;
+} {
+  const durs = events
+    .map((ev) => Number(ev.duration_ms))
+    .filter((d) => Number.isFinite(d) && d >= 0)
+    .sort((a, b) => a - b);
+  if (durs.length === 0) {
+    return { avgMs: 0, p95Ms: 0, maxMs: 0 };
+  }
+  const sum = durs.reduce((acc, v) => acc + v, 0);
+  const p95Idx = Math.min(durs.length - 1, Math.floor(durs.length * 0.95));
+  return {
+    avgMs: sum / durs.length,
+    p95Ms: durs[p95Idx],
+    maxMs: durs[durs.length - 1],
+  };
+}
+
+export function buildStatusBreakdownOption(events: EventSchemaV1[]): EChartsOption {
+  const counts: Record<EventStatus, number> = {
+    passed: 0,
+    failed: 0,
+    error: 0,
+    skipped: 0,
+    warn: 0,
+  };
+  for (const ev of events) {
+    counts[ev.status] = (counts[ev.status] ?? 0) + 1;
+  }
+  const entries = (Object.entries(counts) as Array<[EventStatus, number]>).filter(
+    ([, v]) => v > 0
+  );
+
+  return {
+    backgroundColor: "transparent",
+    tooltip: {
+      trigger: "item",
+      backgroundColor: "#0f172a",
+      borderColor: "#334155",
+      textStyle: { color: "#e2e8f0" },
+    },
+    legend: {
+      bottom: 0,
+      textStyle: { color: "#94a3b8" },
+    },
+    series: [
+      {
+        name: "Status",
+        type: "pie",
+        radius: ["50%", "74%"],
+        center: ["50%", "44%"],
+        label: { show: false },
+        data: entries.map(([status, value]) => ({
+          name: status.toUpperCase(),
+          value,
+          itemStyle: { color: statusColor(status) },
         })),
       },
     ],

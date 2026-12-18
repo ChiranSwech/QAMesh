@@ -129,7 +129,7 @@ def compute_flakiness_from_events(
         binary_seq = [
             1 if e.status == EventStatus.PASSED else 0
             for e in evs
-            if e.status != EventStatus.SKIPPED
+            if e.status not in {EventStatus.SKIPPED, EventStatus.WARN}
         ]
         transitions = sum(
             1 for idx in range(1, len(binary_seq)) if binary_seq[idx] != binary_seq[idx - 1]

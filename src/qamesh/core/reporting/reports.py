@@ -463,8 +463,51 @@ class QualityTrends(StrictSchemaModel):
     top_failure_fingerprints: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
 
 
-def read_evidence_excerpt(ref: EvidenceRef, max_bytes: int = 16384) -> EvidenceExcerpt:
-    path = Path(ref.path)
+def _is_within_allowed_paths(
+    candidate: Path,
+    allowed_dirs: tuple[Path, ...] | None,
+) -> bool:
+    if allowed_dirs is None:
+        return True
+    if not allowed_dirs:
+        return False
+    try:
+        resolved = candidate.resolve()
+        resolved_bases = tuple(base.resolve() for base in allowed_dirs)
+    except OSError:
+        return False
+    return any(resolved == base or base in resolved.parents for base in resolved_bases)
+
+
+def read_evidence_excerpt(
+    ref: EvidenceRef,
+    max_bytes: int = 16384,
+    *,
+    root_dir: Path | None = None,
+    allowed_dirs: tuple[Path, ...] | None = None,
+) -> EvidenceExcerpt:
+    raw_path = Path(ref.path)
+    base_path = (
+        (root_dir / raw_path) if (root_dir is not None and not raw_path.is_absolute()) else raw_path
+    )
+    try:
+        path = base_path.resolve()
+    except OSError:
+        path = base_path
+
+    if not _is_within_allowed_paths(path, allowed_dirs):
+        return EvidenceExcerpt(
+            evidence_id=ref.evidence_id,
+            kind=ref.kind,
+            path=ref.path,
+            media_type=ref.media_type,
+            exists=False,
+            size_bytes=None,
+            sha256=ref.sha256,
+            integrity_verified=None,
+            excerpt="[EVIDENCE PATH OUTSIDE ALLOWED WORKSPACE]",
+        )
+
     exists = path.is_file()
     size_bytes = path.stat().st_size if exists else None
     integrity_verified: bool | None = None
@@ -519,6 +562,8 @@ def inspect_failure_event(
     event_id: str | None = None,
     fingerprint: str | None = None,
     max_excerpt_bytes: int = 16384,
+    root_dir: Path | None = None,
+    allowed_dirs: tuple[Path, ...] | None = None,
 ) -> FailureInspection:
     """Locate a persisted failure/error event and return confirmed evidence facts."""
     store.initialize()
@@ -553,7 +598,13 @@ def inspect_failure_event(
         if span.event_id != safe_target.event_id
     ]
     excerpts = [
-        _read_evidence_excerpt(ref, max_bytes=max_excerpt_bytes) for ref in safe_target.evidence
+        _read_evidence_excerpt(
+            ref,
+            max_bytes=max_excerpt_bytes,
+            root_dir=root_dir,
+            allowed_dirs=allowed_dirs,
+        )
+        for ref in safe_target.evidence
     ]
 
     confirmed_facts: dict[str, Any] = {
@@ -589,6 +640,8 @@ def correlate_trace_evidence(
     run_id: str | None = None,
     trace_id: str | None = None,
     max_excerpt_bytes: int = 8192,
+    root_dir: Path | None = None,
+    allowed_dirs: tuple[Path, ...] | None = None,
 ) -> CorrelatedEvidence:
     """Correlate events, W3C traceparents, and artifacts across layers."""
     store.initialize()
@@ -633,7 +686,14 @@ def correlate_trace_evidence(
             }
         )
         for ref in ev.evidence:
-            evidence_items.append(_read_evidence_excerpt(ref, max_bytes=max_excerpt_bytes))
+            evidence_items.append(
+                _read_evidence_excerpt(
+                    ref,
+                    max_bytes=max_excerpt_bytes,
+                    root_dir=root_dir,
+                    allowed_dirs=allowed_dirs,
+                )
+            )
 
     return CorrelatedEvidence(
         trace_id=resolved_trace_id,

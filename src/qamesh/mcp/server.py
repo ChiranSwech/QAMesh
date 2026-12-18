@@ -1006,11 +1006,16 @@ def create_mcp_http_app(
         service_name="QAMesh MCP server",
     )
 
+    from mcp.server.transport_security import TransportSecuritySettings
+
     merged_origins = tuple([*cfg_origins, *allowed_origins])
     merged_hosts = tuple([*cfg_hosts, *allowed_hosts])
+    # Disable the SDK's built-in Host/Origin middleware so QAMesh's outer
+    # _MCPHttpSecurityMiddleware acts as the single authoritative policy validator.
     starlette_app = server.streamable_http_app(
         host=host,
         streamable_http_path=streamable_http_path,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     return _MCPHttpSecurityMiddleware(
         starlette_app,

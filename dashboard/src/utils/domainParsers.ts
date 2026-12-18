@@ -303,18 +303,21 @@ export function computeRunDiff(
   detailA: RunDetailPayload,
   detailB: RunDetailPayload
 ): RunComparisonResult {
-  const mapA = new Map<string, EventSchemaV1>();
-  const mapB = new Map<string, EventSchemaV1>();
+  const indexEvents = (events: EventSchemaV1[]): Map<string, EventSchemaV1> => {
+    const out = new Map<string, EventSchemaV1>();
+    const counts = new Map<string, number>();
+    for (const ev of events) {
+      const base = `${ev.engine_name}::${ev.layer}::${ev.suite_name}::${ev.test_case}`;
+      const seen = counts.get(base) ?? 0;
+      counts.set(base, seen + 1);
+      const uniqueKey = seen === 0 ? base : `${base}#${seen + 1}`;
+      out.set(uniqueKey, ev);
+    }
+    return out;
+  };
 
-  const keyFor = (ev: EventSchemaV1) =>
-    `${ev.engine_name}::${ev.layer}::${ev.suite_name}::${ev.test_case}`;
-
-  for (const ev of detailA.events) {
-    mapA.set(keyFor(ev), ev);
-  }
-  for (const ev of detailB.events) {
-    mapB.set(keyFor(ev), ev);
-  }
+  const mapA = indexEvents(detailA.events);
+  const mapB = indexEvents(detailB.events);
 
   const regressions: Array<{ eventA: EventSchemaV1; eventB: EventSchemaV1 }> = [];
   const fixes: Array<{ eventA: EventSchemaV1; eventB: EventSchemaV1 }> = [];

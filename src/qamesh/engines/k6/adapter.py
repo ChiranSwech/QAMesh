@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
@@ -79,7 +80,8 @@ class K6EngineAdapter:
     """Managed subprocess orchestrator for Grafana k6 performance profiles."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -105,12 +107,14 @@ class K6EngineAdapter:
         K6EngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["k6_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("K6EngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("K6EngineAdapter.execute called before setup()")
 
         opts = K6EngineOptions.model_validate(request.options)
         profiles = list(opts.profiles)
@@ -132,6 +136,28 @@ class K6EngineAdapter:
         for profile in profiles:
             rem = context.remaining_timeout(request.timeout_seconds)
             if context.cancel_event.is_set() or (rem is not None and rem <= 0.0):
+                timeout_ev = EventSchemaV1(
+                    run_id=request.run_id,
+                    trace_id=request.trace_id,
+                    span_id=new_span_id(),
+                    parent_span_id=root_span,
+                    engine_name=self.metadata.name,
+                    layer=self.metadata.layer,
+                    suite_name=request.suite_name,
+                    test_case=f"{profile.name}::timeout",
+                    status=EventStatus.ERROR,
+                    environment=request.environment,
+                    error=ExecutionError(
+                        error_type="TimeoutExpired",
+                        message=(
+                            f"Run timeout expired before k6 profile '{profile.name}' could run"
+                        ),
+                    ),
+                    tags=["k6", "performance", "timeout"],
+                    metadata={"mode": "k6_subprocess", "timed_out": True},
+                )
+                context.emit(timeout_ev)
+                events.append(timeout_ev)
                 break
             ev = self._execute_profile(
                 opts=opts,
@@ -326,8 +352,13 @@ class K6EngineAdapter:
         ]
 
         summary_payload: dict[str, Any] = {}
+        summary_parse_error: str | None = None
         if summary_path.is_file():
-            raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            try:
+                raw_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raw_sum = None
+                summary_parse_error = f"Corrupt k6 summary JSON ({summary_path.name}): {exc}"
             if isinstance(raw_sum, dict):
                 summary_payload = raw_sum
                 summary_path.write_text(
@@ -347,9 +378,11 @@ class K6EngineAdapter:
         ts_summary: dict[str, Any] = {}
         if opts.capture_timeseries and timeseries_path.is_file():
             ts_summary = summarize_k6_timeseries(timeseries_path)
+            raw_ndjson = timeseries_path.read_text(encoding="utf-8", errors="replace")
+            timeseries_path.write_text(redact_text(raw_ndjson), encoding="utf-8")
             ts_summary_path = profile_dir / "timeseries-summary.json"
             ts_summary_path.write_text(
-                json.dumps(ts_summary, indent=2, default=str),
+                json.dumps(redact_secrets(ts_summary), indent=2, default=str),
                 encoding="utf-8",
             )
             evidence_refs.append(
@@ -372,7 +405,14 @@ class K6EngineAdapter:
 
         status = EventStatus.PASSED
         error_obj: ExecutionError | None = None
-        if sla_violations or native_failures or proc.returncode != 0:
+        if summary_parse_error is not None and not summary_payload:
+            status = EventStatus.ERROR
+            error_obj = ExecutionError(
+                error_type="K6SummaryParseError",
+                message=summary_parse_error,
+                stack_trace=(proc.stderr or proc.stdout)[-3000:] or None,
+            )
+        elif sla_violations or native_failures or proc.returncode != 0:
             if proc.returncode not in {0, 99} and not summary_payload:
                 status = EventStatus.ERROR
                 error_obj = ExecutionError(
@@ -422,7 +462,8 @@ class K6EngineAdapter:
         )
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["k6_teardown_ran"] = True
 
 

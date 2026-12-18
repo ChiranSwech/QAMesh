@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -41,6 +44,7 @@ from qamesh.core.events.trace import (
     format_tracestate,
 )
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.locks import hold_session_lock
 from qamesh.core.execution.subprocess_utils import terminate_process_tree
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.mobilewright.models import (
@@ -49,7 +53,11 @@ from qamesh.engines.mobilewright.models import (
     MobilewrightEngineOptions,
 )
 from qamesh.engines.mobilewright.ts_bridge import run_mobilewright_ts_bridge
-from qamesh.engines.mobilewright.ws_rpc import MobileCLIRPCClient
+from qamesh.engines.mobilewright.ws_rpc import (
+    MobileCLIRPCClient,
+    MobileCLITransportError,
+    expected_ws_accept,
+)
 
 _MOBILE_TS_CONFIGS: tuple[str, ...] = (
     "mobilewright.config.ts",
@@ -96,7 +104,8 @@ class MobilewrightEngineAdapter:
     """Dual-mode Mobilewright adapter for native mobilecli RPC and TS suites."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -122,46 +131,64 @@ class MobilewrightEngineAdapter:
         MobilewrightEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["mobilewright_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("MobilewrightEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("MobilewrightEngineAdapter.execute called before setup()")
 
         opts = MobilewrightEngineOptions.model_validate(request.options)
         mode = self._resolve_mode(opts)
         if mode == "ts_bridge":
-            return run_mobilewright_ts_bridge(opts, request, context)
+            ts_root = Path(opts.ts_project_dir).resolve() if opts.ts_project_dir else Path.cwd()
+            with hold_session_lock(
+                context.session_locks,
+                f"mobile:ts:{ts_root}",
+                context.run_id,
+            ):
+                return run_mobilewright_ts_bridge(opts, request, context)
 
-        daemon_proc: subprocess.Popen[bytes] | None = None
-        daemon_drain: threading.Thread | None = None
-        daemon_chunks: list[bytes] = []
-        unregister_cancel = None
-        if opts.auto_start_daemon:
-            started_proc, daemon_drain, daemon_chunks = self._start_daemon_and_wait(
-                opts=opts,
-                context=context,
+        daemon_lock = (
+            hold_session_lock(
+                context.session_locks,
+                f"mobile:ws:{opts.ws_url}",
+                context.run_id,
             )
-            daemon_proc = started_proc
-            unregister_cancel = context.register_cancel_hook(
-                lambda: terminate_process_tree(started_proc)
-            )
+            if opts.auto_start_daemon
+            else hold_session_lock(None, "", context.run_id)
+        )
+        events: list[EventSchemaV1] = []
+        with daemon_lock:
+            daemon_proc: subprocess.Popen[bytes] | None = None
+            daemon_drain: threading.Thread | None = None
+            daemon_chunks: list[bytes] = []
+            unregister_cancel = None
+            if opts.auto_start_daemon:
+                started_proc, daemon_drain, daemon_chunks = self._start_daemon_and_wait(
+                    opts=opts,
+                    context=context,
+                )
+                daemon_proc = started_proc
+                unregister_cancel = context.register_cancel_hook(
+                    lambda: terminate_process_tree(started_proc)
+                )
 
-        try:
-            events = asyncio.run(self._execute_native_matrix(opts, request, context))
-        finally:
-            if unregister_cancel is not None:
-                unregister_cancel()
-            if daemon_proc is not None:
-                terminate_process_tree(daemon_proc)
-            if daemon_drain is not None:
-                daemon_drain.join(timeout=1.0)
-            if daemon_chunks:
-                self._write_daemon_log(context.artifacts_dir, daemon_chunks)
-
-        for ev in events:
-            context.emit(ev)
+            try:
+                events = asyncio.run(
+                    self._execute_native_matrix(opts, request, context, emitted_out=events)
+                )
+            finally:
+                if unregister_cancel is not None:
+                    unregister_cancel()
+                if daemon_proc is not None:
+                    terminate_process_tree(daemon_proc)
+                if daemon_drain is not None:
+                    daemon_drain.join(timeout=1.0)
+                if daemon_chunks:
+                    self._write_daemon_log(context.artifacts_dir, daemon_chunks)
 
         if any(e.status == EventStatus.ERROR for e in events):
             run_status = RunStatus.ERROR
@@ -211,16 +238,76 @@ class MobilewrightEngineAdapter:
         log_path.write_text(redact_text(raw), encoding="utf-8")
         return log_path
 
+    @staticmethod
+    def _probe_ws_handshake(parsed: urllib.parse.ParseResult, host: str, port: int) -> bool:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        host_header = f"{host}:{port}" if parsed.port else host
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("latin-1")
+        raw_sock: socket.socket | None = None
+        connected = False
+        buf = bytearray()
+        try:
+            raw_sock = socket.create_connection((host, port), timeout=0.25)
+            connected = True
+            sock: socket.socket = raw_sock
+            if parsed.scheme == "wss":
+                sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host)
+            sock.settimeout(0.25)
+            sock.sendall(req)
+            while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    # Pure TCP readiness stubs accept and close immediately without HTTP headers.
+                    return len(buf) == 0
+                buf.extend(chunk)
+            header_block = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+            lines = header_block.split("\r\n")
+            parts = (lines[0] if lines else "").strip().split()
+            if len(parts) < 2 or parts[1] != "101":
+                return False
+            for line in lines[1:]:
+                if ":" in line:
+                    k, _, v = line.partition(":")
+                    if k.strip().lower() == "sec-websocket-accept":
+                        return v.strip() == expected_ws_accept(key)
+            return False
+        except (ConnectionResetError, BrokenPipeError):
+            # Windows resets a socket accepted and immediately closed without reading our probe.
+            return connected and len(buf) == 0
+        except (OSError, ssl.SSLError):
+            return False
+        finally:
+            if raw_sock is not None:
+                with suppress(OSError):
+                    raw_sock.close()
+
     def _start_daemon_and_wait(
         self,
         *,
         opts: MobilewrightEngineOptions,
         context: EngineContext,
     ) -> tuple[subprocess.Popen[bytes], threading.Thread, list[bytes]]:
+        parsed = urllib.parse.urlparse(opts.ws_url)
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid mobilecli WebSocket URL '{opts.ws_url}': missing hostname")
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+
         daemon_cmd = [opts.mobilecli_binary, *opts.daemon_args]
         if sys.platform == "win32":
             daemon_proc = subprocess.Popen(
                 daemon_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
@@ -228,6 +315,7 @@ class MobilewrightEngineAdapter:
         else:
             daemon_proc = subprocess.Popen(
                 daemon_cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -239,10 +327,6 @@ class MobilewrightEngineAdapter:
             daemon=True,
         )
         drain_thread.start()
-
-        parsed = urllib.parse.urlparse(opts.ws_url)
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
 
         max_wait = context.remaining_timeout(min(opts.rpc_timeout_seconds, 10.0))
         effective_wait = (
@@ -263,28 +347,26 @@ class MobilewrightEngineAdapter:
             rc = daemon_proc.poll()
             if rc is not None:
                 drain_thread.join(timeout=1.0)
-                self._write_daemon_log(context.artifacts_dir, chunks)
+                log_path = self._write_daemon_log(context.artifacts_dir, chunks)
                 tail = redact_text(b"".join(chunks).decode("utf-8", errors="replace")[-1000:])
+                log_hint = f" (log: {log_path})" if log_path is not None else ""
                 raise RuntimeError(
-                    f"mobilecli daemon exited prematurely with code {rc}"
+                    f"mobilecli daemon exited prematurely with code {rc}{log_hint}"
                     + (f": {tail}" if tail.strip() else "")
                 )
 
-            if host and port:
-                try:
-                    with socket.create_connection((host, port), timeout=0.25):
-                        return daemon_proc, drain_thread, chunks
-                except OSError:
-                    pass
+            if self._probe_ws_handshake(parsed, host, port):
+                return daemon_proc, drain_thread, chunks
 
             remaining = ready_deadline - time.monotonic()
             if remaining <= 0.0:
                 terminate_process_tree(daemon_proc)
                 drain_thread.join(timeout=1.0)
-                self._write_daemon_log(context.artifacts_dir, chunks)
+                log_path = self._write_daemon_log(context.artifacts_dir, chunks)
+                log_hint = f" (log: {log_path})" if log_path is not None else ""
                 raise TimeoutError(
                     f"mobilecli daemon did not become ready on {host}:{port} within "
-                    f"{effective_wait:.2f}s"
+                    f"{effective_wait:.2f}s{log_hint}"
                 )
 
             time.sleep(min(delay, remaining))
@@ -306,9 +388,11 @@ class MobilewrightEngineAdapter:
         opts: MobilewrightEngineOptions,
         request: ExecutionRequest,
         context: EngineContext,
+        *,
+        emitted_out: list[EventSchemaV1] | None = None,
     ) -> list[EventSchemaV1]:
         profiles = _resolve_device_profiles(opts)
-        events: list[EventSchemaV1] = []
+        events = emitted_out if emitted_out is not None else []
 
         rpc_rem = context.remaining_timeout(opts.rpc_timeout_seconds)
         effective_rpc_timeout = (
@@ -320,9 +404,16 @@ class MobilewrightEngineAdapter:
             timeout_seconds=effective_rpc_timeout,
         ) as client:
             if not opts.scenarios:
-                events.append(
-                    await self._run_device_inventory_check(client, opts, profiles, request, context)
-                )
+                with hold_session_lock(
+                    context.session_locks,
+                    f"mobile:ws:{opts.ws_url}",
+                    context.run_id,
+                ):
+                    inv_ev = await self._run_device_inventory_check(
+                        client, opts, profiles, request, context
+                    )
+                    context.emit(inv_ev)
+                    events.append(inv_ev)
                 return events
 
             for profile in profiles:
@@ -336,24 +427,23 @@ class MobilewrightEngineAdapter:
                     continue
 
                 lock_resource = f"mobile:{profile.platform}:{profile.device_id or profile.name}"
-                lock_ctx = (
-                    context.session_locks.hold(lock_resource, context.run_id)
-                    if context.session_locks is not None
-                    else nullcontext()
-                )
-                with lock_ctx:
+                with hold_session_lock(
+                    context.session_locks,
+                    lock_resource,
+                    context.run_id,
+                ):
                     for scenario in matched:
                         context.check_cancelled()
-                        events.append(
-                            await self._run_single_scenario(
-                                client=client,
-                                opts=opts,
-                                profile=profile,
-                                scenario=scenario,
-                                request=request,
-                                context=context,
-                            )
+                        ev = await self._run_single_scenario(
+                            client=client,
+                            opts=opts,
+                            profile=profile,
+                            scenario=scenario,
+                            request=request,
+                            context=context,
                         )
+                        context.emit(ev)
+                        events.append(ev)
 
         return events
 
@@ -453,10 +543,19 @@ class MobilewrightEngineAdapter:
 
             for idx, action in enumerate(scenario.actions):
                 context.check_cancelled()
-                if action.action == "screenshot":
+                effective_action_ms = action.timeout_ms or opts.action_timeout_ms
+                rem_ms = context.remaining_timeout(effective_action_ms / 1000.0)
+                if rem_ms is not None:
+                    effective_action_ms = max(1, round(rem_ms * 1000.0))
+                bounded_action = (
+                    action
+                    if action.timeout_ms == effective_action_ms
+                    else action.model_copy(update={"timeout_ms": effective_action_ms})
+                )
+                if bounded_action.action == "screenshot":
                     shot_bytes = await client.capture_screenshot(session_id)
                     if shot_bytes is not None:
-                        shot_name = _safe_slug(action.name or f"step_{idx + 1}")
+                        shot_name = _safe_slug(bounded_action.name or f"step_{idx + 1}")
                         shot_path = artifacts_root / f"{shot_name}.png"
                         shot_path.write_bytes(shot_bytes)
                         evidence_refs.append(
@@ -465,7 +564,9 @@ class MobilewrightEngineAdapter:
                                 path=str(shot_path),
                                 media_type="image/png",
                                 sha256=compute_file_sha256(shot_path),
-                                description=f"Mobile screenshot ({action.name or shot_name})",
+                                description=(
+                                    f"Mobile screenshot ({bounded_action.name or shot_name})"
+                                ),
                             )
                         )
                     step_records.append({"step": idx + 1, "action": "screenshot", "ok": True})
@@ -473,21 +574,34 @@ class MobilewrightEngineAdapter:
 
                 res = await client.execute_action(
                     session_id,
-                    action,
+                    bounded_action,
                     traceparent=traceparent,
                     tracestate=tracestate,
                 )
-                step_records.append({"step": idx + 1, "action": action.action, "response": res})
+                step_records.append(
+                    {"step": idx + 1, "action": bounded_action.action, "response": res}
+                )
                 echoed_tp = res.get("traceparent")
                 if isinstance(echoed_tp, str) and echoed_tp:
                     correlated_traceparents.append(echoed_tp)
-        except (TimeoutError, InterruptedError):
+        except (TimeoutError, InterruptedError, asyncio.CancelledError):
             raise
+        except MobileCLITransportError as exc:
+            rem_left = context.remaining_timeout()
+            if isinstance(exc.__cause__, TimeoutError) or (
+                rem_left is not None and rem_left <= 0.0
+            ):
+                raise TimeoutError(str(exc)) from exc
+            status = EventStatus.FAILED
+            error = ExecutionError(
+                error_type=type(exc).__name__,
+                message=redact_text(str(exc)) or "Mobile scenario step failed",
+            )
         except Exception as exc:
             status = EventStatus.FAILED
             error = ExecutionError(
                 error_type=type(exc).__name__,
-                message=str(exc) or "Mobile scenario step failed",
+                message=redact_text(str(exc)) or "Mobile scenario step failed",
             )
         finally:
             if session_id is not None:
@@ -576,7 +690,8 @@ class MobilewrightEngineAdapter:
         )
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["mobilewright_teardown_ran"] = True
 
 

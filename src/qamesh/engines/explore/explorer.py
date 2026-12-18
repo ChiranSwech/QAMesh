@@ -151,6 +151,11 @@ def _candidate_pool(
         for cand in candidates
         if cand.tag in {"input", "textarea"} and cand.selector not in filled_selectors
     ]
+    unselected_selects = [
+        cand
+        for cand in candidates
+        if cand.tag == "select" and cand.selector not in filled_selectors
+    ]
     clickable = [
         cand
         for cand in candidates
@@ -166,6 +171,7 @@ def _candidate_pool(
                 c.selector,
             )
         )
+        unselected_selects.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
         clickable.sort(
             key=lambda c: (
                 0 if _is_submit_candidate(c) else 1,
@@ -177,6 +183,7 @@ def _candidate_pool(
         out_fuzz: list[tuple[str, DOMCandidate, str | None]] = [
             ("fill", c, c.selector) for c in unfilled_inputs
         ]
+        out_fuzz.extend(("select", c, c.selector) for c in unselected_selects)
         out_fuzz.extend(("click", c, None) for c in clickable)
         return out_fuzz
 
@@ -189,16 +196,19 @@ def _candidate_pool(
             )
         )
         unfilled_inputs.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
+        unselected_selects.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
         nav_links = [c for c in clickable if c.href]
         buttons = [c for c in clickable if not c.href]
         out_bfs: list[tuple[str, DOMCandidate, str | None]] = [
             ("click", c, None) for c in nav_links
         ]
         out_bfs.extend(("fill", c, c.selector) for c in unfilled_inputs)
+        out_bfs.extend(("select", c, c.selector) for c in unselected_selects)
         out_bfs.extend(("click", c, None) for c in buttons)
         return out_bfs
 
     unfilled_inputs.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
+    unselected_selects.sort(key=lambda c: (-_goal_relevance_score(c, goal_tokens), c.selector))
     clickable.sort(
         key=lambda c: (
             -_goal_relevance_score(c, goal_tokens),
@@ -206,10 +216,9 @@ def _candidate_pool(
             c.selector,
         )
     )
-    best_input_goal = (
-        max(_goal_relevance_score(c, goal_tokens) for c in unfilled_inputs)
-        if unfilled_inputs
-        else -1.0
+    best_input_goal = max(
+        (_goal_relevance_score(c, goal_tokens) for c in [*unfilled_inputs, *unselected_selects]),
+        default=-1.0,
     )
     best_click_goal = (
         max(_goal_relevance_score(c, goal_tokens) for c in clickable) if clickable else -1.0
@@ -219,10 +228,12 @@ def _candidate_pool(
             ("click", c, None) for c in clickable
         ]
         out_goal.extend(("fill", c, c.selector) for c in unfilled_inputs)
+        out_goal.extend(("select", c, c.selector) for c in unselected_selects)
         return out_goal
     out_default: list[tuple[str, DOMCandidate, str | None]] = [
         ("fill", c, c.selector) for c in unfilled_inputs
     ]
+    out_default.extend(("select", c, c.selector) for c in unselected_selects)
     out_default.extend(("click", c, None) for c in clickable)
     return out_default
 
@@ -244,6 +255,8 @@ def _llm_choose_candidate(
     current_url: str,
     llm_provider: ModelProviderAdapter,
     llm_opts: dict[str, Any],
+    *,
+    timeout_seconds: float | None = None,
 ) -> tuple[str, DOMCandidate, str | None] | None:
     if not pool:
         return None
@@ -263,6 +276,7 @@ def _llm_choose_candidate(
             system_prompt="You are a QA exploration planner. Return strict JSON with key 'index'.",
             model=model_hint,
             json_mode=True,
+            timeout_seconds=timeout_seconds,
         ),
         config=llm_opts,
     )
@@ -287,6 +301,7 @@ def _run_vision_check(
     image_path: Path,
     url: str,
     persona: PersonaSpec,
+    timeout_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
     model_hint = vision_opts.get("model") if isinstance(vision_opts.get("model"), str) else None
     v_resp = vision_provider.analyze_screenshot(
@@ -298,6 +313,7 @@ def _run_vision_check(
                 f"or broken layout for persona '{persona.name}' (goal: {persona.goal})."
             ),
             model=model_hint,
+            timeout_seconds=timeout_seconds,
         ),
         config=vision_opts,
     )
@@ -439,7 +455,7 @@ def run_web_persona_exploration(
             interacted: set[str] = set()
             filled: set[str] = set()
 
-            if opts.run_visual_qa or vision_provider is not None:
+            if opts.capture_screenshots or opts.run_visual_qa or vision_provider is not None:
                 need_shot_bytes = (
                     opts.capture_screenshots
                     or bool(opts.baseline_screenshot_path)
@@ -480,7 +496,14 @@ def run_web_persona_exploration(
                         diff_output_path=diff_out,
                     )
                     shot_meta = qa0.get("screenshot_analysis")
-                    if isinstance(shot_meta, dict) and shot_meta.get("diff_path"):
+                    if (
+                        isinstance(shot_meta, dict)
+                        and shot_meta.get("diff_path")
+                        and (
+                            shot_meta.get("exceeds_threshold")
+                            or shot_meta.get("dimension_mismatch")
+                        )
+                    ):
                         diff_path = Path(str(shot_meta["diff_path"]))
                         if diff_path.is_file():
                             evidence_refs.append(
@@ -494,6 +517,7 @@ def run_web_persona_exploration(
                             )
                     all_visual_issues.extend(qa0["issues"])
                 if vision_provider is not None and shot0.is_file():
+                    rem_v0 = context.remaining_timeout()
                     all_visual_issues.extend(
                         _run_vision_check(
                             vision_provider=vision_provider,
@@ -501,12 +525,15 @@ def run_web_persona_exploration(
                             image_path=shot0,
                             url=page.url,
                             persona=persona,
+                            timeout_seconds=max(0.001, rem_v0) if rem_v0 is not None else None,
                         )
                     )
 
             for step_num in range(1, persona.max_steps + 1):
                 context.check_cancelled()
                 step_rem = context.remaining_timeout(opts.timeout_ms / 1000.0)
+                if step_rem is not None and step_rem <= 0.0:
+                    raise TimeoutError("Exploration exceeded remaining run deadline")
                 step_timeout_ms = (
                     max(100, round(step_rem * 1000.0)) if step_rem is not None else opts.timeout_ms
                 )
@@ -520,7 +547,15 @@ def run_web_persona_exploration(
                 )
                 choice: tuple[str, DOMCandidate, str | None] | None = None
                 if llm_provider is not None and pool:
-                    choice = _llm_choose_candidate(pool, persona, page.url, llm_provider, llm_opts)
+                    rem_llm = context.remaining_timeout()
+                    choice = _llm_choose_candidate(
+                        pool,
+                        persona,
+                        page.url,
+                        llm_provider,
+                        llm_opts,
+                        timeout_seconds=max(0.001, rem_llm) if rem_llm is not None else None,
+                    )
                 if choice is None:
                     choice = pool[0] if pool else None
                 if choice is None:
@@ -534,21 +569,66 @@ def run_web_persona_exploration(
                 if act_kind == "fill":
                     filled.add(cand.selector)
                     fill_val = _select_fill_value(cand, persona, step_num)
-                    page.locator(cand.selector).first.fill(fill_val, timeout=step_timeout_ms)
+                    try:
+                        page.locator(cand.selector).first.fill(fill_val, timeout=step_timeout_ms)
+                    except Exception as step_exc:
+                        if context.cancel_event.is_set() or (
+                            (rem_check := context.remaining_timeout()) is not None
+                            and rem_check <= 0.0
+                        ):
+                            context.check_cancelled()
+                            raise TimeoutError(str(step_exc)) from step_exc
+                        console_errors.append(f"[explore_step_error] {step_exc}")
+                        continue
+                elif act_kind == "select":
+                    filled.add(cand.selector)
+                    fill_val = _select_fill_value(cand, persona, step_num)
+                    try:
+                        loc = page.locator(cand.selector).first
+                        opt_vals = loc.evaluate(
+                            "el => Array.from(el.options || []).map(o => o.value)"
+                        )
+                        if isinstance(opt_vals, list) and opt_vals:
+                            if fill_val not in opt_vals:
+                                non_empty = [str(v) for v in opt_vals if str(v)]
+                                fill_val = non_empty[0] if non_empty else str(opt_vals[0])
+                            loc.select_option(fill_val, timeout=step_timeout_ms)
+                    except Exception as step_exc:
+                        if context.cancel_event.is_set() or (
+                            (rem_check := context.remaining_timeout()) is not None
+                            and rem_check <= 0.0
+                        ):
+                            context.check_cancelled()
+                            raise TimeoutError(str(step_exc)) from step_exc
+                        console_errors.append(f"[explore_step_error] {step_exc}")
+                        continue
                 else:
                     interacted.add(cand.selector)
-                    # Skip external origin links so exploration stays scoped cleanly
-                    if (
-                        cand.href
-                        and cand.href.startswith(("http://", "https://"))
-                        and not _same_origin(start_url, cand.href)
-                    ):
+                    if cand.href:
+                        lower_href = cand.href.strip().lower()
+                        if lower_href.startswith(("javascript:", "mailto:", "tel:", "sms:")):
+                            continue
+                        resolved_href = urllib.parse.urljoin(url_before, cand.href)
+                        parsed_href = urllib.parse.urlparse(resolved_href)
+                        if parsed_href.scheme in {"http", "https"} and not _same_origin(
+                            start_url, resolved_href
+                        ):
+                            continue
+                    try:
+                        page.locator(cand.selector).first.click(timeout=step_timeout_ms)
+                        with suppress(Exception):
+                            page.wait_for_timeout(120)
+                            page.wait_for_load_state("domcontentloaded", timeout=2000)
+                            page.wait_for_load_state("networkidle", timeout=1500)
+                    except Exception as step_exc:
+                        if context.cancel_event.is_set() or (
+                            (rem_check := context.remaining_timeout()) is not None
+                            and rem_check <= 0.0
+                        ):
+                            context.check_cancelled()
+                            raise TimeoutError(str(step_exc)) from step_exc
+                        console_errors.append(f"[explore_step_error] {step_exc}")
                         continue
-                    page.locator(cand.selector).first.click(timeout=step_timeout_ms)
-                    with suppress(Exception):
-                        page.wait_for_timeout(120)
-                        page.wait_for_load_state("domcontentloaded", timeout=2000)
-                        page.wait_for_load_state("networkidle", timeout=1500)
 
                 url_after = page.url
                 if url_after not in visited_urls:
@@ -585,6 +665,8 @@ def run_web_persona_exploration(
                             screenshot_bytes=step_shot_bytes,
                             rtl=persona.rtl,
                             min_touch_target_px=44 if persona.is_mobile else 24,
+                            ignore_selectors=opts.ignore_selectors,
+                            ignore_regions=opts.ignore_regions,
                         )
                     except Exception:
                         with suppress(Exception):
@@ -594,27 +676,36 @@ def run_web_persona_exploration(
                             screenshot_bytes=step_shot_bytes,
                             rtl=persona.rtl,
                             min_touch_target_px=44 if persona.is_mobile else 24,
+                            ignore_selectors=opts.ignore_selectors,
+                            ignore_regions=opts.ignore_regions,
                         )
                     step_visual_issues = list(qa_res["issues"])
                     all_visual_issues.extend(step_visual_issues)
                 if vision_provider is not None and step_shot_file is not None:
+                    rem_vi = context.remaining_timeout()
                     vision_issues = _run_vision_check(
                         vision_provider=vision_provider,
                         vision_opts=vision_opts,
                         image_path=step_shot_file,
                         url=url_after,
                         persona=persona,
+                        timeout_seconds=max(0.001, rem_vi) if rem_vi is not None else None,
                     )
                     step_visual_issues.extend(vision_issues)
                     all_visual_issues.extend(vision_issues)
 
+                step_action_name: Literal["fill", "select", "click"] = (
+                    "fill"
+                    if act_kind == "fill"
+                    else ("select" if act_kind == "select" else "click")
+                )
                 steps.append(
                     CapturedExplorationStep(
                         step_index=step_num,
                         persona=persona.name,
                         url_before=url_before,
                         url_after=url_after,
-                        action="fill" if act_kind == "fill" else "click",
+                        action=step_action_name,
                         selector=cand.selector,
                         fallback_selectors=cand.fallback_selectors,
                         value=fill_val,
@@ -701,7 +792,8 @@ async def _run_mobile_persona_async(
         viewport_width=persona.viewport_width,
         viewport_height=persona.viewport_height,
     )
-    traceparent = format_traceparent(trace_id, span_id)
+    traceparent = format_traceparent(trace_id, span_id) if opts.propagate_traceparent else None
+    tracestate = format_tracestate(run_id) if opts.propagate_traceparent else None
 
     assert opts.mobile_ws_url is not None
     rpc_timeout = context.remaining_timeout(15.0)
@@ -709,7 +801,7 @@ async def _run_mobile_persona_async(
     async with MobileCLIRPCClient(
         opts.mobile_ws_url, timeout_seconds=effective_rpc_timeout
     ) as client:
-        sess = await client.start_session(profile, traceparent=traceparent)
+        sess = await client.start_session(profile, traceparent=traceparent, tracestate=tracestate)
         session_id = str(sess.get("session_id") or "default")
         try:
             ui_tree = await client.get_ui_tree(session_id)
@@ -744,10 +836,16 @@ async def _run_mobile_persona_async(
 
             for idx, act in enumerate(actions[: persona.max_steps], start=1):
                 context.check_cancelled()
-                await client.execute_action(session_id, act, traceparent=traceparent)
+                if act.action != "screenshot":
+                    await client.execute_action(
+                        session_id,
+                        act,
+                        traceparent=traceparent,
+                        tracestate=tracestate,
+                    )
                 shot_bytes = (
                     await client.capture_screenshot(session_id)
-                    if opts.capture_screenshots
+                    if (opts.capture_screenshots or act.action == "screenshot")
                     else None
                 )
                 shot_path_str: str | None = None
@@ -770,7 +868,7 @@ async def _run_mobile_persona_async(
                         persona=persona.name,
                         url_before=f"mobile://{persona.platform}",
                         url_after=f"mobile://{persona.platform}",
-                        action="tap",
+                        action=act.action,
                         selector=act.selector or act.action,
                         value=act.value or act.text,
                         screenshot_path=shot_path_str,
@@ -889,7 +987,11 @@ def replay_exploration_trace(
                 if rem_replay_s is not None
                 else opts.timeout_ms
             )
-            browser_context = browser.new_context(viewport={"width": vp_w, "height": vp_h})
+            browser_context = browser.new_context(
+                viewport={"width": vp_w, "height": vp_h},
+                is_mobile=bool(trace.device_info.get("is_mobile", False)),
+                has_touch=bool(trace.device_info.get("has_touch", False)),
+            )
             browser_context.set_default_timeout(min(replay_timeout_ms, 2500))
             if opts.propagate_traceparent:
                 replay_traceparent = format_traceparent(trace_id, span_id)
@@ -927,18 +1029,28 @@ def replay_exploration_trace(
             for step in trace.steps:
                 context.check_cancelled()
                 try:
+                    if step.action in {"goto", "open_url"}:
+                        page.goto(step.url_after, wait_until="load", timeout=replay_timeout_ms)
+                        steps_replayed += 1
+                        continue
                     locator = page.locator(step.selector).first
                     locator.wait_for(state="visible", timeout=2000)
-                    if step.action == "fill":
+                    if step.action in {"fill", "type_text"}:
                         locator.fill(step.value or "", timeout=2000)
+                    elif step.action == "select":
+                        locator.select_option(step.value or "", timeout=2000)
                     elif step.action in {"click", "tap"}:
                         locator.click(timeout=2000)
-                    elif step.action == "goto":
-                        page.goto(step.url_after, wait_until="load", timeout=replay_timeout_ms)
+                    elif step.action in {"press", "press_key"}:
+                        locator.press(step.value or "Enter", timeout=2000)
                     steps_replayed += 1
                 except (TimeoutError, InterruptedError):
                     raise
                 except Exception as exc:
+                    rem_left = context.remaining_timeout()
+                    if context.cancel_event.is_set() or (rem_left is not None and rem_left <= 0.0):
+                        context.check_cancelled()
+                        raise TimeoutError(str(exc)) from exc
                     # Non-silent rule: record original selector failure cleanly AND propose healing.
                     failure_info = {
                         "step_index": step.step_index,
@@ -983,11 +1095,13 @@ def replay_exploration_trace(
         proposals_path = replay_dir / "healing-proposals.json"
         proposals_path.write_text(
             json.dumps(
-                {
-                    "exploration_id": trace.exploration_id,
-                    "original_failure_preserved": True,
-                    "healing_proposals": [p.model_dump(mode="json") for p in proposals],
-                },
+                redact_secrets(
+                    {
+                        "exploration_id": trace.exploration_id,
+                        "original_failure_preserved": True,
+                        "healing_proposals": [p.model_dump(mode="json") for p in proposals],
+                    }
+                ),
                 indent=2,
                 default=str,
             ),
@@ -1016,7 +1130,10 @@ def replay_exploration_trace(
         "healing_proposals_path": str(proposals_path) if proposals_path is not None else None,
     }
     report_path = replay_dir / "replay-report.json"
-    report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report_path.write_text(
+        json.dumps(redact_secrets(report), indent=2, default=str),
+        encoding="utf-8",
+    )
     evidence_refs.append(
         EvidenceRef(
             kind=EvidenceKind.REPORT,

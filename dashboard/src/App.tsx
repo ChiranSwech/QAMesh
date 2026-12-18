@@ -25,6 +25,7 @@ export function App() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [tokenInput, setTokenInput] = useState<string>("");
 
   const loadInitial = useCallback(async () => {
     setLoading(true);
@@ -170,8 +171,30 @@ export function App() {
       </header>
 
       {error && (
-        <div className="banner-error">
-          <strong>Error loading QAMesh data:</strong> {error}
+        <div className="banner-error stack-tight">
+          <div>
+            <strong>Error loading QAMesh data:</strong> {error}
+          </div>
+          {error.includes("401") && (
+            <form
+              className="filters-row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                dashboardClient.setAuthToken(tokenInput);
+                void loadInitial();
+              }}
+            >
+              <input
+                type="password"
+                placeholder="Enter dashboard Bearer token..."
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+              />
+              <button className="ghost-btn" type="submit">
+                Authenticate
+              </button>
+            </form>
+          )}
         </div>
       )}
 

@@ -5,13 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import threading
 import urllib.parse
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from qamesh.core.config import redact_secrets
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -39,6 +40,7 @@ from qamesh.core.events.trace import (
     should_propagate_trace,
 )
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.execution.locks import hold_session_lock
 from qamesh.core.plugins.hookspecs import hookimpl
 from qamesh.engines.accessibility.models import (
     A11yDeviceProfile,
@@ -78,7 +80,8 @@ class AccessibilityEngineAdapter:
     """Playwright (axe-core or built-in WCAG) + DOM geometry + optional Pa11y adapter."""
 
     def __init__(self) -> None:
-        self._initialized = False
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
 
     @property
     def metadata(self) -> EngineMetadata:
@@ -106,12 +109,14 @@ class AccessibilityEngineAdapter:
         AccessibilityEngineOptions.model_validate(config)
 
     def setup(self, context: EngineContext) -> None:
-        self._initialized = True
+        with self._setup_lock:
+            self._setup_depth += 1
         context.shared_state["accessibility_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._initialized:
-            raise RuntimeError("AccessibilityEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("AccessibilityEngineAdapter.execute called before setup()")
 
         opts = AccessibilityEngineOptions.model_validate(request.options)
         resolved_mode = "pa11y" if opts.mode == "pa11y" or opts.pa11y_command else "playwright_axe"
@@ -148,9 +153,13 @@ class AccessibilityEngineAdapter:
             lock_resource = f"playwright:storage:{Path(opts.storage_state_path).resolve()}"
 
         lock_ctx = (
-            context.session_locks.hold(lock_resource, context.run_id)
-            if context.session_locks is not None and lock_resource is not None
-            else nullcontext()
+            hold_session_lock(
+                context.session_locks,
+                lock_resource,
+                context.run_id,
+            )
+            if lock_resource is not None
+            else hold_session_lock(None, "", context.run_id)
         )
         with lock_ctx:
             return self._run_playwright_axe_matrix(opts, targets, request, context)
@@ -252,6 +261,7 @@ class AccessibilityEngineAdapter:
         browser_context.set_default_timeout(effective_timeout_ms)
 
         active_span_holder: list[str] = [root_span]
+        correlated_traceparents_holder: list[set[str]] = [set()]
         if opts.propagate_traceparent:
             tracestate = format_tracestate(request.run_id)
             allowed_origins: set[str] = {
@@ -287,6 +297,15 @@ class AccessibilityEngineAdapter:
 
             browser_context.route("**/*", _route_handler)
 
+        def _on_a11y_response(resp: Any) -> None:
+            headers = getattr(resp, "headers", None)
+            if isinstance(headers, dict):
+                for k, v in headers.items():
+                    if str(k).lower() == TRACEPARENT_HEADER and isinstance(v, str) and v.strip():
+                        correlated_traceparents_holder[0].add(v.strip())
+
+        browser_context.on("response", _on_a11y_response)
+
         page = browser_context.new_page()
         console_errors: list[str] = []
         page_errors: list[str] = []
@@ -303,10 +322,19 @@ class AccessibilityEngineAdapter:
             setup_evidence: list[EvidenceRef] = []
 
             for step_idx, step in enumerate(opts.setup_actions, start=1):
+                context.check_cancelled()
+                step_rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+                if step_rem_s is not None and step_rem_s <= 0.0:
+                    raise TimeoutError("Accessibility setup exceeded remaining run deadline")
+                step_timeout_ms = (
+                    max(1, round(step_rem_s * 1000.0))
+                    if step_rem_s is not None
+                    else opts.timeout_ms
+                )
                 execute_web_action(
                     page=page,
                     step=step,
-                    default_timeout_ms=opts.timeout_ms,
+                    default_timeout_ms=step_timeout_ms,
                     artifacts_dir=prelude_dir,
                     slug="setup",
                     span_id=root_span,
@@ -320,6 +348,7 @@ class AccessibilityEngineAdapter:
                 context.check_cancelled()
                 span_id = new_span_id()
                 active_span_holder[0] = span_id
+                correlated_traceparents_holder[0] = set()
                 ev = self._audit_single_target(
                     page=page,
                     profile=profile,
@@ -331,6 +360,7 @@ class AccessibilityEngineAdapter:
                     span_id=span_id,
                     console_errors=console_errors,
                     page_errors=page_errors,
+                    correlated_traceparents=correlated_traceparents_holder[0],
                 )
                 context.emit(ev)
                 results.append(ev)
@@ -352,6 +382,7 @@ class AccessibilityEngineAdapter:
         span_id: str,
         console_errors: list[str],
         page_errors: list[str],
+        correlated_traceparents: set[str] | None = None,
     ) -> EventSchemaV1:
         started_at = datetime.now(UTC)
         resolved_url = _resolve_target_url(target.url, opts.base_url)
@@ -369,18 +400,31 @@ class AccessibilityEngineAdapter:
         metrics: dict[str, float] = {}
 
         rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+        if rem_s is not None and rem_s <= 0.0:
+            raise TimeoutError("Accessibility audit exceeded remaining run deadline")
         effective_timeout_ms = (
-            max(100, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
+            max(1, round(rem_s * 1000.0)) if rem_s is not None else opts.timeout_ms
         )
+        page.set_default_timeout(effective_timeout_ms)
+
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
         try:
             page.goto(resolved_url, wait_until="load", timeout=effective_timeout_ms)
             for step_idx, step in enumerate(target.setup_actions, start=1):
                 context.check_cancelled()
+                step_rem_s = context.remaining_timeout(opts.timeout_ms / 1000.0)
+                if step_rem_s is not None and step_rem_s <= 0.0:
+                    raise TimeoutError("Accessibility setup action exceeded remaining run deadline")
+                step_timeout_ms = (
+                    max(1, round(step_rem_s * 1000.0))
+                    if step_rem_s is not None
+                    else effective_timeout_ms
+                )
                 execute_web_action(
                     page=page,
                     step=step,
-                    default_timeout_ms=effective_timeout_ms,
+                    default_timeout_ms=step_timeout_ms,
                     artifacts_dir=target_dir,
                     slug=case_slug,
                     span_id=span_id,
@@ -474,10 +518,16 @@ class AccessibilityEngineAdapter:
         except (TimeoutError, InterruptedError):
             raise
         except Exception as exc:
+            rem_left = context.remaining_timeout()
+            if context.cancel_event.is_set() or (
+                isinstance(exc, PlaywrightTimeoutError) and rem_left is not None and rem_left <= 0.0
+            ):
+                context.check_cancelled()
+                raise TimeoutError(redact_text(str(exc))) from exc
             status = EventStatus.FAILED
             error_obj = ExecutionError(
                 error_type=type(exc).__name__,
-                message=str(exc) or f"Accessibility audit failed for '{target.name}'",
+                message=redact_text(str(exc)) or f"Accessibility audit failed for '{target.name}'",
             )
         finally:
             ended_at = datetime.now(UTC)
@@ -529,11 +579,17 @@ class AccessibilityEngineAdapter:
                 "url": resolved_url,
                 "profile_name": profile.name,
                 "traceparent": traceparent,
+                **(
+                    {"correlated_traceparents": sorted(correlated_traceparents)}
+                    if correlated_traceparents
+                    else {}
+                ),
             },
         )
 
     def teardown(self, context: EngineContext) -> None:
-        self._initialized = False
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
         context.shared_state["accessibility_teardown_ran"] = True
 
 

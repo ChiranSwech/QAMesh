@@ -1269,7 +1269,7 @@
             <div class="kpi-card">
               <div class="kpi-label">Events Outcome</div>
               <div class="kpi-value">${run ? run.passed_events : 0}<span class="muted" style="font-size:1rem;"> / ${totalEv}</span></div>
-              <div class="kpi-sub">${run ? run.failed_events : 0} failed · ${run ? run.error_events : 0} error · ${run ? run.skipped_events : 0} skipped</div>
+              <div class="kpi-sub">${run ? run.failed_events : 0} failed · ${run ? run.error_events : 0} error · ${run ? run.skipped_events : 0} skipped${run && run.metadata && run.metadata.warn_events ? ` · ${run.metadata.warn_events} warn` : ""}</div>
               <div class="split-bar">
                 <div class="split-seg-passed" style="width:${pW.toFixed(1)}%"></div>
                 <div class="split-seg-failed" style="width:${fW.toFixed(1)}%"></div>
@@ -1290,7 +1290,7 @@
             <div class="kpi-card">
               <div class="kpi-label">Quality Layers</div>
               <div class="kpi-value">${layers.length}</div>
-              <div class="kpi-sub">${layers.map((l) => l.layer).join(", ") || "none"}</div>
+              <div class="kpi-sub">${layers.map((l) => esc(l.layer)).join(", ") || "none"}</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Clusters &amp; Stability</div>
@@ -1442,6 +1442,8 @@
               <div class="pills-wrap">
                 <span class="badge badge-neutral">${esc(ref.kind)}</span>
                 ${ref.sha256 ? `<span class="mono xs muted" title="${esc(ref.sha256)}">sha256:${esc(ref.sha256.slice(0, 12))}</span>` : ""}
+                ${excerptObj && excerptObj.integrity_verified === false ? '<span class="badge badge-failed">INTEGRITY MISMATCH</span>' : excerptObj && excerptObj.integrity_verified === true ? '<span class="badge badge-passed">SHA256 OK</span>' : ""}
+                ${excerptObj && excerptObj.exists === false ? '<span class="badge badge-error">MISSING ON DISK</span>' : ""}
               </div>
               <div class="pills-wrap">
                 ${excerptText ? `<button class="btn btn-xs" data-copy="${esc(excerptText)}" data-copy-label="artifact content">Copy</button>` : ""}
@@ -1449,7 +1451,7 @@
               </div>
             </div>
             <div class="mono xs muted wrap-break">${esc(ref.path)}</div>
-            ${isImg && mediaUrl ? `<div class="shot-thumb" data-open-shot="${esc(mediaUrl)}" data-shot-title="${esc(ev.test_case + " · " + ref.kind)}">
+            ${excerptObj && excerptObj.exists === false ? `<p class="xs rose" style="margin:0.4rem 0 0;">Artifact file missing on disk: ${esc(ref.path)}</p>` : isImg && mediaUrl ? `<div class="shot-thumb" data-open-shot="${esc(mediaUrl)}" data-shot-title="${esc(ev.test_case + " · " + ref.kind)}">
               <img src="${esc(mediaUrl)}" alt="${esc(ref.description || ref.path)}" loading="lazy" />
             </div>` : isImg ? `<p class="xs muted" style="margin:0.4rem 0 0;">Image stored on disk (not inline-embedded): ${esc(ref.path)}</p>` : ""}
             ${excerptText ? `<pre class="code-block">${esc(excerptText)}</pre>` : ""}
@@ -1999,6 +2001,32 @@
                 <td class="mono">${esc(evB.test_case)}</td>
                 <td><span class="badge badge-${esc(evA.status)}">${esc(evA.status)}</span></td>
                 <td><span class="badge badge-${esc(evB.status)}">${esc(evB.status)}</span></td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          ${added.length ? `<section class="panel">
+            <div class="panel-header"><h3>Added Tests (${added.length})</h3></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Case</th><th>Layer / Engine</th><th>Status in B</th><th>Duration</th></tr></thead>
+              <tbody>${added.map((evB) => `<tr>
+                <td class="mono">${esc(evB.test_case)}</td>
+                <td class="mono xs">${esc(evB.layer)}/${esc(evB.engine_name)}</td>
+                <td><span class="badge badge-${esc(evB.status)}">${esc(evB.status)}</span></td>
+                <td class="mono xs">${fmtMs(evB.duration_ms)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          ${removed.length ? `<section class="panel">
+            <div class="panel-header"><h3>Removed Tests (${removed.length})</h3></div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Test Case</th><th>Layer / Engine</th><th>Status in A</th><th>Duration</th></tr></thead>
+              <tbody>${removed.map((evA) => `<tr>
+                <td class="mono">${esc(evA.test_case)}</td>
+                <td class="mono xs">${esc(evA.layer)}/${esc(evA.engine_name)}</td>
+                <td><span class="badge badge-${esc(evA.status)}">${esc(evA.status)}</span></td>
+                <td class="mono xs">${fmtMs(evA.duration_ms)}</td>
               </tr>`).join("")}</tbody>
             </table></div>
           </section>` : ""}

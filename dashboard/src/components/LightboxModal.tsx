@@ -56,9 +56,14 @@ export function LightboxModal({ items, activeIndex, onClose, onStep }: LightboxM
                   <>
                     <ShieldAlert size={12} className="rose" /> Integrity Mismatch
                   </>
+                ) : current.integrityVerified === true ? (
+                  <>
+                    <ShieldCheck size={12} className="emerald" /> Verified sha256:
+                    {current.sha256.slice(0, 12)}
+                  </>
                 ) : (
                   <>
-                    <ShieldCheck size={12} className="emerald" /> sha256:
+                    <ShieldAlert size={12} className="amber" /> Unverified sha256:
                     {current.sha256.slice(0, 12)}
                   </>
                 )}

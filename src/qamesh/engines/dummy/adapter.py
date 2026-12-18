@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -34,6 +35,8 @@ class DummyEngineAdapter:
     """Reference engine adapter emitting deterministic EventSchemaV1 events."""
 
     def __init__(self) -> None:
+        self._setup_lock = threading.Lock()
+        self._setup_depth = 0
         self._setup_completed = False
         self._teardown_completed = False
 
@@ -59,13 +62,16 @@ class DummyEngineAdapter:
             raise ValueError("Dummy engine option 'count' must be a positive integer")
 
     def setup(self, context: EngineContext) -> None:
-        self._setup_completed = True
-        self._teardown_completed = False
+        with self._setup_lock:
+            self._setup_depth += 1
+            self._setup_completed = True
+            self._teardown_completed = False
         context.shared_state["dummy_setup_ran"] = True
 
     def execute(self, request: ExecutionRequest, context: EngineContext) -> EngineResult:
-        if not self._setup_completed:
-            raise RuntimeError("DummyEngineAdapter.execute called before setup()")
+        with self._setup_lock:
+            if self._setup_depth <= 0:
+                raise RuntimeError("DummyEngineAdapter.execute called before setup()")
 
         scenario = str(request.options.get("scenario", "pass"))
         count = int(request.options.get("count", 1))
@@ -85,6 +91,7 @@ class DummyEngineAdapter:
         root_span = new_span_id()
 
         for index, (case_name, status) in enumerate(case_specs, start=1):
+            context.check_cancelled()
             started = datetime.now(UTC)
             ended = started + timedelta(milliseconds=12.5 * index)
             log_path = context.artifacts_dir / f"{case_name}.json"
@@ -155,7 +162,10 @@ class DummyEngineAdapter:
         )
 
     def teardown(self, context: EngineContext) -> None:
-        self._teardown_completed = True
+        with self._setup_lock:
+            self._setup_depth = max(0, self._setup_depth - 1)
+            self._setup_completed = self._setup_depth > 0
+            self._teardown_completed = self._setup_depth == 0
         context.shared_state["dummy_teardown_ran"] = True
 
     @staticmethod
