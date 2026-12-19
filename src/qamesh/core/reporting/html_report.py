@@ -25,6 +25,7 @@ from qamesh.core.reporting.analytics import (
     compute_flakiness_from_events,
 )
 from qamesh.core.reporting.reports import (
+    HistoryConfidence,
     QualityTrends,
     RunReport,
     RunTrendPoint,
@@ -158,19 +159,44 @@ def _synthesise_trends_from_runs(
 ) -> dict[str, Any]:
     ordered = list(reversed(reports))
     total_events = sum(r.run.total_events for r in reports)
+    total_skipped = sum(r.run.skipped_events for r in reports)
+    total_executed = max(0, total_events - total_skipped)
     passed_events = sum(r.run.passed_events for r in reports)
     overall_rate = round(passed_events / total_events, 4) if total_events > 0 else 0.0
+    executed_rate = round(passed_events / total_executed, 4) if total_executed > 0 else 0.0
     durations = [float(r.run.duration_ms or 0.0) for r in reports]
     avg_dur = round(sum(durations) / len(durations), 3) if durations else 0.0
+    runs_with_failures = sum(
+        1 for r in reports if r.run.failed_events > 0 or r.run.error_events > 0
+    )
+
+    if len(reports) < 2:
+        conf: HistoryConfidence = "insufficient"
+        note = (
+            "Only 1 run recorded (or none). Need at least 2 runs to detect regressions or trends."
+        )
+    elif len(reports) < 5:
+        conf = "low"
+        note = f"Based on {len(reports)} runs. Collect 5+ runs for reliable baseline trends."
+    elif len(reports) < 10:
+        conf = "moderate"
+        note = f"Based on {len(reports)} runs. Good directional signal; 10+ runs recommended."
+    else:
+        conf = "high"
+        note = f"Based on {len(reports)} runs. Strong historical baseline."
 
     layer_totals: dict[str, int] = {}
+    layer_executed: dict[str, int] = {}
     layer_passed: dict[str, int] = {}
     fp_agg: dict[str, dict[str, Any]] = {}
     trend_points: list[RunTrendPoint] = []
 
     for rep in ordered:
         r = rep.run
+        executed = max(0, r.total_events - r.skipped_events)
         rate = round(r.passed_events / r.total_events, 4) if r.total_events > 0 else 0.0
+        exec_rate = round(r.passed_events / executed, 4) if executed > 0 else 0.0
+        warn_cnt = sum(ls.warn for ls in rep.layers)
         trend_points.append(
             RunTrendPoint(
                 run_id=r.run_id,
@@ -181,12 +207,17 @@ def _synthesise_trends_from_runs(
                 passed_events=r.passed_events,
                 failed_events=r.failed_events,
                 error_events=r.error_events,
+                skipped_events=r.skipped_events,
+                warn_events=warn_cnt,
+                executed_events=executed,
                 pass_rate=rate,
+                executed_pass_rate=exec_rate,
             )
         )
         for ls in rep.layers:
             key = ls.layer.value
             layer_totals[key] = layer_totals.get(key, 0) + ls.total
+            layer_executed[key] = layer_executed.get(key, 0) + max(0, ls.total - ls.skipped)
             layer_passed[key] = layer_passed.get(key, 0) + ls.passed
         for cl in rep.failure_clusters:
             entry = fp_agg.get(cl.fingerprint)
@@ -196,6 +227,7 @@ def _synthesise_trends_from_runs(
                     "error_type": cl.error_type,
                     "message": cl.message,
                     "count": cl.count,
+                    "severity": cl.severity,
                     "engines": list(cl.engines),
                     "test_cases": list(cl.test_cases),
                 }
@@ -209,6 +241,11 @@ def _synthesise_trends_from_runs(
         for layer, total in sorted(layer_totals.items())
         if total > 0
     }
+    layer_executed_pass_rates = {
+        layer: round(layer_passed[layer] / exec_total, 4)
+        for layer, exec_total in sorted(layer_executed.items())
+        if exec_total > 0
+    }
     top_fps = sorted(
         fp_agg.values(),
         key=lambda item: (-int(item["count"]), str(item["fingerprint"])),
@@ -217,10 +254,17 @@ def _synthesise_trends_from_runs(
     trends = QualityTrends(
         window_size=max(1, len(reports)),
         total_runs=len(reports),
+        executed_events=total_executed,
+        skipped_events=total_skipped,
         overall_pass_rate=overall_rate,
+        executed_pass_rate=executed_rate,
         average_duration_ms=avg_dur,
+        history_confidence=conf,
+        history_note=note,
+        runs_with_failures=runs_with_failures,
         recent_runs=trend_points,
         layer_pass_rates=layer_pass_rates,
+        layer_executed_pass_rates=layer_executed_pass_rates,
         top_failure_fingerprints=top_fps,
     )
     return trends.model_dump(mode="json")
@@ -236,13 +280,17 @@ def load_standalone_template() -> str:
     return _TEMPLATE_PATH.read_text(encoding="utf-8")
 
 
-def render_standalone_html_payload(payload: dict[str, Any]) -> str:
+def render_standalone_html_payload(
+    payload: dict[str, Any],
+    *,
+    already_redacted: bool = False,
+) -> str:
     """Render a standalone self-contained HTML report from a normalized payload dict."""
     template = load_standalone_template()
     if _PAYLOAD_PLACEHOLDER not in template:
         raise RuntimeError(f"Standalone report template missing '{_PAYLOAD_PLACEHOLDER}' marker")
-    redacted = redact_secrets(payload)
-    encoded = _safe_json_for_script_tag(redacted)
+    safe_payload = payload if already_redacted else redact_secrets(payload)
+    encoded = _safe_json_for_script_tag(safe_payload)
     return template.replace(_PAYLOAD_PLACEHOLDER, encoded, 1)
 
 
@@ -346,7 +394,7 @@ def format_run_report_html(
         },
         "traces": {trace_id: trace_payload},
     }
-    return render_standalone_html_payload(payload)
+    return render_standalone_html_payload(payload, already_redacted=True)
 
 
 def build_standalone_html_from_store(
@@ -382,10 +430,19 @@ def build_standalone_html_from_store(
     traces: dict[str, dict[str, Any]] = {}
     events_by_run: dict[str, list[EventSchemaV1]] = {}
 
-    for run in target_runs:
+    total_target_runs = len(target_runs)
+    for idx, run in enumerate(target_runs):
         evs = store.list_events(run.run_id)
         events_by_run[run.run_id] = evs
-        rep = build_run_report(run, evs)
+        prev_run = target_runs[idx + 1] if idx + 1 < total_target_runs else None
+        prev_evs = store.list_events(prev_run.run_id) if prev_run is not None else None
+        rep = build_run_report(
+            run,
+            evs,
+            baseline_run=prev_run,
+            baseline_events=prev_evs,
+            historical_run_count=total_target_runs,
+        )
         excerpts, media_urls = _collect_evidence_bundle(evs, allowed_dirs=allowed_dirs)
         run_details[run.run_id] = {
             "report": rep.model_dump(mode="json"),
@@ -438,4 +495,4 @@ def build_standalone_html_from_store(
         "run_details": run_details,
         "traces": traces,
     }
-    return render_standalone_html_payload(payload)
+    return render_standalone_html_payload(payload, already_redacted=True)

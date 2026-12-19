@@ -1258,8 +1258,38 @@
 
         const nonStable = (flakiness.insights || []).filter((i) => i.classification !== "stable");
         const allFlakeRows = (nonStable.length ? nonStable : (flakiness.insights || [])).slice(0, 15);
+        const execSum = report ? report.executive_summary : null;
+        const readiness = report ? report.quality_readiness : null;
+        const evComp = report ? report.evidence_completeness : null;
+        const regSum = report ? report.regression_summary : null;
+        const qi = report ? report.quality_intelligence : null;
+        const di = report ? report.domain_intelligence : null;
+        const ds = report ? report.decision_support : null;
+        const histExecRate = trends.executed_pass_rate !== undefined ? trends.executed_pass_rate : trends.overall_pass_rate;
+        const histConf = trends.history_confidence || ((trends.total_runs || 0) < 2 ? "insufficient" : "low");
+        const rStatusCls = readiness && readiness.status === "ready"
+          ? "badge-passed"
+          : readiness && readiness.status === "ready_with_warnings"
+            ? "badge-error"
+            : readiness && readiness.status === "inconclusive"
+              ? "badge-neutral"
+              : "badge-failed";
+        const gateBadgeCls = (st) => st === "pass" ? "badge-passed" : st === "fail" ? "badge-failed" : st === "warn" ? "badge-error" : "badge-neutral";
 
         return `<div class="stack">
+          ${execSum ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Executive Summary &amp; Quality Readiness</h3>
+              <span class="badge ${rStatusCls}">${esc(execSum.readiness_status.replaceAll("_", " ").toUpperCase())}</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:8px;">
+              <div style="font-weight:600;">${esc(execSum.headline)}</div>
+              <div class="muted xs mono">Executed pass rate: ${fmtPct(execSum.executed_pass_rate)} (${execSum.executed_events} executed, ${execSum.skipped_events} skipped excluded)</div>
+            </div>
+            ${execSum.top_blocker ? `<div class="small" style="margin-bottom:6px;"><span class="amber strong">Top Blocker:</span> ${esc(execSum.top_blocker)}</div>` : ""}
+            ${histConf === "insufficient" || histConf === "low" ? `<div class="muted xs" style="margin-top:4px;">History note (${esc(histConf)} confidence): ${esc(trends.history_note || "Need more stored runs for reliable trend baselines.")}</div>` : ""}
+          </section>` : ""}
+
           <section class="kpi-grid">
             <div class="kpi-card">
               <div class="kpi-label">Active Run Verdict</div>
@@ -1278,9 +1308,9 @@
               </div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">History Pass Rate</div>
-              <div class="kpi-value emerald">${fmtPct(trends.overall_pass_rate)}</div>
-              <div class="kpi-sub">${trends.total_runs || 0} stored run(s) · avg ${fmtMs(trends.average_duration_ms)}</div>
+              <div class="kpi-label">Executed Pass Rate (History)</div>
+              <div class="kpi-value emerald">${fmtPct(histExecRate)}</div>
+              <div class="kpi-sub">${trends.total_runs || 0} run(s) · ${esc(histConf)} confidence · avg ${fmtMs(trends.average_duration_ms)}</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">Latency P95 / Max</div>
@@ -1293,11 +1323,99 @@
               <div class="kpi-sub">${layers.map((l) => esc(l.layer)).join(", ") || "none"}</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">Clusters &amp; Stability</div>
-              <div class="kpi-value ${clusters.length ? "rose" : "emerald"}">${clusters.length}</div>
-              <div class="kpi-sub">${flakiness.flaky_tests || 0} flaky · ${report ? report.evidence_count : 0} evidence refs</div>
+              <div class="kpi-label">Evidence &amp; Clusters</div>
+              <div class="kpi-value ${clusters.length ? "rose" : "emerald"}">${evComp ? `${evComp.failure_coverage_pct}%` : `${clusters.length}`}</div>
+              <div class="kpi-sub">${evComp ? `${evComp.failed_events_missing_evidence} missing on fails · ` : ""}${clusters.length} cluster(s) · ${flakiness.flaky_tests || 0} flaky</div>
             </div>
           </section>
+
+          ${readiness && (readiness.gates || []).length ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Quality Readiness Gates</h3>
+              <span class="muted small">Explicit pass / warn / fail / inconclusive rules</span>
+            </div>
+            <div class="table-wrap"><table>
+              <thead><tr><th>Gate</th><th>Status</th><th>Actual</th><th>Threshold</th><th>Explanation</th></tr></thead>
+              <tbody>${readiness.gates.map((g) => `<tr>
+                <td class="strong">${esc(g.name)}</td>
+                <td><span class="badge ${gateBadgeCls(g.status)}">${esc(g.status.toUpperCase())}</span></td>
+                <td class="mono xs">${esc(g.actual)}</td>
+                <td class="mono xs muted">${esc(g.threshold)}</td>
+                <td class="small">${esc(g.explanation)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>
+          </section>` : ""}
+
+          ${evComp && evComp.failed_events_missing_evidence > 0 ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Evidence Completeness Gaps</h3>
+              <span class="badge badge-error">${evComp.failed_events_missing_evidence} failing test(s) missing artifacts</span>
+            </div>
+            <div class="muted small" style="margin-bottom:6px;">Overall evidence coverage: <strong>${evComp.overall_coverage_pct}%</strong> (${evComp.events_with_evidence}/${evComp.total_events}) · Failure coverage: <strong>${evComp.failure_coverage_pct}%</strong> (${evComp.failed_events_with_evidence}/${evComp.failed_events})</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">${(evComp.missing_evidence_tests || []).map((tc) => {
+              const part = String(tc).split("::").pop() || tc;
+              return `<button class="link-btn mono xs" data-jump-query="${esc(part)}">${esc(tc)}</button>`;
+            }).join("")}</div>
+          </section>` : ""}
+
+          ${regSum ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Regression Summary vs Previous Run</h3>
+              <span class="muted small mono">${esc(regSum.baseline_run_id)}</span>
+            </div>
+            <div class="small">${esc(regSum.summary_text)} · Pass rate delta: <span class="mono strong">${(Number(regSum.pass_rate_delta || 0) * 100 >= 0 ? "+" : "")}${(Number(regSum.pass_rate_delta || 0) * 100).toFixed(1)}%</span> · Duration delta: <span class="mono strong">${Number(regSum.duration_delta_ms || 0) >= 0 ? "+" : ""}${fmtMs(regSum.duration_delta_ms)}</span></div>
+          </section>` : ""}
+
+          ${qi ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Quality Intelligence</h3>
+              <span class="badge ${qi.reliability_tier === "rock_solid" ? "badge-passed" : qi.reliability_tier === "reliable" ? "badge-neutral" : qi.reliability_tier === "fragile" ? "badge-error" : "badge-failed"}">Reliability ${qi.overall_reliability_index}/100 (${esc(String(qi.reliability_tier).replaceAll("_", " "))})</span>
+            </div>
+            <div class="small" style="margin-bottom:8px;">
+              First-Pass Yield: <strong class="mono">${qi.retry_analytics ? qi.retry_analytics.first_pass_yield_pct : 0}%</strong> ·
+              Eventual Pass Rate: <strong class="mono">${qi.retry_analytics ? qi.retry_analytics.eventual_pass_rate_pct : 0}%</strong> ·
+              Passed on Retry: <strong class="mono">${qi.retry_analytics ? qi.retry_analytics.passed_on_retry : 0}</strong>
+            </div>
+            ${(qi.root_causes || []).length ? `<div class="table-wrap" style="margin-bottom:8px;"><table>
+              <thead><tr><th>Root Cause</th><th>Confidence</th><th>Origin</th><th>Affected Layers</th><th>Explanation</th></tr></thead>
+              <tbody>${qi.root_causes.slice(0, 6).map((rc) => `<tr>
+                <td class="mono xs">${esc(rc.root_cause_key)}</td>
+                <td><span class="badge ${rc.confidence === "high" ? "badge-failed" : rc.confidence === "medium" ? "badge-error" : "badge-neutral"}">${esc(String(rc.confidence).toUpperCase())}</span></td>
+                <td class="mono">${esc(rc.probable_origin_layer)}</td>
+                <td class="mono xs">${esc((rc.affected_layers || []).join(", "))}</td>
+                <td class="small">${esc(rc.explanation)}</td>
+              </tr>`).join("")}</tbody>
+            </table></div>` : ""}
+            ${(qi.recommendations || []).length ? `<div style="display:grid;gap:6px;">${qi.recommendations.map((rec) => `<div class="small"><span class="badge ${rec.priority === "critical" ? "badge-failed" : rec.priority === "high" ? "badge-error" : "badge-neutral"}">${esc(String(rec.priority).toUpperCase())}</span> <strong>${esc(rec.title)}</strong> — <span class="muted">${esc(rec.action)}</span></div>`).join("")}</div>` : ""}
+          </section>` : ""}
+
+          ${di && (di.api || di.performance || di.accessibility || di.device_compatibility || di.ai_eval) ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Domain Intelligence</h3>
+              <span class="muted small">Cross-domain comparisons &amp; trends</span>
+            </div>
+            <div style="display:grid;gap:8px;" class="small">
+              ${di.api ? `<div><strong>API:</strong> ${di.api.total_calls} calls · error rate <span class="mono">${di.api.error_rate_pct}%</span> · avg <span class="mono">${fmtMs(di.api.avg_latency_ms)}</span> · p95 <span class="mono">${fmtMs(di.api.p95_latency_ms)}</span></div>` : ""}
+              ${di.performance ? `<div><strong>Performance:</strong> p95 <span class="mono">${fmtMs(di.performance.p95_ms)}</span>${di.performance.p95_delta_ms !== null && di.performance.p95_delta_ms !== undefined ? ` (${di.performance.p95_delta_ms >= 0 ? "+" : ""}${fmtMs(di.performance.p95_delta_ms)})` : ""} · RPS <span class="mono">${di.performance.rps}</span> · SLA <span class="mono">${di.performance.sla_passed}p/${di.performance.sla_failed}f</span> ${di.performance.regression_detected ? `<span class="badge badge-failed">REGRESSION</span>` : `<span class="badge badge-passed">CLEAN</span>`}</div>` : ""}
+              ${di.accessibility ? `<div><strong>Accessibility:</strong> ${di.accessibility.total_violations} violation(s) (${di.accessibility.critical_count} critical, ${di.accessibility.serious_count} serious) · geometry <span class="mono">${di.accessibility.geometry_issues}</span> · trend <span class="badge ${di.accessibility.trend_direction === "improved" ? "badge-passed" : di.accessibility.trend_direction === "regressed" ? "badge-failed" : "badge-neutral"}">${esc(di.accessibility.trend_direction)}</span></div>` : ""}
+              ${di.device_compatibility ? `<div><strong>Device Compatibility:</strong> ${esc(di.device_compatibility.disparity_note)} ${di.device_compatibility.disparity_detected ? `<span class="badge badge-error">DISPARITY</span>` : ""}</div>` : ""}
+              ${di.ai_eval ? `<div><strong>AI Evals:</strong> avg score <span class="mono">${di.ai_eval.avg_score}</span> · cost <span class="mono">$${di.ai_eval.total_cost_usd}</span> · tokens <span class="mono">${di.ai_eval.total_tokens}</span> · trend <span class="badge ${di.ai_eval.quality_trend === "improved" ? "badge-passed" : di.ai_eval.quality_trend === "regressed" ? "badge-failed" : "badge-neutral"}">${esc(di.ai_eval.quality_trend)}</span></div>` : ""}
+            </div>
+          </section>` : ""}
+
+          ${ds ? `<section class="panel">
+            <div class="panel-header">
+              <h3>Release Decision &amp; Coverage</h3>
+              <span class="badge ${ds.release_decision && ds.release_decision.decision === "GO" ? "badge-passed" : ds.release_decision && ds.release_decision.decision === "GO_WITH_CONDITIONS" ? "badge-error" : "badge-failed"}">${esc(ds.release_decision ? ds.release_decision.decision : "N/A")}</span>
+            </div>
+            <div class="small" style="margin-bottom:8px;">
+              <strong>${esc(ds.release_decision ? ds.release_decision.summary : "")}</strong>
+              ${ds.project_health ? ` · Project Health: <span class="mono strong">${ds.project_health.score}/100</span> (<span class="mono">${esc(ds.project_health.status)}</span>)` : ""}
+            </div>
+            ${ds.requirements_traceability && ds.requirements_traceability.total_requirements > 0 ? `<div class="small" style="margin-bottom:6px;"><strong>Requirements Traceability:</strong> <span class="mono">${ds.requirements_traceability.coverage_pct}%</span> (${ds.requirements_traceability.verified_count} verified · ${ds.requirements_traceability.failing_count} failing · ${ds.requirements_traceability.uncovered_count} uncovered)</div>` : ""}
+            ${ds.coverage_gaps && ds.coverage_gaps.total_gaps > 0 ? `<div class="small" style="margin-bottom:6px;"><strong>Coverage Gaps (${ds.coverage_gaps.total_gaps}):</strong> ${ds.coverage_gaps.gaps.map((g) => `<span class="badge badge-neutral" style="margin-right:4px;">${esc(g.gap_type)}: ${esc(g.target)}</span>`).join("")}</div>` : ""}
+            ${ds.investigation_brief && (ds.investigation_brief.citations || []).length ? `<div class="xs muted" style="margin-top:6px;"><strong>Investigation Brief:</strong> ${esc(ds.investigation_brief.summary)} (${ds.investigation_brief.citations.length} cited event(s))</div>` : ""}
+          </section>` : ""}
 
           <section class="charts-2">
             <div class="panel">
@@ -1339,15 +1457,26 @@
               <span class="muted small">${clusters.length} unique root cause(s)</span>
             </div>
             <div class="table-wrap"><table>
-              <thead><tr><th>Fingerprint</th><th>Error Type</th><th>Message</th><th>Count</th><th>Layers / Engines</th><th>Cases</th></tr></thead>
-              <tbody>${clusters.map((cl) => `<tr>
+              <thead><tr><th>Fingerprint</th><th>Severity</th><th>Status</th><th>Error Type</th><th>Message</th><th>Count</th><th>Layers / Engines</th><th>Cases</th></tr></thead>
+              <tbody>${clusters.map((cl) => {
+                const sev = String(cl.severity || "high").toUpperCase();
+                const sevCls = sev === "BLOCKER" ? "badge-failed" : sev === "HIGH" ? "badge-error" : "badge-neutral";
+                const statusBadge = cl.is_new === true
+                  ? `<span class="badge badge-failed">NEW</span>`
+                  : cl.is_new === false
+                    ? `<span class="badge badge-neutral">PERSISTING</span>`
+                    : `<span class="muted xs">—</span>`;
+                return `<tr>
                 <td><button class="link-btn mono" data-jump-query="${esc(cl.fingerprint)}">${esc(cl.fingerprint)}</button></td>
+                <td><span class="badge ${sevCls}">${esc(sev)}</span></td>
+                <td>${statusBadge}</td>
                 <td class="mono amber">${esc(cl.error_type)}</td>
                 <td>${esc(cl.message)}</td>
                 <td class="mono strong">${cl.count}</td>
                 <td class="mono xs">${esc(cl.layers.join(", "))} / ${esc(cl.engines.join(", "))}</td>
                 <td class="mono xs">${esc(cl.test_cases.join(", "))}</td>
-              </tr>`).join("")}</tbody>
+              </tr>`;
+              }).join("")}</tbody>
             </table></div>
           </section>` : ""}
 

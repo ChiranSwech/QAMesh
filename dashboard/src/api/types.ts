@@ -91,15 +91,86 @@ export interface LayerSummary {
   duration_ms: number;
 }
 
+export type ReadinessStatus = "ready" | "ready_with_warnings" | "not_ready" | "inconclusive";
+export type GateStatus = "pass" | "warn" | "fail" | "inconclusive";
+export type EvidenceCompletenessStatus = "complete" | "partial" | "missing" | "not_applicable";
+export type ClusterSeverity = "blocker" | "high" | "medium";
+export type HistoryConfidence = "insufficient" | "low" | "moderate" | "high";
+
 export interface FailureCluster {
   fingerprint: string;
   error_type: string;
   message: string;
   count: number;
+  severity?: ClusterSeverity;
   engines: string[];
   layers: LayerType[];
   test_cases: string[];
   evidence_paths: string[];
+  is_new?: boolean | null;
+  first_seen_run_id?: string | null;
+  occurrences_across_runs?: number;
+}
+
+export interface EvidenceCompleteness {
+  status: EvidenceCompletenessStatus;
+  total_events: number;
+  events_with_evidence: number;
+  failed_events: number;
+  failed_events_with_evidence: number;
+  failed_events_missing_evidence: number;
+  overall_coverage_pct: number;
+  failure_coverage_pct: number;
+  missing_evidence_tests: string[];
+  by_kind: Record<string, number>;
+}
+
+export interface ReadinessGate {
+  gate_id: string;
+  name: string;
+  status: GateStatus;
+  actual: string;
+  threshold: string;
+  explanation: string;
+}
+
+export interface QualityReadiness {
+  status: ReadinessStatus;
+  headline: string;
+  summary: string;
+  executed_events: number;
+  executed_pass_rate: number;
+  gates: ReadinessGate[];
+}
+
+export interface ExecutiveSummary {
+  verdict: string;
+  readiness_status: ReadinessStatus;
+  headline: string;
+  executed_events: number;
+  skipped_events: number;
+  warn_events: number;
+  executed_pass_rate: number;
+  total_duration_ms: number;
+  p95_duration_ms: number;
+  active_layers: string[];
+  failure_cluster_count: number;
+  top_blocker: string | null;
+  evidence_status: EvidenceCompletenessStatus;
+  takeaways: string[];
+}
+
+export interface RegressionSummary {
+  baseline_run_id: string;
+  new_regressions: string[];
+  fixes_verified: string[];
+  persisting_failures: string[];
+  added_tests: string[];
+  removed_tests: string[];
+  duration_regressions: Array<Record<string, unknown>>;
+  pass_rate_delta: number;
+  duration_delta_ms: number;
+  summary_text: string;
 }
 
 export interface TraceSpanSummary {
@@ -120,6 +191,116 @@ export interface TraceSpanSummary {
   correlated_traceparents: string[];
 }
 
+export type ConfidenceLevel = "high" | "medium" | "low";
+export type ReliabilityTier = "rock_solid" | "reliable" | "fragile" | "unreliable";
+export type RecommendationPriority = "critical" | "high" | "medium" | "low";
+
+export interface RootCauseCorrelation {
+  root_cause_key: string;
+  correlation_basis: "trace_id" | "error_fingerprint";
+  probable_origin_layer: LayerType;
+  affected_layers: LayerType[];
+  affected_engines: string[];
+  affected_tests: string[];
+  error_summary: string;
+  confidence: ConfidenceLevel;
+  explanation: string;
+}
+
+export interface RetryAnalytics {
+  total_executed: number;
+  first_attempt_passed: number;
+  passed_on_retry: number;
+  failed_all_attempts: number;
+  first_pass_yield_pct: number;
+  eventual_pass_rate_pct: number;
+  retried_tests: string[];
+}
+
+export interface QualityRecommendation {
+  priority: RecommendationPriority;
+  category: string;
+  title: string;
+  action: string;
+  related_items: string[];
+}
+
+export interface QualityIntelligenceReport {
+  overall_reliability_index: number;
+  reliability_tier: ReliabilityTier;
+  root_causes: RootCauseCorrelation[];
+  retry_analytics: RetryAnalytics;
+  recommendations: QualityRecommendation[];
+}
+
+export type TrendDirection = "improved" | "regressed" | "unchanged" | "no_baseline";
+export type ReleaseDecisionCode = "GO" | "GO_WITH_CONDITIONS" | "NO_GO";
+export type HealthStatus = "healthy" | "watch" | "at_risk" | "insufficient_data";
+
+export interface DomainIntelligenceReport {
+  api?: {
+    total_calls: number;
+    error_rate_pct: number;
+    avg_latency_ms: number;
+    p95_latency_ms: number;
+  } | null;
+  performance?: {
+    p95_ms: number;
+    p95_delta_ms?: number | null;
+    rps: number;
+    sla_passed: number;
+    sla_failed: number;
+    regression_detected: boolean;
+  } | null;
+  accessibility?: {
+    total_violations: number;
+    critical_count: number;
+    serious_count: number;
+    geometry_issues: number;
+    trend_direction: TrendDirection;
+  } | null;
+  device_compatibility?: {
+    disparity_detected: boolean;
+    disparity_note: string;
+  } | null;
+  ai_eval?: {
+    avg_score: number;
+    total_cost_usd: number;
+    total_tokens: number;
+    quality_trend: TrendDirection;
+  } | null;
+}
+
+export interface DecisionSupportReport {
+  requirements_traceability: {
+    total_requirements: number;
+    verified_count: number;
+    failing_count: number;
+    uncovered_count: number;
+    coverage_pct: number;
+  };
+  coverage_gaps: {
+    total_gaps: number;
+    gaps: Array<{ gap_type: string; severity: string; target: string; explanation: string }>;
+  };
+  release_decision: {
+    decision: ReleaseDecisionCode;
+    summary: string;
+    blocking_failures: number;
+    warnings: number;
+  };
+  project_health: {
+    score: number;
+    status: HealthStatus;
+    runs_analyzed: number;
+    explanation: string;
+  };
+  investigation_brief: {
+    summary: string;
+    citations: Array<{ event_id: string; test_case: string; traceparent: string }>;
+  };
+}
+
 export interface RunReport {
   schema_version: string;
   run: RunRecord;
@@ -128,6 +309,13 @@ export interface RunReport {
   spans: TraceSpanSummary[];
   evidence_count: number;
   evidence_by_kind: Record<string, number>;
+  evidence_completeness?: EvidenceCompleteness | null;
+  quality_readiness?: QualityReadiness | null;
+  executive_summary?: ExecutiveSummary | null;
+  regression_summary?: RegressionSummary | null;
+  quality_intelligence?: QualityIntelligenceReport | null;
+  domain_intelligence?: DomainIntelligenceReport | null;
+  decision_support?: DecisionSupportReport | null;
 }
 
 export interface RunTrendPoint {
@@ -139,7 +327,11 @@ export interface RunTrendPoint {
   passed_events: number;
   failed_events: number;
   error_events: number;
+  skipped_events?: number;
+  warn_events?: number;
+  executed_events?: number;
   pass_rate: number;
+  executed_pass_rate?: number;
 }
 
 export interface TopFailureFingerprint {
@@ -147,6 +339,7 @@ export interface TopFailureFingerprint {
   error_type: string;
   message: string;
   count: number;
+  severity?: ClusterSeverity;
   engines: string[];
   test_cases: string[];
 }
@@ -154,10 +347,17 @@ export interface TopFailureFingerprint {
 export interface QualityTrends {
   window_size: number;
   total_runs: number;
+  executed_events?: number;
+  skipped_events?: number;
   overall_pass_rate: number;
+  executed_pass_rate?: number;
   average_duration_ms: number;
+  history_confidence?: HistoryConfidence;
+  history_note?: string;
+  runs_with_failures?: number;
   recent_runs: RunTrendPoint[];
   layer_pass_rates: Record<string, number>;
+  layer_executed_pass_rates?: Record<string, number>;
   top_failure_fingerprints: TopFailureFingerprint[];
 }
 

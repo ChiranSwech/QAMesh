@@ -11,7 +11,10 @@ interface TrendsViewProps {
 
 export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewProps) {
   const { trends, runs } = overview;
-  const passPct = (trends.overall_pass_rate * 100).toFixed(1);
+  const execRate = trends.executed_pass_rate ?? trends.overall_pass_rate;
+  const passPct = (execRate * 100).toFixed(1);
+  const histConf =
+    trends.history_confidence ?? (trends.total_runs < 2 ? "insufficient" : "low");
   const layerCount = Object.keys(trends.layer_pass_rates).length;
 
   return (
@@ -26,10 +29,13 @@ export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewP
         </div>
         <div className="kpi-card">
           <div className="kpi-label">
-            <CheckCircle2 size={15} /> Overall Pass Rate
+            <CheckCircle2 size={15} /> Executed Pass Rate
           </div>
           <div className="kpi-value emerald">{passPct}%</div>
-          <div className="kpi-sub">Deterministic SQLite totals</div>
+          <div className="kpi-sub">
+            {histConf} confidence
+            {trends.skipped_events ? ` · ${trends.skipped_events} skipped excl.` : ""}
+          </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">

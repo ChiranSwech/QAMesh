@@ -30,6 +30,19 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.events.trace import format_traceparent, is_valid_span_id, is_valid_trace_id
 from qamesh.core.execution.context import compute_file_sha256
+from qamesh.core.reporting.decision_support import (
+    DecisionSupportReport,
+    ReleaseGatePolicy,
+    build_decision_support,
+)
+from qamesh.core.reporting.domain_intelligence import (
+    DomainIntelligenceReport,
+    build_domain_intelligence,
+)
+from qamesh.core.reporting.intelligence import (
+    QualityIntelligenceReport,
+    build_quality_intelligence,
+)
 from qamesh.core.storage.base import RunStore
 
 
@@ -46,6 +59,13 @@ class LayerSummary(StrictSchemaModel):
     duration_ms: float = Field(ge=0.0)
 
 
+ReadinessStatus = Literal["ready", "ready_with_warnings", "not_ready", "inconclusive"]
+GateStatus = Literal["pass", "warn", "fail", "inconclusive"]
+EvidenceCompletenessStatus = Literal["complete", "partial", "missing", "not_applicable"]
+ClusterSeverity = Literal["blocker", "high", "medium"]
+HistoryConfidence = Literal["insufficient", "low", "moderate", "high"]
+
+
 class FailureCluster(StrictSchemaModel):
     """Deterministic grouping of failed/errored events sharing an error_fingerprint."""
 
@@ -53,10 +73,85 @@ class FailureCluster(StrictSchemaModel):
     error_type: str
     message: str
     count: int = Field(ge=1)
+    severity: ClusterSeverity = "high"
     engines: list[str]
     layers: list[LayerType]
     test_cases: list[str]
     evidence_paths: list[str]
+    is_new: bool | None = None
+    first_seen_run_id: str | None = None
+    occurrences_across_runs: int = Field(default=1, ge=1)
+
+
+class EvidenceCompleteness(StrictSchemaModel):
+    """Tracks whether test events—especially failures—include diagnostic evidence."""
+
+    status: EvidenceCompletenessStatus
+    total_events: int = Field(ge=0)
+    events_with_evidence: int = Field(ge=0)
+    failed_events: int = Field(ge=0)
+    failed_events_with_evidence: int = Field(ge=0)
+    failed_events_missing_evidence: int = Field(ge=0)
+    overall_coverage_pct: float = Field(ge=0.0, le=100.0)
+    failure_coverage_pct: float = Field(ge=0.0, le=100.0)
+    missing_evidence_tests: list[str] = Field(default_factory=list[str])
+    by_kind: dict[str, int] = Field(default_factory=dict[str, int])
+
+
+class ReadinessGate(StrictSchemaModel):
+    """Single deterministic release readiness gate with explicit explanation."""
+
+    gate_id: str
+    name: str
+    status: GateStatus
+    actual: str
+    threshold: str
+    explanation: str
+
+
+class QualityReadiness(StrictSchemaModel):
+    """Deterministic release readiness verdict and explicit gate breakdown."""
+
+    status: ReadinessStatus
+    headline: str
+    summary: str
+    executed_events: int = Field(ge=0)
+    executed_pass_rate: float = Field(ge=0.0, le=1.0)
+    gates: list[ReadinessGate] = Field(default_factory=list[ReadinessGate])
+
+
+class ExecutiveSummary(StrictSchemaModel):
+    """Concise, decision-ready executive summary for a single test run."""
+
+    verdict: str
+    readiness_status: ReadinessStatus
+    headline: str
+    executed_events: int = Field(ge=0)
+    skipped_events: int = Field(ge=0)
+    warn_events: int = Field(ge=0)
+    executed_pass_rate: float = Field(ge=0.0, le=1.0)
+    total_duration_ms: float = Field(ge=0.0)
+    p95_duration_ms: float = Field(ge=0.0)
+    active_layers: list[str] = Field(default_factory=list[str])
+    failure_cluster_count: int = Field(ge=0)
+    top_blocker: str | None = None
+    evidence_status: EvidenceCompletenessStatus
+    takeaways: list[str] = Field(default_factory=list[str])
+
+
+class RegressionSummary(StrictSchemaModel):
+    """Deterministic comparison between a target run and a baseline/previous run."""
+
+    baseline_run_id: str
+    new_regressions: list[str] = Field(default_factory=list[str])
+    fixes_verified: list[str] = Field(default_factory=list[str])
+    persisting_failures: list[str] = Field(default_factory=list[str])
+    added_tests: list[str] = Field(default_factory=list[str])
+    removed_tests: list[str] = Field(default_factory=list[str])
+    duration_regressions: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
+    pass_rate_delta: float = 0.0
+    duration_delta_ms: float = 0.0
+    summary_text: str = ""
 
 
 class TraceSpanSummary(StrictSchemaModel):
@@ -89,6 +184,13 @@ class RunReport(StrictSchemaModel):
     spans: list[TraceSpanSummary]
     evidence_count: int = Field(ge=0)
     evidence_by_kind: dict[str, int]
+    evidence_completeness: EvidenceCompleteness | None = None
+    quality_readiness: QualityReadiness | None = None
+    executive_summary: ExecutiveSummary | None = None
+    regression_summary: RegressionSummary | None = None
+    quality_intelligence: QualityIntelligenceReport | None = None
+    domain_intelligence: DomainIntelligenceReport | None = None
+    decision_support: DecisionSupportReport | None = None
 
 
 class TraceReport(StrictSchemaModel):
@@ -128,6 +230,519 @@ def _summarize_layers(events: Sequence[EventSchemaV1]) -> list[LayerSummary]:
     return summaries
 
 
+def _classify_cluster_severity(count: int, has_error_status: bool) -> ClusterSeverity:
+    if has_error_status or count >= 3:
+        return "blocker"
+    if count >= 2:
+        return "high"
+    return "medium"
+
+
+def _compute_p95(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, round(0.95 * (len(ordered) - 1))))
+    return round(float(ordered[idx]), 3)
+
+
+def _compute_executed_rate(passed: int, executed: int) -> float:
+    return round(passed / executed, 4) if executed > 0 else 0.0
+
+
+def _classify_history_confidence(total_runs: int) -> tuple[HistoryConfidence, str]:
+    if total_runs < 2:
+        return (
+            "insufficient",
+            "Only 1 run recorded (or none). Need at least 2 runs to detect regressions or trends.",
+        )
+    if total_runs < 5:
+        return (
+            "low",
+            f"Based on {total_runs} runs. Collect 5+ runs for reliable baseline trends.",
+        )
+    if total_runs < 10:
+        return (
+            "moderate",
+            f"Based on {total_runs} runs. Good directional signal; 10+ runs recommended.",
+        )
+    return (
+        "high",
+        f"Based on {total_runs} runs. Strong historical baseline.",
+    )
+
+
+def compute_evidence_completeness(
+    events: Sequence[EventSchemaV1],
+    evidence_by_kind: dict[str, int] | None = None,
+) -> EvidenceCompleteness:
+    """Measure diagnostic evidence coverage across all events and failed/errored events."""
+    total = len(events)
+    with_ev = sum(1 for ev in events if len(ev.evidence) > 0)
+    failed_evs = [ev for ev in events if ev.status in (EventStatus.FAILED, EventStatus.ERROR)]
+    failed_total = len(failed_evs)
+    failed_with_ev = sum(1 for ev in failed_evs if len(ev.evidence) > 0)
+    failed_missing = failed_total - failed_with_ev
+    missing_tests = sorted(
+        {f"{ev.suite_name}::{ev.test_case}" for ev in failed_evs if len(ev.evidence) == 0}
+    )
+
+    overall_pct = round((with_ev / total) * 100.0, 1) if total > 0 else 0.0
+    if failed_total == 0:
+        failure_pct = 100.0
+        status: EvidenceCompletenessStatus = "complete" if total > 0 else "not_applicable"
+    else:
+        failure_pct = round((failed_with_ev / failed_total) * 100.0, 1)
+        if failed_with_ev == failed_total:
+            status = "complete"
+        elif failed_with_ev > 0:
+            status = "partial"
+        else:
+            status = "missing"
+
+    if evidence_by_kind is None:
+        _, kinds = _count_evidence(events)
+    else:
+        kinds = dict(evidence_by_kind)
+
+    return EvidenceCompleteness(
+        status=status,
+        total_events=total,
+        events_with_evidence=with_ev,
+        failed_events=failed_total,
+        failed_events_with_evidence=failed_with_ev,
+        failed_events_missing_evidence=failed_missing,
+        overall_coverage_pct=overall_pct,
+        failure_coverage_pct=failure_pct,
+        missing_evidence_tests=missing_tests,
+        by_kind=kinds,
+    )
+
+
+def evaluate_quality_readiness(
+    run: RunRecord,
+    events: Sequence[EventSchemaV1],
+    evidence_completeness: EvidenceCompleteness,
+    *,
+    historical_run_count: int = 1,
+) -> QualityReadiness:
+    """Evaluate deterministic release readiness gates with explicit explanations."""
+    total = len(events) if events else run.total_events
+    if events:
+        passed = sum(1 for ev in events if ev.status == EventStatus.PASSED)
+        failed = sum(1 for ev in events if ev.status == EventStatus.FAILED)
+        errored = sum(1 for ev in events if ev.status == EventStatus.ERROR)
+        skipped = sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
+        warned = sum(1 for ev in events if ev.status == EventStatus.WARN)
+    else:
+        passed = run.passed_events
+        failed = run.failed_events
+        errored = run.error_events
+        skipped = run.skipped_events
+        warned = 0
+
+    executed = max(0, total - skipped)
+    executed_pass_rate = _compute_executed_rate(passed, executed)
+    gates: list[ReadinessGate] = []
+
+    # 1. Execution completeness gate
+    if executed == 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_completeness",
+                name="Execution Completeness",
+                status="inconclusive",
+                actual=f"{executed} executed ({skipped} skipped)",
+                threshold=">= 1 executed test",
+                explanation=(
+                    "No executable tests ran (all skipped or empty run). Cannot assess quality."
+                ),
+            )
+        )
+    elif skipped > 0 and skipped / max(1, total) > 0.30:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_completeness",
+                name="Execution Completeness",
+                status="warn",
+                actual=f"{executed}/{total} executed ({skipped} skipped)",
+                threshold="<= 30% skipped",
+                explanation=(
+                    f"More than 30% of tests were skipped ({skipped}/{total}). Verify coverage."
+                ),
+            )
+        )
+    else:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_completeness",
+                name="Execution Completeness",
+                status="pass",
+                actual=f"{executed}/{total} executed",
+                threshold=">= 1 executed, <= 30% skipped",
+                explanation="Sufficient tests executed to evaluate run quality.",
+            )
+        )
+
+    # 2. Failure & error outcome gate
+    bad_count = failed + errored
+    if executed == 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_outcome",
+                name="Zero Failures & Errors",
+                status="inconclusive",
+                actual="N/A",
+                threshold="0 failed, 0 errors",
+                explanation="No tests executed, so failure outcome cannot be determined.",
+            )
+        )
+    elif bad_count > 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_outcome",
+                name="Zero Failures & Errors",
+                status="fail",
+                actual=f"{failed} failed, {errored} error(s)",
+                threshold="0 failed, 0 errors",
+                explanation=f"{bad_count} test(s) failed or errored and block release readiness.",
+            )
+        )
+    else:
+        gates.append(
+            ReadinessGate(
+                gate_id="execution_outcome",
+                name="Zero Failures & Errors",
+                status="pass",
+                actual="0 failed, 0 errors",
+                threshold="0 failed, 0 errors",
+                explanation=(
+                    "All executed tests passed without assertion failures or runtime errors."
+                ),
+            )
+        )
+
+    # 3. Executed pass rate gate (excludes skipped tests)
+    if executed == 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="executed_pass_rate",
+                name="Executed Pass Rate",
+                status="inconclusive",
+                actual="N/A",
+                threshold="100% (executed)",
+                explanation="Excluded skipped tests; 0 executable tests ran.",
+            )
+        )
+    elif executed_pass_rate >= 1.0:
+        gates.append(
+            ReadinessGate(
+                gate_id="executed_pass_rate",
+                name="Executed Pass Rate",
+                status="pass",
+                actual=f"{round(executed_pass_rate * 100.0, 1)}%",
+                threshold="100% (excludes skipped)",
+                explanation="Every executed test passed (skipped tests excluded from denominator).",
+            )
+        )
+    elif executed_pass_rate >= 0.90:
+        gates.append(
+            ReadinessGate(
+                gate_id="executed_pass_rate",
+                name="Executed Pass Rate",
+                status="fail",
+                actual=f"{round(executed_pass_rate * 100.0, 1)}%",
+                threshold="100% (excludes skipped)",
+                explanation=(
+                    f"Executed pass rate is {round(executed_pass_rate * 100.0, 1)}% "
+                    f"({passed}/{executed})."
+                ),
+            )
+        )
+    else:
+        gates.append(
+            ReadinessGate(
+                gate_id="executed_pass_rate",
+                name="Executed Pass Rate",
+                status="fail",
+                actual=f"{round(executed_pass_rate * 100.0, 1)}%",
+                threshold="100% (excludes skipped)",
+                explanation=(
+                    f"Executed pass rate dropped to {round(executed_pass_rate * 100.0, 1)}% "
+                    f"({passed}/{executed})."
+                ),
+            )
+        )
+
+    # 4. Evidence completeness gate for failures
+    if evidence_completeness.failed_events == 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="evidence_completeness",
+                name="Failure Evidence Completeness",
+                status="pass" if executed > 0 else "inconclusive",
+                actual="No failures",
+                threshold="100% of failures have evidence",
+                explanation=(
+                    "No failing tests required diagnostic artifacts."
+                    if executed > 0
+                    else "No tests executed."
+                ),
+            )
+        )
+    elif evidence_completeness.failed_events_missing_evidence == 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="evidence_completeness",
+                name="Failure Evidence Completeness",
+                status="pass",
+                actual=f"{evidence_completeness.failure_coverage_pct}%",
+                threshold="100% of failures have evidence",
+                explanation="Every failed/errored test has diagnostic evidence attached.",
+            )
+        )
+    else:
+        gates.append(
+            ReadinessGate(
+                gate_id="evidence_completeness",
+                name="Failure Evidence Completeness",
+                status="warn",
+                actual=(
+                    f"{evidence_completeness.failure_coverage_pct}% "
+                    f"({evidence_completeness.failed_events_missing_evidence} missing)"
+                ),
+                threshold="100% of failures have evidence",
+                explanation=(
+                    f"{evidence_completeness.failed_events_missing_evidence} failing test(s) lack "
+                    "screenshots, logs, or network evidence, which slows root-cause triage."
+                ),
+            )
+        )
+
+    # 5. Warnings gate
+    if warned > 0:
+        gates.append(
+            ReadinessGate(
+                gate_id="warnings",
+                name="Non-Blocking Warnings",
+                status="warn",
+                actual=f"{warned} warning(s)",
+                threshold="0 warnings",
+                explanation=(
+                    f"{warned} test(s) emitted warnings that should be reviewed before release."
+                ),
+            )
+        )
+
+    # 6. Historical confidence gate
+    conf, note = _classify_history_confidence(historical_run_count)
+    gates.append(
+        ReadinessGate(
+            gate_id="historical_confidence",
+            name="Historical Baseline Confidence",
+            status="inconclusive"
+            if conf == "insufficient"
+            else ("warn" if conf == "low" else "pass"),
+            actual=f"{historical_run_count} run(s) ({conf})",
+            threshold=">= 5 runs",
+            explanation=note,
+        )
+    )
+
+    has_fail = any(g.status == "fail" for g in gates)
+    has_warn = any(g.status == "warn" for g in gates)
+    if executed == 0:
+        status: ReadinessStatus = "inconclusive"
+        headline = "INCONCLUSIVE — No executable tests ran."
+        summary = "Add runnable tests or verify why all tests were skipped."
+    elif has_fail:
+        status = "not_ready"
+        headline = f"NOT READY — {bad_count} failing/errored test(s) block release."
+        summary = (
+            f"Executed pass rate: {round(executed_pass_rate * 100.0, 1)}% ({passed}/{executed})."
+        )
+    elif has_warn:
+        status = "ready_with_warnings"
+        headline = "READY WITH WARNINGS — All executed tests passed; review warnings."
+        summary = f"Executed pass rate: 100% ({passed}/{executed})."
+    else:
+        status = "ready"
+        headline = "READY — All quality readiness gates passed."
+        summary = f"Executed pass rate: 100% ({passed}/{executed})."
+
+    return QualityReadiness(
+        status=status,
+        headline=headline,
+        summary=summary,
+        executed_events=executed,
+        executed_pass_rate=executed_pass_rate,
+        gates=gates,
+    )
+
+
+def build_executive_summary(
+    run: RunRecord,
+    events: Sequence[EventSchemaV1],
+    layers: Sequence[LayerSummary],
+    failure_clusters: Sequence[FailureCluster],
+    evidence_completeness: EvidenceCompleteness,
+    readiness: QualityReadiness,
+) -> ExecutiveSummary:
+    """Build a concise decision-oriented executive summary for a single run."""
+    durations = [float(ev.duration_ms) for ev in events if ev.duration_ms is not None]
+    p95_ms = _compute_p95(durations)
+    skipped = (
+        sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
+        if events
+        else run.skipped_events
+    )
+    warned = sum(1 for ev in events if ev.status == EventStatus.WARN)
+    top_blocker = None
+    if failure_clusters:
+        top = failure_clusters[0]
+        top_blocker = f"{top.error_type}: {top.message} ({top.count}x)"
+
+    takeaways: list[str] = [readiness.headline]
+    if top_blocker:
+        takeaways.append(f"Top blocker: {top_blocker}")
+    if evidence_completeness.failed_events_missing_evidence > 0:
+        takeaways.append(
+            f"Evidence gap: {evidence_completeness.failed_events_missing_evidence} "
+            "failing test(s) missing artifacts."
+        )
+    if skipped > 0:
+        pct = round(readiness.executed_pass_rate * 100.0, 1)
+        takeaways.append(f"Excluded {skipped} skipped test(s) from executed pass rate ({pct}%).")
+    if warned > 0:
+        takeaways.append(f"{warned} test(s) reported non-blocking warnings.")
+
+    return ExecutiveSummary(
+        verdict=run.status.value.upper(),
+        readiness_status=readiness.status,
+        headline=readiness.headline,
+        executed_events=readiness.executed_events,
+        skipped_events=skipped,
+        warn_events=warned,
+        executed_pass_rate=readiness.executed_pass_rate,
+        total_duration_ms=round(float(run.duration_ms or 0.0), 3),
+        p95_duration_ms=p95_ms,
+        active_layers=[ls.layer.value for ls in layers],
+        failure_cluster_count=len(failure_clusters),
+        top_blocker=top_blocker,
+        evidence_status=evidence_completeness.status,
+        takeaways=takeaways,
+    )
+
+
+def build_regression_summary(
+    baseline_run: RunRecord,
+    baseline_events: Sequence[EventSchemaV1],
+    target_run: RunRecord,
+    target_events: Sequence[EventSchemaV1],
+) -> RegressionSummary:
+    """Compare target run against a baseline/previous run deterministically."""
+
+    def _key(ev: EventSchemaV1) -> str:
+        return f"{ev.engine_name}::{ev.suite_name}::{ev.test_case}"
+
+    def _dedup_and_latest(evs: Sequence[EventSchemaV1]) -> dict[str, EventSchemaV1]:
+        seen_ids: set[str] = set()
+        latest: dict[str, EventSchemaV1] = {}
+        for ev in sorted(evs, key=lambda e: (e.started_at, e.event_id)):
+            if ev.event_id in seen_ids:
+                continue
+            seen_ids.add(ev.event_id)
+            latest[_key(ev)] = ev
+        return latest
+
+    base_map = _dedup_and_latest(baseline_events)
+    tgt_map = _dedup_and_latest(target_events)
+    bad = {EventStatus.FAILED, EventStatus.ERROR}
+
+    new_regs: list[str] = []
+    fixes: list[str] = []
+    persisting: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+    dur_regs: list[dict[str, Any]] = []
+
+    for key in sorted(set(base_map) | set(tgt_map)):
+        b_ev = base_map.get(key)
+        t_ev = tgt_map.get(key)
+        if b_ev is None and t_ev is not None:
+            added.append(key)
+            if t_ev.status in bad:
+                new_regs.append(key)
+        elif t_ev is None and b_ev is not None:
+            removed.append(key)
+        elif b_ev is not None and t_ev is not None:
+            if b_ev.status not in bad and t_ev.status in bad:
+                new_regs.append(key)
+            elif b_ev.status in bad and t_ev.status == EventStatus.PASSED:
+                fixes.append(key)
+            elif b_ev.status in bad and t_ev.status in bad:
+                persisting.append(key)
+            b_dur = float(b_ev.duration_ms or 0.0)
+            t_dur = float(t_ev.duration_ms or 0.0)
+            delta = round(t_dur - b_dur, 3)
+            if delta > 200.0 and (b_dur == 0.0 or (delta / max(b_dur, 1.0)) >= 0.20):
+                dur_regs.append(
+                    {
+                        "test_key": key,
+                        "baseline_ms": b_dur,
+                        "target_ms": t_dur,
+                        "delta_ms": delta,
+                    }
+                )
+
+    if base_map:
+        b_passed = sum(1 for ev in base_map.values() if ev.status == EventStatus.PASSED)
+        b_exec = sum(1 for ev in base_map.values() if ev.status != EventStatus.SKIPPED)
+    else:
+        b_passed = baseline_run.passed_events
+        b_exec = max(0, baseline_run.total_events - baseline_run.skipped_events)
+
+    if tgt_map:
+        t_passed = sum(1 for ev in tgt_map.values() if ev.status == EventStatus.PASSED)
+        t_exec = sum(1 for ev in tgt_map.values() if ev.status != EventStatus.SKIPPED)
+    else:
+        t_passed = target_run.passed_events
+        t_exec = max(0, target_run.total_events - target_run.skipped_events)
+
+    b_rate = _compute_executed_rate(b_passed, b_exec)
+    t_rate = _compute_executed_rate(t_passed, t_exec)
+    rate_delta = round(t_rate - b_rate, 4)
+    dur_delta = round(
+        float(target_run.duration_ms or 0.0) - float(baseline_run.duration_ms or 0.0), 3
+    )
+
+    parts: list[str] = []
+    if new_regs:
+        parts.append(f"{len(new_regs)} new regression(s)")
+    if fixes:
+        parts.append(f"{len(fixes)} fix(es) verified")
+    if persisting:
+        parts.append(f"{len(persisting)} persisting failure(s)")
+    if dur_regs:
+        parts.append(f"{len(dur_regs)} slower test(s) (> +200 ms)")
+    summary_text = f"vs {baseline_run.run_id}: " + (
+        ", ".join(parts) if parts else "no status regressions"
+    )
+
+    return RegressionSummary(
+        baseline_run_id=baseline_run.run_id,
+        new_regressions=new_regs,
+        fixes_verified=fixes,
+        persisting_failures=persisting,
+        added_tests=added,
+        removed_tests=removed,
+        duration_regressions=dur_regs,
+        pass_rate_delta=rate_delta,
+        duration_delta_ms=dur_delta,
+        summary_text=summary_text,
+    )
+
+
 def _build_failure_clusters(events: Sequence[EventSchemaV1]) -> list[FailureCluster]:
     buckets: dict[str, list[EventSchemaV1]] = defaultdict(list)
     for event in events:
@@ -145,12 +760,14 @@ def _build_failure_clusters(events: Sequence[EventSchemaV1]) -> list[FailureClus
         raw_message = first_err.message if first_err else "Test failed without structured error"
         message = redact_text(raw_message)
         evidence_paths = sorted({redact_path(ref.path) for ev in items for ref in ev.evidence})
+        has_err_status = any(ev.status == EventStatus.ERROR for ev in items)
         clusters.append(
             FailureCluster(
                 fingerprint=fingerprint,
                 error_type=error_type,
                 message=message,
                 count=len(items),
+                severity=_classify_cluster_severity(len(items), has_err_status),
                 engines=sorted({ev.engine_name for ev in items}),
                 layers=sorted({ev.layer for ev in items}, key=lambda item: item.value),
                 test_cases=sorted({f"{ev.suite_name}::{ev.test_case}" for ev in items}),
@@ -217,18 +834,105 @@ def _count_evidence(events: Sequence[EventSchemaV1]) -> tuple[int, dict[str, int
     return total, {k: counts[k] for k in sorted(counts)}
 
 
-def build_run_report(run: RunRecord, events: Sequence[EventSchemaV1]) -> RunReport:
+def build_run_report(
+    run: RunRecord,
+    events: Sequence[EventSchemaV1],
+    *,
+    baseline_run: RunRecord | None = None,
+    baseline_events: Sequence[EventSchemaV1] | None = None,
+    historical_run_count: int = 1,
+    changed_files: Sequence[str] | None = None,
+    expected_requirements: Sequence[str] | None = None,
+    expected_layers: Sequence[LayerType] | None = None,
+    release_policy: ReleaseGatePolicy | None = None,
+) -> RunReport:
     """Build a deterministic structured report for a single run."""
     safe_run = redact_run(run)
     safe_events = [redact_event(ev, sanitize_paths=True) for ev in events]
+    layers = _summarize_layers(safe_events)
+    clusters = _build_failure_clusters(safe_events)
     evidence_count, evidence_by_kind = _count_evidence(safe_events)
+    completeness = compute_evidence_completeness(safe_events, evidence_by_kind)
+    regression: RegressionSummary | None = None
+    hist_events: list[EventSchemaV1] | None = None
+    if baseline_run is not None and baseline_events is not None:
+        safe_base_events = [redact_event(ev, sanitize_paths=True) for ev in baseline_events]
+        hist_events = [*safe_base_events, *safe_events]
+        regression = build_regression_summary(
+            redact_run(baseline_run),
+            safe_base_events,
+            safe_run,
+            safe_events,
+        )
+        base_fps = {
+            ev.error_fingerprint or f"unclassified:{ev.engine_name}:{ev.test_case}"
+            for ev in safe_base_events
+            if ev.status in (EventStatus.FAILED, EventStatus.ERROR)
+        }
+        updated_clusters: list[FailureCluster] = []
+        for cl in clusters:
+            is_new = cl.fingerprint not in base_fps
+            updated_clusters.append(
+                cl.model_copy(
+                    update={
+                        "is_new": is_new,
+                        "first_seen_run_id": safe_run.run_id if is_new else baseline_run.run_id,
+                    }
+                )
+            )
+        clusters = updated_clusters
+
+    readiness = evaluate_quality_readiness(
+        safe_run,
+        safe_events,
+        completeness,
+        historical_run_count=historical_run_count,
+    )
+    exec_summary = build_executive_summary(
+        safe_run,
+        safe_events,
+        layers,
+        clusters,
+        completeness,
+        readiness,
+    )
+    intelligence = build_quality_intelligence(
+        safe_events,
+        historical_events=hist_events,
+        changed_files=changed_files,
+    )
+    domain_intel = build_domain_intelligence(
+        safe_events,
+        baseline_events=(
+            [redact_event(ev, sanitize_paths=True) for ev in baseline_events]
+            if baseline_events is not None
+            else None
+        ),
+    )
+    decision_sup = build_decision_support(
+        safe_events,
+        historical_run_count=historical_run_count,
+        executed_pass_rate=readiness.executed_pass_rate,
+        expected_requirements=expected_requirements,
+        expected_layers=expected_layers,
+        release_policy=release_policy,
+        quality_intelligence=intelligence,
+        domain_intelligence=domain_intel,
+    )
     return RunReport(
         run=safe_run,
-        layers=_summarize_layers(safe_events),
-        failure_clusters=_build_failure_clusters(safe_events),
+        layers=layers,
+        failure_clusters=clusters,
         spans=_build_span_summaries(safe_events),
         evidence_count=evidence_count,
         evidence_by_kind=evidence_by_kind,
+        evidence_completeness=completeness,
+        quality_readiness=readiness,
+        executive_summary=exec_summary,
+        regression_summary=regression,
+        quality_intelligence=intelligence,
+        domain_intelligence=domain_intel,
+        decision_support=decision_sup,
     )
 
 
@@ -272,6 +976,40 @@ def format_run_report_text(report: RunReport) -> str:
         kinds_str = ", ".join(f"{k}={v}" for k, v in report.evidence_by_kind.items())
         lines.append(f"Artifacts: {kinds_str}")
 
+    if report.executive_summary is not None:
+        es = report.executive_summary
+        lines.append(
+            f"Readiness: {es.readiness_status.upper()} | "
+            f"executed_pass_rate={round(es.executed_pass_rate * 100.0, 1)}% "
+            f"({es.executed_events} executed, {es.skipped_events} skipped) | "
+            f"p95={es.p95_duration_ms}ms"
+        )
+        lines.append(f"Headline:  {es.headline}")
+
+    if report.evidence_completeness is not None:
+        ec = report.evidence_completeness
+        lines.append(
+            f"Coverage:  status={ec.status} overall={ec.overall_coverage_pct}% "
+            f"failures={ec.failure_coverage_pct}% "
+            f"(missing={ec.failed_events_missing_evidence})"
+        )
+        for missing in ec.missing_evidence_tests:
+            lines.append(f"  missing evidence: {missing}")
+
+    if report.regression_summary is not None:
+        rs = report.regression_summary
+        lines.append(f"Regression:{' '}{rs.summary_text}")
+
+    if report.quality_readiness is not None and report.quality_readiness.gates:
+        lines.append("")
+        lines.append("Quality Readiness Gates:")
+        for gate in report.quality_readiness.gates:
+            lines.append(
+                f"  - [{gate.status.upper():<12}] {gate.name}: "
+                f"actual={gate.actual} | threshold={gate.threshold}"
+            )
+            lines.append(f"      {gate.explanation}")
+
     if report.layers:
         lines.append("")
         lines.append("Layers:")
@@ -286,8 +1024,14 @@ def format_run_report_text(report: RunReport) -> str:
         lines.append("")
         lines.append("Failure Clusters:")
         for cluster in report.failure_clusters:
+            new_tag = ""
+            if cluster.is_new is True:
+                new_tag = ", NEW"
+            elif cluster.is_new is False:
+                new_tag = ", PERSISTING"
             lines.append(
-                f"  - [{cluster.fingerprint}] {cluster.error_type}: {cluster.message} "
+                f"  - [{cluster.fingerprint}] ({cluster.severity.upper()}{new_tag}) "
+                f"{cluster.error_type}: {cluster.message} "
                 f"(count={cluster.count}, engines={','.join(cluster.engines)})"
             )
             for test_case in cluster.test_cases:
@@ -329,12 +1073,179 @@ def format_run_report_markdown(report: RunReport) -> str:
             f"- **Counts:** total={run.total_events}, passed={run.passed_events}, "
             f"failed={run.failed_events}, skipped={run.skipped_events}, error={run.error_events}"
         ),
-        "",
-        "## Layer Breakdown",
-        "",
-        "| Layer | Total | Passed | Failed | Skipped | Error | Duration (ms) |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+
+    if report.executive_summary is not None:
+        es = report.executive_summary
+        lines.extend(
+            [
+                "",
+                "## Executive Summary",
+                "",
+                f"- **Readiness:** `{es.readiness_status.upper()}` — {es.headline}",
+                (
+                    f"- **Executed Pass Rate:** {round(es.executed_pass_rate * 100.0, 1)}% "
+                    f"({es.executed_events} executed, {es.skipped_events} skipped excluded)"
+                ),
+                f"- **P95 Latency:** {es.p95_duration_ms} ms",
+            ]
+        )
+        if es.top_blocker:
+            lines.append(f"- **Top Blocker:** {es.top_blocker}")
+
+    if report.quality_readiness is not None and report.quality_readiness.gates:
+        lines.extend(
+            [
+                "",
+                "## Quality Readiness Gates",
+                "",
+                "| Gate | Status | Actual | Threshold | Explanation |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for gate in report.quality_readiness.gates:
+            lines.append(
+                f"| {gate.name} | `{gate.status.upper()}` | {gate.actual} | "
+                f"{gate.threshold} | {gate.explanation} |"
+            )
+
+    if report.evidence_completeness is not None:
+        ec = report.evidence_completeness
+        lines.extend(
+            [
+                "",
+                "## Evidence Completeness",
+                "",
+                (
+                    f"- **Status:** `{ec.status.upper()}` | "
+                    f"Overall coverage: **{ec.overall_coverage_pct}%** "
+                    f"({ec.events_with_evidence}/{ec.total_events}) | "
+                    f"Failure coverage: **{ec.failure_coverage_pct}%** "
+                    f"({ec.failed_events_with_evidence}/{ec.failed_events})"
+                ),
+            ]
+        )
+        if ec.missing_evidence_tests:
+            lines.append("- **Failing tests missing evidence:**")
+            for tc in ec.missing_evidence_tests:
+                lines.append(f"  - `{tc}`")
+
+    if report.regression_summary is not None:
+        rs = report.regression_summary
+        lines.extend(
+            [
+                "",
+                f"## Regression Summary (vs `{rs.baseline_run_id}`)",
+                "",
+                f"- {rs.summary_text}",
+                f"- Executed pass rate delta: `{round(rs.pass_rate_delta * 100.0, 1):+.1f}%`",
+                f"- Duration delta: `{rs.duration_delta_ms:+.1f} ms`",
+            ]
+        )
+
+    if report.quality_intelligence is not None:
+        qi = report.quality_intelligence
+        lines.extend(
+            [
+                "",
+                "## Quality Intelligence",
+                "",
+                (
+                    f"- **Reliability Index:** **{qi.overall_reliability_index}/100** "
+                    f"(`{qi.reliability_tier}`)"
+                ),
+                (
+                    f"- **First-Pass Yield:** {qi.retry_analytics.first_pass_yield_pct}% "
+                    f"| **Eventual Pass Rate:** {qi.retry_analytics.eventual_pass_rate_pct}% "
+                    f"(passed on retry: {qi.retry_analytics.passed_on_retry})"
+                ),
+            ]
+        )
+        if qi.root_causes:
+            lines.extend(["", "### Root-Cause Correlation", ""])
+            for rc in qi.root_causes[:5]:
+                lines.append(
+                    f"- **`{rc.root_cause_key}`** (`{rc.confidence}`, origin: "
+                    f"`{rc.probable_origin_layer.value}`): {rc.explanation}"
+                )
+        if qi.recommendations:
+            lines.extend(["", "### Recommended Actions", ""])
+            for rec in qi.recommendations:
+                lines.append(f"- **[`{rec.priority.upper()}`]** {rec.title} — {rec.action}")
+
+    if report.domain_intelligence is not None:
+        di = report.domain_intelligence
+        if any((di.api, di.performance, di.accessibility, di.device_compatibility, di.ai_eval)):
+            lines.extend(["", "## Domain Intelligence", ""])
+        if di.api is not None:
+            lines.append(
+                f"- **API:** {di.api.total_calls} calls | err={di.api.error_rate_pct}% | "
+                f"avg={di.api.avg_latency_ms}ms | p95={di.api.p95_latency_ms}ms"
+            )
+        if di.performance is not None:
+            p = di.performance
+            lines.append(
+                f"- **Performance:** p95={p.p95_ms}ms | rps={p.rps} | "
+                f"SLA={p.sla_passed}p/{p.sla_failed}f | regression={p.regression_detected}"
+            )
+        if di.accessibility is not None:
+            a = di.accessibility
+            lines.append(
+                f"- **Accessibility:** {a.total_violations} violation(s) "
+                f"({a.critical_count} critical, {a.serious_count} serious) | "
+                f"trend=`{a.trend_direction}`"
+            )
+        if di.device_compatibility is not None:
+            dc = di.device_compatibility
+            lines.append(f"- **Device Compatibility:** {dc.disparity_note}")
+        if di.ai_eval is not None:
+            ae = di.ai_eval
+            lines.append(
+                f"- **AI Evals:** score={ae.avg_score} | cost=`${ae.total_cost_usd}` | "
+                f"tokens={ae.total_tokens} | trend=`{ae.quality_trend}`"
+            )
+
+    if report.decision_support is not None:
+        ds = report.decision_support
+        lines.extend(
+            [
+                "",
+                "## Release Decision & Coverage",
+                "",
+                f"- **Release Decision:** `{ds.release_decision.decision}` — "
+                f"{ds.release_decision.summary}",
+                f"- **Project Health:** {ds.project_health.score}/100 "
+                f"(`{ds.project_health.status}`) — {ds.project_health.explanation}",
+            ]
+        )
+        rt = ds.requirements_traceability
+        if rt.total_requirements > 0:
+            lines.append(
+                f"- **Requirements Traceability:** {rt.coverage_pct}% covered "
+                f"({rt.verified_count} verified, {rt.failing_count} failing, "
+                f"{rt.uncovered_count} uncovered)"
+            )
+        if ds.coverage_gaps.total_gaps > 0:
+            lines.append(f"- **Coverage Gaps:** {ds.coverage_gaps.total_gaps} gap(s) detected")
+        if ds.investigation_brief.citations:
+            lines.extend(
+                [
+                    "",
+                    "### Evidence-Cited Investigation Brief",
+                    "",
+                    ds.investigation_brief.summary,
+                ]
+            )
+
+    lines.extend(
+        [
+            "",
+            "## Layer Breakdown",
+            "",
+            "| Layer | Total | Passed | Failed | Skipped | Error | Duration (ms) |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for layer in report.layers:
         lines.append(
             f"| `{layer.layer.value}` | {layer.total} | {layer.passed} | {layer.failed} | "
@@ -344,9 +1255,14 @@ def format_run_report_markdown(report: RunReport) -> str:
     if report.failure_clusters:
         lines.extend(["", "## Failure Clusters", ""])
         for cluster in report.failure_clusters:
+            tags = [cluster.severity.upper()]
+            if cluster.is_new is True:
+                tags.append("NEW")
+            elif cluster.is_new is False:
+                tags.append("PERSISTING")
             lines.append(
-                f"- **`{cluster.fingerprint}`** ({cluster.error_type}, {cluster.count}x): "
-                f"{cluster.message}"
+                f"- **`{cluster.fingerprint}`** (`{' · '.join(tags)}`, "
+                f"{cluster.error_type}, {cluster.count}x): {cluster.message}"
             )
             if cluster.evidence_paths:
                 for path in cluster.evidence_paths:
@@ -453,7 +1369,11 @@ class RunTrendPoint(StrictSchemaModel):
     passed_events: int
     failed_events: int
     error_events: int
+    skipped_events: int = 0
+    warn_events: int = 0
+    executed_events: int = 0
     pass_rate: float
+    executed_pass_rate: float = 0.0
 
 
 class QualityTrends(StrictSchemaModel):
@@ -461,10 +1381,18 @@ class QualityTrends(StrictSchemaModel):
 
     window_size: int = Field(ge=1)
     total_runs: int = Field(ge=0)
+    executed_events: int = Field(default=0, ge=0)
+    skipped_events: int = Field(default=0, ge=0)
     overall_pass_rate: float = Field(ge=0.0, le=1.0)
+    executed_pass_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     average_duration_ms: float = Field(ge=0.0)
+    history_confidence: HistoryConfidence = "insufficient"
+    history_note: str = ""
+    runs_with_failures: int = Field(default=0, ge=0)
+    excluded_incomplete_runs: int = Field(default=0, ge=0)
     recent_runs: list[RunTrendPoint] = Field(default_factory=list[RunTrendPoint])
     layer_pass_rates: dict[str, float] = Field(default_factory=dict[str, float])
+    layer_executed_pass_rates: dict[str, float] = Field(default_factory=dict[str, float])
     top_failure_fingerprints: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
 
 
@@ -743,18 +1671,34 @@ def compute_quality_trends(store: RunStore, *, limit: int = 20) -> QualityTrends
     store.initialize()
     runs = store.list_runs(limit=limit)
     if not runs:
+        conf, note = _classify_history_confidence(0)
         return QualityTrends(
             window_size=limit,
             total_runs=0,
             overall_pass_rate=0.0,
+            executed_pass_rate=0.0,
             average_duration_ms=0.0,
+            history_confidence=conf,
+            history_note=note,
         )
 
+    ordered_runs = list(reversed(runs))
+    completed_statuses = {RunStatus.PASSED, RunStatus.FAILED, RunStatus.ERROR}
+    completed_runs = [r for r in ordered_runs if r.status in completed_statuses]
+    excluded_incomplete = len(ordered_runs) - len(completed_runs)
     all_events: list[EventSchemaV1] = []
     points: list[RunTrendPoint] = []
-    for run in runs:
-        all_events.extend(store.list_events(run.run_id))
+    runs_with_failures = 0
+    for run in ordered_runs:
+        evs = store.list_events(run.run_id)
+        if run.status in completed_statuses:
+            all_events.extend(evs)
+            if run.failed_events > 0 or run.error_events > 0:
+                runs_with_failures += 1
+        warn_cnt = sum(1 for ev in evs if ev.status == EventStatus.WARN)
+        executed = max(0, run.total_events - run.skipped_events)
         rate = round(run.passed_events / run.total_events, 4) if run.total_events > 0 else 0.0
+        exec_rate = _compute_executed_rate(run.passed_events, executed)
         points.append(
             RunTrendPoint(
                 run_id=run.run_id,
@@ -765,24 +1709,38 @@ def compute_quality_trends(store: RunStore, *, limit: int = 20) -> QualityTrends
                 passed_events=run.passed_events,
                 failed_events=run.failed_events,
                 error_events=run.error_events,
+                skipped_events=run.skipped_events,
+                warn_events=warn_cnt,
+                executed_events=executed,
                 pass_rate=rate,
+                executed_pass_rate=exec_rate,
             )
         )
 
-    total_events = sum(r.total_events for r in runs)
-    total_passed = sum(r.passed_events for r in runs)
+    baseline_runs = completed_runs if completed_runs else ordered_runs
+    total_events = sum(r.total_events for r in baseline_runs)
+    total_skipped = sum(r.skipped_events for r in baseline_runs)
+    total_executed = max(0, total_events - total_skipped)
+    total_passed = sum(r.passed_events for r in baseline_runs)
     overall_pass_rate = round(total_passed / total_events, 4) if total_events > 0 else 0.0
-    durations = [r.duration_ms for r in runs if r.duration_ms is not None]
+    executed_pass_rate = _compute_executed_rate(total_passed, total_executed)
+    durations = [r.duration_ms for r in baseline_runs if r.duration_ms is not None]
     avg_duration = round(sum(durations) / len(durations), 3) if durations else 0.0
+    conf, note = _classify_history_confidence(len(completed_runs))
+    if excluded_incomplete > 0:
+        note = f"{note} Excluded {excluded_incomplete} incomplete/interrupted run(s) from baseline."
 
     layer_stats: dict[str, list[EventSchemaV1]] = defaultdict(list)
     for ev in all_events:
         layer_stats[ev.layer.value].append(ev)
     layer_pass_rates: dict[str, float] = {}
+    layer_executed_pass_rates: dict[str, float] = {}
     for layer_name in sorted(layer_stats):
         evs = layer_stats[layer_name]
         passed_cnt = sum(1 for ev in evs if ev.status == EventStatus.PASSED)
+        executed_cnt = sum(1 for ev in evs if ev.status != EventStatus.SKIPPED)
         layer_pass_rates[layer_name] = round(passed_cnt / len(evs), 4) if evs else 0.0
+        layer_executed_pass_rates[layer_name] = _compute_executed_rate(passed_cnt, executed_cnt)
 
     clusters = _build_failure_clusters(all_events)
     top_failures = [
@@ -791,6 +1749,7 @@ def compute_quality_trends(store: RunStore, *, limit: int = 20) -> QualityTrends
             "error_type": c.error_type,
             "message": c.message,
             "count": c.count,
+            "severity": c.severity,
             "engines": c.engines,
             "test_cases": c.test_cases,
         }
@@ -799,10 +1758,18 @@ def compute_quality_trends(store: RunStore, *, limit: int = 20) -> QualityTrends
 
     return QualityTrends(
         window_size=limit,
-        total_runs=len(runs),
+        total_runs=len(ordered_runs),
+        executed_events=total_executed,
+        skipped_events=total_skipped,
         overall_pass_rate=overall_pass_rate,
+        executed_pass_rate=executed_pass_rate,
         average_duration_ms=avg_duration,
+        history_confidence=conf,
+        history_note=note,
+        runs_with_failures=runs_with_failures,
+        excluded_incomplete_runs=excluded_incomplete,
         recent_runs=points,
         layer_pass_rates=layer_pass_rates,
+        layer_executed_pass_rates=layer_executed_pass_rates,
         top_failure_fingerprints=top_failures,
     )

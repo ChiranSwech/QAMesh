@@ -133,3 +133,202 @@ def test_build_trace_report_correlates_multiple_runs() -> None:
     rendered = format_trace_report_text(trace_report)
     assert f"QAMesh Trace Correlation: {trace_id}" in rendered
     assert "backend_traceparents=" in rendered
+
+
+def test_phase1_readiness_evidence_completeness_and_regression(tmp_path: object) -> None:
+    from qamesh.core.reporting import (
+        build_regression_summary,
+        compute_evidence_completeness,
+        compute_quality_trends,
+    )
+    from qamesh.core.storage import SQLiteStore
+
+    trace_id = new_trace_id()
+    t0 = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
+    err_old = ExecutionError(error_type="AssertionError", message="Old bug")
+    err_new = ExecutionError(error_type="TimeoutError", message="Checkout timed out")
+
+    base_run = RunRecord(
+        run_id="run_base",
+        project_name="shop",
+        environment="ci",
+        engines=["api"],
+        status=RunStatus.FAILED,
+        trace_id=trace_id,
+        started_at=t0,
+        ended_at=t0 + timedelta(milliseconds=500),
+        duration_ms=500.0,
+        total_events=3,
+        passed_events=1,
+        failed_events=1,
+        skipped_events=1,
+    )
+    base_events = [
+        EventSchemaV1(
+            run_id="run_base",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_pass_then_fail",
+            status=EventStatus.PASSED,
+            duration_ms=100.0,
+        ),
+        EventSchemaV1(
+            run_id="run_base",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_old_bug",
+            status=EventStatus.FAILED,
+            duration_ms=150.0,
+            error=err_old,
+            error_fingerprint="fp_old",
+        ),
+        EventSchemaV1(
+            run_id="run_base",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_skipped",
+            status=EventStatus.SKIPPED,
+        ),
+    ]
+
+    target_run = RunRecord(
+        run_id="run_target",
+        project_name="shop",
+        environment="ci",
+        engines=["api"],
+        status=RunStatus.FAILED,
+        trace_id=trace_id,
+        started_at=t0 + timedelta(minutes=5),
+        ended_at=t0 + timedelta(minutes=5, milliseconds=800),
+        duration_ms=800.0,
+        total_events=3,
+        passed_events=1,
+        failed_events=1,
+        skipped_events=1,
+    )
+    target_events = [
+        EventSchemaV1(
+            run_id="run_target",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_pass_then_fail",
+            status=EventStatus.FAILED,
+            duration_ms=450.0,
+            error=err_new,
+            error_fingerprint="fp_new",
+        ),
+        EventSchemaV1(
+            run_id="run_target",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_old_bug",
+            status=EventStatus.PASSED,
+            duration_ms=120.0,
+        ),
+        EventSchemaV1(
+            run_id="run_target",
+            trace_id=trace_id,
+            engine_name="api",
+            layer=LayerType.API,
+            suite_name="orders",
+            test_case="test_skipped",
+            status=EventStatus.SKIPPED,
+        ),
+    ]
+
+    comp = compute_evidence_completeness(target_events)
+    assert comp.status == "missing"
+    assert comp.failed_events_missing_evidence == 1
+    assert comp.missing_evidence_tests == ["orders::test_pass_then_fail"]
+
+    reg = build_regression_summary(base_run, base_events, target_run, target_events)
+    assert reg.new_regressions == ["api::orders::test_pass_then_fail"]
+    assert reg.fixes_verified == ["api::orders::test_old_bug"]
+    assert len(reg.duration_regressions) == 1
+    assert reg.duration_regressions[0]["delta_ms"] == 350.0
+
+    report = build_run_report(
+        target_run,
+        target_events,
+        baseline_run=base_run,
+        baseline_events=base_events,
+        historical_run_count=2,
+    )
+    assert report.quality_readiness is not None
+    assert report.quality_readiness.status == "not_ready"
+    # Executed pass rate excludes skipped: 1 passed / 2 executed = 0.5 (not 1/3)
+    assert report.quality_readiness.executed_pass_rate == 0.5
+    assert report.executive_summary is not None
+    assert report.executive_summary.skipped_events == 1
+    assert report.failure_clusters[0].is_new is True
+    assert report.failure_clusters[0].first_seen_run_id == "run_target"
+
+    md = format_run_report_markdown(report)
+    assert "## Executive Summary" in md
+    assert "## Quality Readiness Gates" in md
+    assert "## Evidence Completeness" in md
+    assert "## Regression Summary" in md
+    assert "NEW" in md
+
+    text = format_run_report_text(report)
+    assert "Quality Readiness Gates:" in text
+    assert "missing evidence: orders::test_pass_then_fail" in text
+
+    # Inconclusive readiness when all tests are skipped
+    skip_run = RunRecord(
+        run_id="run_skip",
+        project_name="shop",
+        engines=["api"],
+        status=RunStatus.PASSED,
+        trace_id=trace_id,
+        total_events=1,
+        skipped_events=1,
+    )
+    skip_report = build_run_report(
+        skip_run,
+        [
+            EventSchemaV1(
+                run_id="run_skip",
+                trace_id=trace_id,
+                engine_name="api",
+                layer=LayerType.API,
+                suite_name="s",
+                test_case="only_skip",
+                status=EventStatus.SKIPPED,
+            )
+        ],
+    )
+    assert skip_report.quality_readiness is not None
+    assert skip_report.quality_readiness.status == "inconclusive"
+
+    # Historical trends: skipped excluded from executed_pass_rate, chronological order, confidence
+    from pathlib import Path
+
+    assert isinstance(tmp_path, Path)
+    store = SQLiteStore(tmp_path / "test.db")
+    try:
+        store.initialize()
+        store.create_run(base_run)
+        store.save_events(base_events)
+        store.create_run(target_run)
+        store.save_events(target_events)
+        trends = compute_quality_trends(store, limit=10)
+        assert trends.total_runs == 2
+        assert trends.history_confidence == "low"
+        assert [p.run_id for p in trends.recent_runs] == ["run_base", "run_target"]
+        assert trends.executed_events == 4
+        assert trends.skipped_events == 2
+        assert trends.executed_pass_rate == 0.5
+        assert trends.layer_executed_pass_rates["api"] == 0.5
+    finally:
+        store.close()
