@@ -292,8 +292,13 @@ def validate_process_isolation_request(
     return adapter_spec, provider_specs, shared_state_payload, provider_paths
 
 
+def _is_windows() -> bool:
+    """Return True when executing on a Windows host."""
+    return sys.platform == "win32"
+
+
 def _get_current_windows_sid() -> str | None:
-    if sys.platform != "win32":
+    if not _is_windows():
         return None
     try:
         windll = getattr(ctypes, "windll", None)
@@ -386,7 +391,7 @@ def create_secure_worker_dir(*, prefix: str = "qamesh_worker_") -> Path:
     """Create a dedicated temporary worker directory restricted to the current user."""
     worker_dir = Path(tempfile.mkdtemp(prefix=prefix))
     try:
-        if sys.platform == "win32":
+        if _is_windows():
             _restrict_windows_acl(worker_dir, is_dir=True)
         else:
             os.chmod(worker_dir, stat.S_IRWXU)
@@ -409,7 +414,7 @@ def write_secure_worker_payload(
         separators=(",", ":"),
         allow_nan=False,
     )
-    if sys.platform == "win32":
+    if _is_windows():
         fd = os.open(
             str(target),
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,

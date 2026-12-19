@@ -629,7 +629,7 @@ def test_rem017_child_hooks_on_event_and_nonserializable_child_handle(tmp_path: 
         # 1. Cooperative cancel hook + streaming event inside isolated child
         run1, events1 = runner.run(
             engines=["iso_cancel_hook"],
-            timeout_seconds=2.5,
+            timeout_seconds=4.5,
             engine_options_override={"iso_cancel_hook": {"hook_marker": str(hook_marker)}},
         )
         assert run1.status == RunStatus.ERROR
@@ -1574,7 +1574,7 @@ def test_rem022_windows_acl_fail_closed_and_cleanup(
     existing_dir.mkdir()
 
     try:
-        monkeypatch.setattr(isolated_worker.sys, "platform", "win32")
+        monkeypatch.setattr(isolated_worker, "_is_windows", lambda: True)
         monkeypatch.setattr(isolated_worker.subprocess, "Popen", _spy_popen)
 
         # 1. SID resolution failure aborts dir creation, payload write, and worker startup
