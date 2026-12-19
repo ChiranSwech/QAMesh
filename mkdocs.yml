@@ -1,0 +1,87 @@
+site_name: QAMesh
+site_description: Unified execution and evidence control plane for Web, Mobile, API, Accessibility, Performance, and AI Evaluations.
+site_url: https://chiranswech.github.io/QAMesh/
+repo_url: https://github.com/ChiranSwech/QAMesh
+repo_name: ChiranSwech/QAMesh
+
+exclude_docs: |
+  PROPOSAL.md
+  IMPLEMENTATION_AUDIT.md
+  IMPLEMENTATION_STATUS.md
+  TECHNICAL_DEBT.md
+
+theme:
+  name: material
+  logo: assets/qamesh-logo.png
+  favicon: assets/qamesh-logo.png
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: emerald
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: emerald
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Overview & Language Support: getting-started/overview.md
+      - Setup on an Existing Project: getting-started/existing-project.md
+      - Start a New Project: getting-started/new-project.md
+      - Run the 10-Second Demo: getting-started/demo.md
+  - Test Guides:
+      - Web (Playwright): guides/web-playwright.md
+      - Mobile (Mobilewright): guides/mobile-mobilewright.md
+      - API (HTTPX & pytest): guides/api.md
+      - Accessibility (WCAG): guides/accessibility.md
+      - Performance (k6): guides/performance-k6.md
+      - AI Evals: guides/ai-evals.md
+      - Explore & Self-Healing: guides/explore-healing.md
+  - Reports & CI:
+      - Generate & View Reports: reports/generating-reports.md
+      - Customize Reports: reports/customizing-reports.md
+      - Flakiness, Risk & Tracing: reports/analytics-tracing.md
+      - CI/CD & Notifiers: reports/ci-and-notifiers.md
+  - Reference:
+      - Configuration (qamesh.yaml): reference/configuration.md
+      - CLI Commands: reference/cli.md
+      - pytest Fixtures: reference/pytest-fixtures.md
+      - MCP Server (IDE AI): reference/mcp.md
+      - Extending with Plugins: reference/plugins.md
+  - FAQ: faq.md

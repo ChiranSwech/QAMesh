@@ -17,6 +17,9 @@ debug.log
 node_modules/
 dashboard/dist/
 
+# MkDocs build output
+site/
+
 # IDE & OS
 .vscode/
 .idea/
