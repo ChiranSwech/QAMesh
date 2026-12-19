@@ -13,7 +13,7 @@
 ![Version](https://img.shields.io/badge/version-0.7.0-6366f1.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-[**Documentation**](docs/index.md) · [**Quickstart**](docs/getting-started/existing-project.md) · [**Test Guides**](docs/guides/web-playwright.md) · [**Reports & CI**](docs/reports/generating-reports.md) · [**FAQ**](docs/faq.md)
+[**Documentation (EN)**](docs/en/index.md) · [**Quickstart**](docs/en/getting-started/existing-project.md) · [**Test Guides**](docs/en/guides/web-playwright.md) · [**Reports & CI**](docs/en/reports/generating-reports.md) · [**FAQ**](docs/en/faq.md)
 
 </div>
 
@@ -86,11 +86,13 @@ uv run qamesh run --report-format html --report-out .qamesh/report.html
 
 Full guides, configuration references, and examples live in our documentation site:
 
-- **[Getting Started](docs/getting-started/overview.md)** — Language support, [existing project setup](docs/getting-started/existing-project.md), and [new project setup](docs/getting-started/new-project.md)
-- **[Test Guides](docs/guides/web-playwright.md)** — [Web](docs/guides/web-playwright.md) · [Mobile](docs/guides/mobile-mobilewright.md) · [API](docs/guides/api.md) · [Accessibility](docs/guides/accessibility.md) · [k6](docs/guides/performance-k6.md) · [AI Evals](docs/guides/ai-evals.md) · [Explore & Healing](docs/guides/explore-healing.md)
-- **[Reports & CI](docs/reports/generating-reports.md)** — [Generating reports](docs/reports/generating-reports.md), [customizing reports](docs/reports/customizing-reports.md), [flakiness & tracing](docs/reports/analytics-tracing.md), and [CI/CD & notifiers](docs/reports/ci-and-notifiers.md)
-- **[Reference](docs/reference/configuration.md)** — [`qamesh.yaml`](docs/reference/configuration.md) · [CLI](docs/reference/cli.md) · [`pytest` fixtures](docs/reference/pytest-fixtures.md) · [MCP server](docs/reference/mcp.md) · [Plugins](docs/reference/plugins.md)
-- **[Simple QA FAQ](docs/faq.md)** — Plain-language answers to common QA questions
+- **[Getting Started](docs/en/getting-started/overview.md)** — Language support, [existing project setup](docs/en/getting-started/existing-project.md), and [new project setup](docs/en/getting-started/new-project.md)
+- **[Test Guides](docs/en/guides/web-playwright.md)** — [Web](docs/en/guides/web-playwright.md) · [Mobile](docs/en/guides/mobile-mobilewright.md) · [API](docs/en/guides/api.md) · [Accessibility](docs/en/guides/accessibility.md) · [k6](docs/en/guides/performance-k6.md) · [AI Evals](docs/en/guides/ai-evals.md) · [Explore & Healing](docs/en/guides/explore-healing.md)
+- **[Reports & CI](docs/en/reports/generating-reports.md)** — [Generating reports](docs/en/reports/generating-reports.md), [customizing reports](docs/en/reports/customizing-reports.md), [flakiness & tracing](docs/en/reports/analytics-tracing.md), and [CI/CD & notifiers](docs/en/reports/ci-and-notifiers.md)
+- **[Reference](docs/en/reference/configuration.md)** — [`qamesh.yaml`](docs/en/reference/configuration.md) · [CLI](docs/en/reference/cli.md) · [`pytest` fixtures](docs/en/reference/pytest-fixtures.md) · [MCP server](docs/en/reference/mcp.md) · [Plugins](docs/en/reference/plugins.md)
+- **[Simple QA FAQ](docs/en/faq.md)** — Plain-language answers to common QA questions
+
+Languages: **EN** (live) · `hi` · `es` · `fr` · `pt` (folder structure ready).
 
 Preview the docs site locally:
 
