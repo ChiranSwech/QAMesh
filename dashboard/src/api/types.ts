@@ -248,10 +248,14 @@ export interface DomainIntelligenceReport {
     profiles_count?: number;
     p95_profiles_reporting?: number;
     partial_metrics?: boolean;
+    avg_ms?: number;
     p95_ms: number;
     p95_delta_ms?: number | null;
+    error_rate?: number;
     percentile_aggregation_basis?: "single_profile" | "max_of_profile_summaries" | "none";
     rps_aggregation_basis?: "single_profile" | "unmerged_multiple_profiles" | "none";
+    avg_latency_basis?: "single_profile" | "mean_of_profile_avgs" | "none";
+    error_rate_basis?: "single_profile" | "max_of_profile_error_rates" | "none";
     rps: number;
     sla_passed: number;
     sla_failed: number;

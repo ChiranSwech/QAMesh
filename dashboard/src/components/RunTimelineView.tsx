@@ -366,8 +366,16 @@ export function RunTimelineView({
                   )}
                   {di.performance && (
                     <div>
-                      <strong>Performance:</strong> p95{" "}
-                      <span className="mono">{formatDuration(di.performance.p95_ms)}</span>
+                      <strong>Performance:</strong> avg{" "}
+                      <span className="mono">{formatDuration(di.performance.avg_ms ?? 0)}</span>
+                      {di.performance.avg_latency_basis &&
+                        di.performance.avg_latency_basis !== "single_profile" && (
+                          <span className="muted">
+                            {" "}
+                            ({di.performance.avg_latency_basis.replaceAll("_", " ")})
+                          </span>
+                        )}{" "}
+                      · p95 <span className="mono">{formatDuration(di.performance.p95_ms)}</span>
                       {di.performance.percentile_aggregation_basis &&
                         di.performance.percentile_aggregation_basis !== "single_profile" && (
                           <span className="muted">
@@ -392,6 +400,17 @@ export function RunTimelineView({
                       {di.performance.rps_aggregation_basis === "unmerged_multiple_profiles" && (
                         <span className="muted"> (unmerged)</span>
                       )}{" "}
+                      · err{" "}
+                      <span className="mono">
+                        {((di.performance.error_rate ?? 0) * 100).toFixed(2)}%
+                      </span>
+                      {di.performance.error_rate_basis &&
+                        di.performance.error_rate_basis !== "single_profile" && (
+                          <span className="muted">
+                            {" "}
+                            ({di.performance.error_rate_basis.replaceAll("_", " ")})
+                          </span>
+                        )}{" "}
                       · SLA{" "}
                       <span className="mono">
                         {di.performance.sla_passed}p/{di.performance.sla_failed}f

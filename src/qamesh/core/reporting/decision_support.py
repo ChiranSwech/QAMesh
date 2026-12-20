@@ -464,6 +464,12 @@ def evaluate_release_gates(
 
     perf_data = domain_intelligence.performance if domain_intelligence is not None else None
     if perf_data is not None:
+        # Minimum evidence for a valid p95 regression check is p95 reported by every profile.
+        # Optional metrics (avg_ms, rps, p90_ms, error_rate) do NOT invalidate a complete p95 check.
+        p95_incomplete = (
+            perf_data.p95_profiles_reporting == 0
+            or perf_data.p95_profiles_reporting < perf_data.profiles_count
+        )
         if pol.block_on_perf_regression and perf_data.regression_detected:
             gates.append(
                 ReleaseGateResult(
@@ -476,9 +482,7 @@ def evaluate_release_gates(
                     explanation="Performance regression or SLA breach detected.",
                 )
             )
-        elif pol.require_performance and (
-            perf_data.p95_profiles_reporting == 0 or perf_data.partial_metrics
-        ):
+        elif p95_incomplete and (pol.require_performance or pol.block_on_perf_regression):
             gates.append(
                 ReleaseGateResult(
                     gate_id="perf_regression",
@@ -488,11 +492,11 @@ def evaluate_release_gates(
                         f"incomplete ({perf_data.p95_profiles_reporting}/"
                         f"{perf_data.profiles_count} reporting p95)"
                     ),
-                    target="all required profiles report metrics",
-                    blocking=True,
+                    target="all profiles report p95",
+                    blocking=pol.require_performance,
                     explanation=(
-                        "Performance evidence is required by policy, but required latency "
-                        "metrics are missing or incomplete."
+                        "Performance regression check cannot pass because p95 latency "
+                        "is missing for one or more performance profiles."
                     ),
                 )
             )
@@ -506,9 +510,9 @@ def evaluate_release_gates(
                     target="no regression",
                     blocking=True,
                     explanation=(
-                        "Required performance evidence is complete and no regression detected."
+                        "Complete p95 performance evidence present and no regression detected."
                         if pol.block_on_perf_regression
-                        else "Required performance evidence is present and complete."
+                        else "Required performance p95 evidence is present and complete."
                     ),
                 )
             )

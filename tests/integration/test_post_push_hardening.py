@@ -252,7 +252,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
                 timeline.append("setup_start")
             try:
                 if block_in_setup:
-                    gate.wait(timeout=5.0)
+                    gate.wait(timeout=30.0)
                     context.emit(
                         EventSchemaV1(
                             run_id=context.run_id,
@@ -276,7 +276,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
                 timeline.append("execute_start")
             try:
                 if not block_in_setup:
-                    gate.wait(timeout=5.0)
+                    gate.wait(timeout=30.0)
                     context.emit(
                         EventSchemaV1(
                             run_id=request.run_id,
@@ -309,13 +309,14 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
             teardown_finished.set()
 
     adapter = _BlockingAdapter()
-    cfg = _cfg(tmp_path, cancel_grace_seconds=0.1)
+    cfg = _cfg(tmp_path, cancel_grace_seconds=0.2)
     store = SQLiteStore(cfg.storage.sqlite_path)
     runner = ExecutionRunner(config=cfg, registry=_reg(adapter), store=store)
     eng_name = adapter.metadata.name
 
     try:
-        run, events = runner.run(engines=[eng_name], timeout_seconds=0.12)
+        run, events = runner.run(engines=[eng_name], timeout_seconds=0.15)
+        assert not gate.is_set()
         assert run.status == RunStatus.ERROR
         assert run.metadata.get("execution_unresolved") is True
         assert run.metadata.get("workers_still_stopping") == [eng_name]
