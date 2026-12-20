@@ -74,7 +74,13 @@ class CoverageGapReport(StrictSchemaModel):
 
 
 class ReleaseGatePolicy(StrictSchemaModel):
-    """Configurable thresholds for release go/no-go quality gates."""
+    """Configurable thresholds for release go/no-go quality gates.
+
+    ``block_on_perf_regression`` controls whether a performance regression/SLA breach blocks
+    release (and emits a non-blocking inconclusive check if p95 is missing/partial while
+    performance events exist). ``require_performance`` additionally makes performance
+    execution and complete p95 evidence mandatory—returning ``INCONCLUSIVE`` if missing.
+    """
 
     min_executed_pass_rate: float = Field(default=1.0, ge=0.0, le=1.0)
     max_failures: int = Field(default=0, ge=0)

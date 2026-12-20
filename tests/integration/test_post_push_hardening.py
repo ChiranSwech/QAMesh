@@ -230,6 +230,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
     concurrent_teardown_saw_active = False
     timeline: list[str] = []
     teardown_finished = threading.Event()
+    worker_entered = threading.Event()
 
     class _BlockingAdapter:
         @property
@@ -252,6 +253,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
                 timeline.append("setup_start")
             try:
                 if block_in_setup:
+                    worker_entered.set()
                     gate.wait(timeout=30.0)
                     context.emit(
                         EventSchemaV1(
@@ -276,6 +278,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
                 timeline.append("execute_start")
             try:
                 if not block_in_setup:
+                    worker_entered.set()
                     gate.wait(timeout=30.0)
                     context.emit(
                         EventSchemaV1(
@@ -316,6 +319,7 @@ def test_runner_uncooperative_worker_defers_teardown_and_blocks_conflicts(
 
     try:
         run, events = runner.run(engines=[eng_name], timeout_seconds=0.15)
+        assert worker_entered.is_set()
         assert not gate.is_set()
         assert run.status == RunStatus.ERROR
         assert run.metadata.get("execution_unresolved") is True

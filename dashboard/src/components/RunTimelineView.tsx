@@ -364,66 +364,96 @@ export function RunTimelineView({
                       <span className="mono">{formatDuration(di.api.p95_latency_ms)}</span>
                     </div>
                   )}
-                  {di.performance && (
-                    <div>
-                      <strong>Performance:</strong> avg{" "}
-                      <span className="mono">{formatDuration(di.performance.avg_ms ?? 0)}</span>
-                      {di.performance.avg_latency_basis &&
-                        di.performance.avg_latency_basis !== "single_profile" && (
-                          <span className="muted">
-                            {" "}
-                            ({di.performance.avg_latency_basis.replaceAll("_", " ")})
-                          </span>
-                        )}{" "}
-                      · p95 <span className="mono">{formatDuration(di.performance.p95_ms)}</span>
-                      {di.performance.percentile_aggregation_basis &&
-                        di.performance.percentile_aggregation_basis !== "single_profile" && (
-                          <span className="muted">
-                            {" "}
-                            (
-                            {di.performance.percentile_aggregation_basis.replaceAll("_", " ")}
-                            {di.performance.partial_metrics
-                              ? ` · partial ${di.performance.p95_profiles_reporting ?? 0}/${di.performance.profiles_count ?? 0}`
-                              : ""}
-                            )
-                          </span>
-                        )}
-                      {di.performance.p95_delta_ms !== null &&
-                        di.performance.p95_delta_ms !== undefined && (
+                  {di.performance && (() => {
+                    const pf = di.performance;
+                    const p95Missing =
+                      pf.percentile_aggregation_basis === "none" ||
+                      ((pf.profiles_count ?? 0) > 0 &&
+                        (pf.p95_profiles_reporting ?? 0) < (pf.profiles_count ?? 0));
+                    return (
+                      <div>
+                        <strong>Performance:</strong> avg{" "}
+                        <span className="mono">
+                          {pf.avg_latency_basis === "none"
+                            ? "—"
+                            : formatDuration(pf.avg_ms ?? 0)}
+                        </span>
+                        {pf.avg_latency_basis &&
+                          pf.avg_latency_basis !== "single_profile" &&
+                          pf.avg_latency_basis !== "none" && (
+                            <span className="muted">
+                              {" "}
+                              ({pf.avg_latency_basis.replaceAll("_", " ")})
+                            </span>
+                          )}{" "}
+                        · p95{" "}
+                        <span className="mono">
+                          {pf.percentile_aggregation_basis === "none"
+                            ? "—"
+                            : formatDuration(pf.p95_ms)}
+                        </span>
+                        {pf.percentile_aggregation_basis &&
+                          pf.percentile_aggregation_basis !== "single_profile" &&
+                          pf.percentile_aggregation_basis !== "none" && (
+                            <span className="muted">
+                              {" "}
+                              ({pf.percentile_aggregation_basis.replaceAll("_", " ")}
+                              {pf.partial_metrics
+                                ? ` · partial ${pf.p95_profiles_reporting ?? 0}/${pf.profiles_count ?? 0}`
+                                : ""}
+                              )
+                            </span>
+                          )}
+                        {pf.p95_delta_ms !== null && pf.p95_delta_ms !== undefined && (
                           <span>
                             {" "}
-                            ({di.performance.p95_delta_ms >= 0 ? "+" : ""}
-                            {formatDuration(di.performance.p95_delta_ms)})
+                            ({pf.p95_delta_ms >= 0 ? "+" : ""}
+                            {formatDuration(pf.p95_delta_ms)})
                           </span>
                         )}{" "}
-                      · RPS <span className="mono">{di.performance.rps}</span>
-                      {di.performance.rps_aggregation_basis === "unmerged_multiple_profiles" && (
-                        <span className="muted"> (unmerged)</span>
-                      )}{" "}
-                      · err{" "}
-                      <span className="mono">
-                        {((di.performance.error_rate ?? 0) * 100).toFixed(2)}%
-                      </span>
-                      {di.performance.error_rate_basis &&
-                        di.performance.error_rate_basis !== "single_profile" && (
-                          <span className="muted">
-                            {" "}
-                            ({di.performance.error_rate_basis.replaceAll("_", " ")})
-                          </span>
+                        · RPS{" "}
+                        <span className="mono">
+                          {pf.rps_aggregation_basis === "none" ? "—" : pf.rps}
+                        </span>
+                        {pf.rps_aggregation_basis === "unmerged_multiple_profiles" && (
+                          <span className="muted"> (unmerged)</span>
                         )}{" "}
-                      · SLA{" "}
-                      <span className="mono">
-                        {di.performance.sla_passed}p/{di.performance.sla_failed}f
-                      </span>{" "}
-                      <span
-                        className={`badge ${
-                          di.performance.regression_detected ? "badge-failed" : "badge-passed"
-                        }`}
-                      >
-                        {di.performance.regression_detected ? "REGRESSION" : "CLEAN"}
-                      </span>
-                    </div>
-                  )}
+                        · err{" "}
+                        <span className="mono">
+                          {pf.error_rate_basis === "none"
+                            ? "—"
+                            : `${((pf.error_rate ?? 0) * 100).toFixed(2)}%`}
+                        </span>
+                        {pf.error_rate_basis &&
+                          pf.error_rate_basis !== "single_profile" &&
+                          pf.error_rate_basis !== "none" && (
+                            <span className="muted">
+                              {" "}
+                              ({pf.error_rate_basis.replaceAll("_", " ")})
+                            </span>
+                          )}{" "}
+                        · SLA{" "}
+                        <span className="mono">
+                          {pf.sla_passed}p/{pf.sla_failed}f
+                        </span>{" "}
+                        <span
+                          className={`badge ${
+                            pf.regression_detected
+                              ? "badge-failed"
+                              : p95Missing
+                                ? "badge-neutral"
+                                : "badge-passed"
+                          }`}
+                        >
+                          {pf.regression_detected
+                            ? "REGRESSION"
+                            : p95Missing
+                              ? "INCONCLUSIVE"
+                              : "CLEAN"}
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {di.accessibility && (
                     <div>
                       <strong>Accessibility:</strong> {di.accessibility.total_violations}{" "}
