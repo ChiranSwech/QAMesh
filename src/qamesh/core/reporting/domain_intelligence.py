@@ -53,6 +53,12 @@ class PerformanceDomainAnalytics(StrictSchemaModel):
     profiles: list[PerformanceProfileSummary] = Field(
         default_factory=list[PerformanceProfileSummary]
     )
+    p95_profiles_reporting: int = Field(default=0, ge=0)
+    p90_profiles_reporting: int = Field(default=0, ge=0)
+    avg_profiles_reporting: int = Field(default=0, ge=0)
+    rps_profiles_reporting: int = Field(default=0, ge=0)
+    error_rate_profiles_reporting: int = Field(default=0, ge=0)
+    partial_metrics: bool = False
     avg_ms: float = Field(ge=0.0)
     p90_ms: float = Field(ge=0.0)
     p95_ms: float = Field(ge=0.0)
@@ -229,13 +235,19 @@ def analyze_performance_domain(
         if p_err is not None:
             errs.append(p_err)
 
+    total_profiles = len(perf_evs)
     avg_ms = round(sum(avgs) / len(avgs), 3) if avgs else 0.0
+    partial_metrics = any(
+        0 < count < total_profiles
+        for count in (len(avgs), len(p90s), len(p95s), len(rpss), len(errs))
+    )
+
     if not p95s:
         p95_ms = 0.0
         mean_p95: float | None = None
         pct_basis: Literal["single_profile", "max_of_profile_summaries", "none"] = "none"
         pct_note = "No percentile summary metrics reported."
-    elif len(p95s) == 1:
+    elif total_profiles == 1 and len(p95s) == 1:
         p95_ms = round(p95s[0], 3)
         mean_p95 = p95_ms
         pct_basis = "single_profile"
@@ -244,16 +256,21 @@ def analyze_performance_domain(
         p95_ms = round(max(p95s), 3)
         mean_p95 = round(sum(p95s) / len(p95s), 3)
         pct_basis = "max_of_profile_summaries"
+        partial_note = (
+            f" (partial: {len(p95s)}/{total_profiles} profile(s) reported p95)"
+            if len(p95s) < total_profiles
+            else ""
+        )
         pct_note = (
             "Multiple profiles lack raw latency distributions; reporting conservative max "
-            "of profile p95 summaries rather than a falsely averaged combined p95."
+            f"of profile p95 summaries rather than a falsely averaged combined p95{partial_note}."
         )
 
     p90_ms = round(max(p90s), 3) if p90s else 0.0
     if not rpss:
         rps = 0.0
         rps_basis: Literal["single_profile", "unmerged_multiple_profiles", "none"] = "none"
-    elif len(rpss) == 1:
+    elif total_profiles == 1 and len(rpss) == 1:
         rps = round(rpss[0], 3)
         rps_basis = "single_profile"
     else:
@@ -276,19 +293,25 @@ def analyze_performance_domain(
             v for ev in b_perf if (v := _metric(ev, "http_req_duration_p95", "p95_ms")) is not None
         ]
         b_rpss = [v for ev in b_perf if (v := _metric(ev, "http_reqs_rate", "rps")) is not None]
-        if len(b_p95s) == 1 and len(p95s) == 1:
+        if total_profiles == 1 and len(b_perf) == 1 and len(b_p95s) == 1 and len(p95s) == 1:
             b_p95 = b_p95s[0]
             p95_delta_ms = round(p95_ms - b_p95, 3)
             if b_p95 > 0:
                 p95_delta_pct = round((p95_delta_ms / b_p95) * 100.0, 1)
             if p95_delta_ms > 20.0 and (p95_delta_pct is None or p95_delta_pct >= 10.0):
                 regressed = True
-        if len(b_rpss) == 1 and len(rpss) == 1:
+        if total_profiles == 1 and len(b_perf) == 1 and len(b_rpss) == 1 and len(rpss) == 1:
             rps_delta = round(rps - b_rpss[0], 3)
 
     return PerformanceDomainAnalytics(
-        profiles_count=len(perf_evs),
+        profiles_count=total_profiles,
         profiles=profiles,
+        p95_profiles_reporting=len(p95s),
+        p90_profiles_reporting=len(p90s),
+        avg_profiles_reporting=len(avgs),
+        rps_profiles_reporting=len(rpss),
+        error_rate_profiles_reporting=len(errs),
+        partial_metrics=partial_metrics,
         avg_ms=avg_ms,
         p90_ms=p90_ms,
         p95_ms=p95_ms,

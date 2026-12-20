@@ -234,7 +234,7 @@ export interface QualityIntelligenceReport {
 }
 
 export type TrendDirection = "improved" | "regressed" | "unchanged" | "no_baseline";
-export type ReleaseDecisionCode = "GO" | "GO_WITH_CONDITIONS" | "NO_GO";
+export type ReleaseDecisionCode = "GO" | "GO_WITH_CONDITIONS" | "NO_GO" | "INCONCLUSIVE";
 export type HealthStatus = "healthy" | "watch" | "at_risk" | "insufficient_data";
 
 export interface DomainIntelligenceReport {
@@ -245,8 +245,13 @@ export interface DomainIntelligenceReport {
     p95_latency_ms: number;
   } | null;
   performance?: {
+    profiles_count?: number;
+    p95_profiles_reporting?: number;
+    partial_metrics?: boolean;
     p95_ms: number;
     p95_delta_ms?: number | null;
+    percentile_aggregation_basis?: "single_profile" | "max_of_profile_summaries" | "none";
+    rps_aggregation_basis?: "single_profile" | "unmerged_multiple_profiles" | "none";
     rps: number;
     sla_passed: number;
     sla_failed: number;
@@ -274,9 +279,15 @@ export interface DomainIntelligenceReport {
 export interface DecisionSupportReport {
   requirements_traceability: {
     total_requirements: number;
+    linked_count?: number;
+    executed_count?: number;
     verified_count: number;
+    warning_count?: number;
     failing_count: number;
+    skipped_only_count?: number;
     uncovered_count: number;
+    linked_coverage_pct?: number;
+    verified_coverage_pct?: number;
     coverage_pct: number;
   };
   coverage_gaps: {

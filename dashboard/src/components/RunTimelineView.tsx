@@ -368,6 +368,18 @@ export function RunTimelineView({
                     <div>
                       <strong>Performance:</strong> p95{" "}
                       <span className="mono">{formatDuration(di.performance.p95_ms)}</span>
+                      {di.performance.percentile_aggregation_basis &&
+                        di.performance.percentile_aggregation_basis !== "single_profile" && (
+                          <span className="muted">
+                            {" "}
+                            (
+                            {di.performance.percentile_aggregation_basis.replaceAll("_", " ")}
+                            {di.performance.partial_metrics
+                              ? ` · partial ${di.performance.p95_profiles_reporting ?? 0}/${di.performance.profiles_count ?? 0}`
+                              : ""}
+                            )
+                          </span>
+                        )}
                       {di.performance.p95_delta_ms !== null &&
                         di.performance.p95_delta_ms !== undefined && (
                           <span>
@@ -376,7 +388,11 @@ export function RunTimelineView({
                             {formatDuration(di.performance.p95_delta_ms)})
                           </span>
                         )}{" "}
-                      · RPS <span className="mono">{di.performance.rps}</span> · SLA{" "}
+                      · RPS <span className="mono">{di.performance.rps}</span>
+                      {di.performance.rps_aggregation_basis === "unmerged_multiple_profiles" && (
+                        <span className="muted"> (unmerged)</span>
+                      )}{" "}
+                      · SLA{" "}
                       <span className="mono">
                         {di.performance.sla_passed}p/{di.performance.sla_failed}f
                       </span>{" "}
@@ -450,7 +466,9 @@ export function RunTimelineView({
                       ? "badge-passed"
                       : ds.release_decision.decision === "GO_WITH_CONDITIONS"
                         ? "badge-error"
-                        : "badge-failed"
+                        : ds.release_decision.decision === "INCONCLUSIVE"
+                          ? "badge-neutral"
+                          : "badge-failed"
                   }`}
                 >
                   {ds.release_decision.decision}
@@ -463,10 +481,25 @@ export function RunTimelineView({
               </div>
               {ds.requirements_traceability.total_requirements > 0 && (
                 <div style={{ marginBottom: 6 }}>
-                  <strong>Requirements Traceability:</strong>{" "}
-                  <span className="mono">{ds.requirements_traceability.coverage_pct}%</span> (
-                  {ds.requirements_traceability.verified_count} verified ·{" "}
+                  <strong>Requirements Traceability:</strong> verified{" "}
+                  <span className="mono">
+                    {ds.requirements_traceability.verified_coverage_pct ??
+                      ds.requirements_traceability.coverage_pct}
+                    %
+                  </span>
+                  {ds.requirements_traceability.linked_coverage_pct !== undefined && (
+                    <span>
+                      {" "}
+                      · linked{" "}
+                      <span className="mono">
+                        {ds.requirements_traceability.linked_coverage_pct}%
+                      </span>
+                    </span>
+                  )}{" "}
+                  ({ds.requirements_traceability.verified_count} verified ·{" "}
+                  {ds.requirements_traceability.warning_count ?? 0} warning ·{" "}
                   {ds.requirements_traceability.failing_count} failing ·{" "}
+                  {ds.requirements_traceability.skipped_only_count ?? 0} skipped-only ·{" "}
                   {ds.requirements_traceability.uncovered_count} uncovered)
                 </div>
               )}

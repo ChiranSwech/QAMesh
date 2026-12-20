@@ -250,15 +250,50 @@ def correlate_root_causes(events: Sequence[EventSchemaV1]) -> list[RootCauseCorr
     return results
 
 
+def _logical_execution_key(ev: EventSchemaV1) -> tuple[str, str, str, str, str, str, str]:
+    """Derive a backward-compatible logical execution identity for retry grouping.
+
+    Prefers explicit stable identifiers emitted by adapters (``execution_id``,
+    ``invocation_id``, ``test_id``, ``nodeid``) before falling back to ``test_case``,
+    and includes shard and device profile metadata when present.
+    """
+    stable_id = ""
+    for meta_key in ("execution_id", "invocation_id", "test_id", "nodeid"):
+        raw = ev.metadata.get(meta_key)
+        if isinstance(raw, str) and raw.strip():
+            stable_id = raw.strip()
+            break
+    if not stable_id:
+        stable_id = ev.test_case
+
+    shard_id = ""
+    for shard_key in ("shard_id", "shard"):
+        raw_shard = ev.metadata.get(shard_key)
+        if raw_shard is not None and str(raw_shard).strip():
+            shard_id = str(raw_shard).strip()
+            break
+
+    device_profile = str(ev.device_info.get("profile_name") or "")
+    return (
+        ev.run_id,
+        ev.engine_name,
+        ev.layer.value,
+        ev.suite_name,
+        stable_id,
+        shard_id,
+        device_profile,
+    )
+
+
 def compute_retry_analytics(events: Sequence[EventSchemaV1]) -> RetryAnalytics:
     """Group retry attempts into logical test executions within each run.
 
-    Two attempts of the same test inside the same ``run_id`` count as ONE logical execution
-    with retries. The same test executing in two separate ``run_id``s counts as TWO
-    independent logical executions.
+    Two attempts of the same logical test inside the same ``run_id`` count as ONE
+    logical execution with retries. Distinct invocations, shards, devices, or separate
+    ``run_id``s count as independent logical executions.
     """
     seen_ids: set[str] = set()
-    grouped: dict[tuple[str, str, str, str, str], list[EventSchemaV1]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str, str, str, str, str], list[EventSchemaV1]] = defaultdict(list)
 
     for ev in events:
         if ev.event_id in seen_ids:
@@ -266,8 +301,7 @@ def compute_retry_analytics(events: Sequence[EventSchemaV1]) -> RetryAnalytics:
         seen_ids.add(ev.event_id)
         if ev.status == EventStatus.SKIPPED:
             continue
-        logical_key = (ev.run_id, ev.engine_name, ev.layer.value, ev.suite_name, ev.test_case)
-        grouped[logical_key].append(ev)
+        grouped[_logical_execution_key(ev)].append(ev)
 
     total_logical = len(grouped)
     total_attempts = 0

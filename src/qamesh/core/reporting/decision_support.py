@@ -17,7 +17,7 @@ from qamesh.core.events.schema_v1 import (
 from qamesh.core.reporting.domain_intelligence import DomainIntelligenceReport
 from qamesh.core.reporting.intelligence import QualityIntelligenceReport
 
-RequirementStatus = Literal["verified", "failing", "skipped", "uncovered"]
+RequirementStatus = Literal["verified", "warning", "failing", "skipped", "uncovered"]
 ReleaseDecisionCode = Literal["GO", "GO_WITH_CONDITIONS", "NO_GO", "INCONCLUSIVE"]
 HealthStatus = Literal["healthy", "watch", "at_risk", "insufficient_data"]
 PolicyGateStatus = Literal["pass", "warn", "fail", "inconclusive"]
@@ -47,6 +47,7 @@ class RequirementsTraceability(StrictSchemaModel):
     linked_count: int = Field(default=0, ge=0)
     executed_count: int = Field(default=0, ge=0)
     verified_count: int = Field(ge=0)
+    warning_count: int = Field(default=0, ge=0)
     failing_count: int = Field(ge=0)
     skipped_only_count: int = Field(default=0, ge=0)
     uncovered_count: int = Field(ge=0)
@@ -81,6 +82,9 @@ class ReleaseGatePolicy(StrictSchemaModel):
     min_failure_evidence_pct: float = Field(default=100.0, ge=0.0, le=100.0)
     max_skipped_ratio: float = Field(default=0.30, ge=0.0, le=1.0)
     block_on_perf_regression: bool = True
+    require_accessibility: bool = False
+    require_performance: bool = False
+    require_reliability: bool = False
     min_reliability_index: float = Field(default=0.0, ge=0.0, le=100.0)
 
 
@@ -182,6 +186,7 @@ def build_requirements_traceability(
     linked = 0
     executed_reqs = 0
     verified = 0
+    warning_reqs = 0
     failing = 0
     skipped_only = 0
     uncovered = 0
@@ -194,13 +199,17 @@ def build_requirements_traceability(
             continue
         linked += 1
         passed = sum(1 for e in evs if e.status == EventStatus.PASSED)
+        warned = sum(1 for e in evs if e.status == EventStatus.WARN)
         failed = sum(1 for e in evs if e.status in (EventStatus.FAILED, EventStatus.ERROR))
         skipped = sum(1 for e in evs if e.status == EventStatus.SKIPPED)
-        if passed + failed > 0:
+        if passed + failed + warned > 0:
             executed_reqs += 1
         if failed > 0:
             status: RequirementStatus = "failing"
             failing += 1
+        elif warned > 0:
+            status = "warning"
+            warning_reqs += 1
         elif passed > 0:
             status = "verified"
             verified += 1
@@ -226,6 +235,7 @@ def build_requirements_traceability(
         linked_count=linked,
         executed_count=executed_reqs,
         verified_count=verified,
+        warning_count=warning_reqs,
         failing_count=failing,
         skipped_only_count=skipped_only,
         uncovered_count=uncovered,
@@ -391,8 +401,9 @@ def evaluate_release_gates(
         ),
     ]
 
-    if domain_intelligence is not None and domain_intelligence.accessibility is not None:
-        crit = domain_intelligence.accessibility.critical_count
+    a11y_data = domain_intelligence.accessibility if domain_intelligence is not None else None
+    if a11y_data is not None:
+        crit = a11y_data.critical_count
         gates.append(
             ReleaseGateResult(
                 gate_id="a11y_critical",
@@ -408,13 +419,25 @@ def evaluate_release_gates(
                 ),
             )
         )
+    elif pol.require_accessibility:
+        gates.append(
+            ReleaseGateResult(
+                gate_id="a11y_critical",
+                name="Critical Accessibility Violations",
+                status="inconclusive",
+                actual="not evaluated",
+                target=f"<= {pol.max_critical_a11y}",
+                blocking=True,
+                explanation=(
+                    "Accessibility evidence is required by policy but no accessibility "
+                    "audit events were recorded."
+                ),
+            )
+        )
 
-    if (
-        pol.block_on_perf_regression
-        and domain_intelligence is not None
-        and domain_intelligence.performance is not None
-    ):
-        reg = domain_intelligence.performance.regression_detected
+    perf_data = domain_intelligence.performance if domain_intelligence is not None else None
+    if pol.block_on_perf_regression and perf_data is not None:
+        reg = perf_data.regression_detected
         gates.append(
             ReleaseGateResult(
                 gate_id="perf_regression",
@@ -430,33 +453,70 @@ def evaluate_release_gates(
                 ),
             )
         )
-
-    if quality_intelligence is not None and pol.min_reliability_index > 0:
-        rel = quality_intelligence.overall_reliability_index
+    elif pol.require_performance and perf_data is None:
         gates.append(
             ReleaseGateResult(
-                gate_id="reliability_index",
-                name="Reliability Index",
-                status="pass" if rel >= pol.min_reliability_index else "warn",
-                actual=str(rel),
-                target=f">= {pol.min_reliability_index}",
-                blocking=False,
+                gate_id="perf_regression",
+                name="Performance Regression Check",
+                status="inconclusive",
+                actual="not evaluated",
+                target="no regression",
+                blocking=True,
                 explanation=(
-                    "Suite reliability meets policy threshold."
-                    if rel >= pol.min_reliability_index
-                    else "Suite reliability is below target index."
+                    "Performance evidence is required by policy but no performance "
+                    "events were recorded."
                 ),
             )
         )
 
+    if pol.min_reliability_index > 0 or pol.require_reliability:
+        if quality_intelligence is not None:
+            rel = quality_intelligence.overall_reliability_index
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="reliability_index",
+                    name="Reliability Index",
+                    status="pass" if rel >= pol.min_reliability_index else "warn",
+                    actual=str(rel),
+                    target=f">= {pol.min_reliability_index}",
+                    blocking=False,
+                    explanation=(
+                        "Suite reliability meets policy threshold."
+                        if rel >= pol.min_reliability_index
+                        else "Suite reliability is below target index."
+                    ),
+                )
+            )
+        else:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="reliability_index",
+                    name="Reliability Index",
+                    status="inconclusive",
+                    actual="not evaluated",
+                    target=f">= {pol.min_reliability_index}",
+                    blocking=pol.require_reliability,
+                    explanation=(
+                        "Reliability evidence was requested by policy but no reliability "
+                        "intelligence data is available."
+                    ),
+                )
+            )
+
     blocking_fails = sum(1 for g in gates if g.blocking and g.status == "fail")
+    blocking_inconclusive = sum(1 for g in gates if g.blocking and g.status == "inconclusive")
     warnings = sum(1 for g in gates if g.status == "warn")
-    if executed == 0:
-        decision: ReleaseDecisionCode = "INCONCLUSIVE"
-        summary = "INCONCLUSIVE — No executable tests ran (empty or all-skipped run)."
-    elif blocking_fails > 0:
-        decision = "NO_GO"
+    if blocking_fails > 0:
+        decision: ReleaseDecisionCode = "NO_GO"
         summary = f"NO_GO — {blocking_fails} blocking release gate(s) failed."
+    elif executed == 0:
+        decision = "INCONCLUSIVE"
+        summary = "INCONCLUSIVE — No executable tests ran (empty or all-skipped run)."
+    elif blocking_inconclusive > 0:
+        decision = "INCONCLUSIVE"
+        summary = (
+            f"INCONCLUSIVE — {blocking_inconclusive} mandatory release gate(s) lacked evidence."
+        )
     elif warnings > 0:
         decision = "GO_WITH_CONDITIONS"
         summary = f"GO_WITH_CONDITIONS — All blocking gates passed with {warnings} warning(s)."
