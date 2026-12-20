@@ -1,0 +1,585 @@
+"""Phase 4 Quality Coverage & Decision Support analytics."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import Literal, cast
+
+from pydantic import Field
+
+from qamesh.core.events.schema_v1 import (
+    EventSchemaV1,
+    EventStatus,
+    LayerType,
+    StrictSchemaModel,
+)
+from qamesh.core.reporting.domain_intelligence import DomainIntelligenceReport
+from qamesh.core.reporting.intelligence import QualityIntelligenceReport
+
+RequirementStatus = Literal["verified", "failing", "skipped", "uncovered"]
+ReleaseDecisionCode = Literal["GO", "GO_WITH_CONDITIONS", "NO_GO", "INCONCLUSIVE"]
+HealthStatus = Literal["healthy", "watch", "at_risk", "insufficient_data"]
+PolicyGateStatus = Literal["pass", "warn", "fail", "inconclusive"]
+
+_REQ_PREFIXES = ("req:", "requirement:", "jira:", "story:", "spec:")
+
+
+class RequirementTraceEntry(StrictSchemaModel):
+    """Traceability mapping from a requirement ID to linked test executions."""
+
+    requirement_id: str
+    status: RequirementStatus
+    test_cases: list[str] = Field(default_factory=list[str])
+    passed_count: int = Field(default=0, ge=0)
+    failed_count: int = Field(default=0, ge=0)
+    skipped_count: int = Field(default=0, ge=0)
+
+
+class RequirementsTraceability(StrictSchemaModel):
+    """Aggregated requirements-to-tests traceability matrix."""
+
+    total_requirements: int = Field(ge=0)
+    verified_count: int = Field(ge=0)
+    failing_count: int = Field(ge=0)
+    uncovered_count: int = Field(ge=0)
+    coverage_pct: float = Field(ge=0.0, le=100.0)
+    entries: list[RequirementTraceEntry] = Field(default_factory=list[RequirementTraceEntry])
+
+
+class CoverageGap(StrictSchemaModel):
+    """Single actionable coverage gap identified in a run."""
+
+    gap_type: Literal["uncovered_requirement", "missing_layer", "skipped_suite", "unlinked_tests"]
+    severity: Literal["high", "medium", "low"]
+    target: str
+    explanation: str
+
+
+class CoverageGapReport(StrictSchemaModel):
+    """Summary of detected coverage gaps across requirements, layers, and suites."""
+
+    total_gaps: int = Field(ge=0)
+    gaps: list[CoverageGap] = Field(default_factory=list[CoverageGap])
+
+
+class ReleaseGatePolicy(StrictSchemaModel):
+    """Configurable thresholds for release go/no-go quality gates."""
+
+    min_executed_pass_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    max_failures: int = Field(default=0, ge=0)
+    max_critical_a11y: int = Field(default=0, ge=0)
+    min_failure_evidence_pct: float = Field(default=100.0, ge=0.0, le=100.0)
+    max_skipped_ratio: float = Field(default=0.30, ge=0.0, le=1.0)
+    block_on_perf_regression: bool = True
+    min_reliability_index: float = Field(default=0.0, ge=0.0, le=100.0)
+
+
+class ReleaseGateResult(StrictSchemaModel):
+    """Outcome of a single configurable release gate rule."""
+
+    gate_id: str
+    name: str
+    status: PolicyGateStatus
+    actual: str
+    target: str
+    blocking: bool
+    explanation: str
+
+
+class ReleaseDecision(StrictSchemaModel):
+    """Go / Go-With-Conditions / No-Go release decision with explicit gate proof."""
+
+    decision: ReleaseDecisionCode
+    summary: str
+    blocking_failures: int = Field(ge=0)
+    warnings: int = Field(ge=0)
+    gates: list[ReleaseGateResult] = Field(default_factory=list[ReleaseGateResult])
+
+
+class ProjectHealthScore(StrictSchemaModel):
+    """Composite 0-100 project health score derived from historical run metrics."""
+
+    score: float = Field(ge=0.0, le=100.0)
+    status: HealthStatus
+    runs_analyzed: int = Field(ge=0)
+    pass_rate_component: float = Field(ge=0.0, le=100.0)
+    stability_component: float = Field(ge=0.0, le=100.0)
+    explanation: str
+
+
+class InvestigationCitation(StrictSchemaModel):
+    """Verifiable artifact or event citation backing an investigation claim."""
+
+    event_id: str
+    test_case: str
+    layer: LayerType
+    traceparent: str
+    error_fingerprint: str | None = None
+    evidence_ids: list[str] = Field(default_factory=list[str])
+    evidence_paths: list[str] = Field(default_factory=list[str])
+
+
+class InvestigationBrief(StrictSchemaModel):
+    """Structured, citation-backed investigation brief for AI assistants and engineers."""
+
+    summary: str
+    findings: list[str] = Field(default_factory=list[str])
+    citations: list[InvestigationCitation] = Field(default_factory=list[InvestigationCitation])
+    suggested_prompt: str
+
+
+class DecisionSupportReport(StrictSchemaModel):
+    """Aggregated Phase 4 Quality Coverage & Decision Support report."""
+
+    requirements_traceability: RequirementsTraceability
+    coverage_gaps: CoverageGapReport
+    release_decision: ReleaseDecision
+    project_health: ProjectHealthScore
+    investigation_brief: InvestigationBrief
+
+
+def _extract_requirement_ids(ev: EventSchemaV1) -> list[str]:
+    found: set[str] = set()
+    for tag in ev.tags:
+        lower = tag.lower()
+        for prefix in _REQ_PREFIXES:
+            if lower.startswith(prefix):
+                req_id = tag[len(prefix) :].strip()
+                if req_id:
+                    found.add(req_id)
+    for key in ("requirements", "requirement_ids"):
+        raw = ev.metadata.get(key)
+        if isinstance(raw, list):
+            for item in cast(list[object], raw):
+                if isinstance(item, str) and item.strip():
+                    found.add(item.strip())
+    return sorted(found)
+
+
+def build_requirements_traceability(
+    events: Sequence[EventSchemaV1],
+    *,
+    expected_requirements: Sequence[str] | None = None,
+) -> RequirementsTraceability:
+    """Map requirement IDs from tags/metadata to executed test cases."""
+    buckets: dict[str, list[EventSchemaV1]] = defaultdict(list)
+    for ev in events:
+        for req_id in _extract_requirement_ids(ev):
+            buckets[req_id].append(ev)
+
+    all_ids = sorted(set(buckets.keys()) | set(expected_requirements or ()))
+    entries: list[RequirementTraceEntry] = []
+    verified = 0
+    failing = 0
+    uncovered = 0
+
+    for req_id in all_ids:
+        evs = buckets.get(req_id, [])
+        if not evs:
+            uncovered += 1
+            entries.append(RequirementTraceEntry(requirement_id=req_id, status="uncovered"))
+            continue
+        passed = sum(1 for e in evs if e.status == EventStatus.PASSED)
+        failed = sum(1 for e in evs if e.status in (EventStatus.FAILED, EventStatus.ERROR))
+        skipped = sum(1 for e in evs if e.status == EventStatus.SKIPPED)
+        if failed > 0:
+            status: RequirementStatus = "failing"
+            failing += 1
+        elif passed > 0:
+            status = "verified"
+            verified += 1
+        else:
+            status = "skipped"
+        entries.append(
+            RequirementTraceEntry(
+                requirement_id=req_id,
+                status=status,
+                test_cases=sorted({f"{e.suite_name}::{e.test_case}" for e in evs}),
+                passed_count=passed,
+                failed_count=failed,
+                skipped_count=skipped,
+            )
+        )
+
+    total = len(all_ids)
+    covered = total - uncovered
+    pct = round((covered / total) * 100.0, 1) if total > 0 else 0.0
+    return RequirementsTraceability(
+        total_requirements=total,
+        verified_count=verified,
+        failing_count=failing,
+        uncovered_count=uncovered,
+        coverage_pct=pct,
+        entries=entries,
+    )
+
+
+def analyze_coverage_gaps(
+    events: Sequence[EventSchemaV1],
+    traceability: RequirementsTraceability,
+    *,
+    expected_layers: Sequence[LayerType] | None = None,
+) -> CoverageGapReport:
+    """Identify uncovered requirements, missing layers, skipped suites, and unlinked tests."""
+    gaps: list[CoverageGap] = []
+
+    for entry in traceability.entries:
+        if entry.status == "uncovered":
+            gaps.append(
+                CoverageGap(
+                    gap_type="uncovered_requirement",
+                    severity="high",
+                    target=entry.requirement_id,
+                    explanation=f"Requirement '{entry.requirement_id}' has no linked tests.",
+                )
+            )
+
+    present_layers = {ev.layer for ev in events}
+    for layer in expected_layers or ():
+        if layer not in present_layers:
+            gaps.append(
+                CoverageGap(
+                    gap_type="missing_layer",
+                    severity="high",
+                    target=layer.value,
+                    explanation=f"Expected testing layer '{layer.value}' did not execute.",
+                )
+            )
+
+    suites: dict[str, list[EventSchemaV1]] = defaultdict(list)
+    for ev in events:
+        suites[f"{ev.engine_name}::{ev.suite_name}"].append(ev)
+    for suite_key in sorted(suites):
+        evs = suites[suite_key]
+        if evs and all(ev.status == EventStatus.SKIPPED for ev in evs):
+            gaps.append(
+                CoverageGap(
+                    gap_type="skipped_suite",
+                    severity="medium",
+                    target=suite_key,
+                    explanation=f"All {len(evs)} test(s) in suite '{suite_key}' were skipped.",
+                )
+            )
+
+    if traceability.total_requirements > 0:
+        unlinked = [ev for ev in events if not _extract_requirement_ids(ev)]
+        if unlinked:
+            gaps.append(
+                CoverageGap(
+                    gap_type="unlinked_tests",
+                    severity="low",
+                    target=f"{len(unlinked)} test(s)",
+                    explanation=(
+                        f"{len(unlinked)} test(s) are not linked to any requirement ID tag."
+                    ),
+                )
+            )
+
+    return CoverageGapReport(total_gaps=len(gaps), gaps=gaps)
+
+
+def evaluate_release_gates(
+    events: Sequence[EventSchemaV1],
+    *,
+    policy: ReleaseGatePolicy | None = None,
+    quality_intelligence: QualityIntelligenceReport | None = None,
+    domain_intelligence: DomainIntelligenceReport | None = None,
+) -> ReleaseDecision:
+    """Evaluate configurable go/no-go release quality gates."""
+    pol = policy or ReleaseGatePolicy()
+    total = len(events)
+    skipped = sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
+    executed = max(0, total - skipped)
+    passed = sum(1 for ev in events if ev.status == EventStatus.PASSED)
+    failed_evs = [ev for ev in events if ev.status in (EventStatus.FAILED, EventStatus.ERROR)]
+    failed_cnt = len(failed_evs)
+    exec_rate = (passed / executed) if executed > 0 else 0.0
+    skip_ratio = (skipped / total) if total > 0 else 0.0
+    ev_with_art = sum(1 for ev in failed_evs if ev.evidence)
+    ev_pct = (ev_with_art / failed_cnt) * 100.0 if failed_cnt > 0 else 100.0
+
+    gates: list[ReleaseGateResult] = [
+        ReleaseGateResult(
+            gate_id="max_failures",
+            name="Failure Ceiling",
+            status=(
+                "inconclusive"
+                if executed == 0
+                else ("pass" if failed_cnt <= pol.max_failures else "fail")
+            ),
+            actual="N/A" if executed == 0 else str(failed_cnt),
+            target=f"<= {pol.max_failures}",
+            blocking=True,
+            explanation=(
+                "No executable tests ran (all skipped or empty run)."
+                if executed == 0
+                else (
+                    "Failure count is within release policy."
+                    if failed_cnt <= pol.max_failures
+                    else f"{failed_cnt} failing/errored test(s) exceed policy limit."
+                )
+            ),
+        ),
+        ReleaseGateResult(
+            gate_id="executed_pass_rate",
+            name="Executed Pass Rate",
+            status=(
+                "inconclusive"
+                if executed == 0
+                else ("pass" if exec_rate >= pol.min_executed_pass_rate else "fail")
+            ),
+            actual="N/A" if executed == 0 else f"{round(exec_rate * 100.0, 1)}%",
+            target=f">= {round(pol.min_executed_pass_rate * 100.0, 1)}%",
+            blocking=True,
+            explanation=(
+                "No executable tests ran; pass rate cannot be evaluated."
+                if executed == 0
+                else (
+                    "Executed pass rate meets policy threshold."
+                    if exec_rate >= pol.min_executed_pass_rate
+                    else "Executed pass rate (excluding skipped) is below policy threshold."
+                )
+            ),
+        ),
+        ReleaseGateResult(
+            gate_id="failure_evidence",
+            name="Failure Evidence Coverage",
+            status="pass" if ev_pct >= pol.min_failure_evidence_pct else "warn",
+            actual=f"{round(ev_pct, 1)}%",
+            target=f">= {pol.min_failure_evidence_pct}%",
+            blocking=False,
+            explanation=(
+                "Diagnostic evidence meets policy threshold."
+                if ev_pct >= pol.min_failure_evidence_pct
+                else "Some failing tests lack diagnostic artifacts for triage."
+            ),
+        ),
+        ReleaseGateResult(
+            gate_id="skipped_ratio",
+            name="Skipped Ratio",
+            status="pass" if skip_ratio <= pol.max_skipped_ratio else "warn",
+            actual=f"{round(skip_ratio * 100.0, 1)}%",
+            target=f"<= {round(pol.max_skipped_ratio * 100.0, 1)}%",
+            blocking=False,
+            explanation=(
+                "Skipped ratio is acceptable."
+                if skip_ratio <= pol.max_skipped_ratio
+                else "High skipped ratio reduces release confidence."
+            ),
+        ),
+    ]
+
+    if domain_intelligence is not None and domain_intelligence.accessibility is not None:
+        crit = domain_intelligence.accessibility.critical_count
+        gates.append(
+            ReleaseGateResult(
+                gate_id="a11y_critical",
+                name="Critical Accessibility Violations",
+                status="pass" if crit <= pol.max_critical_a11y else "fail",
+                actual=str(crit),
+                target=f"<= {pol.max_critical_a11y}",
+                blocking=True,
+                explanation=(
+                    "Critical WCAG violations within policy."
+                    if crit <= pol.max_critical_a11y
+                    else f"{crit} critical accessibility violation(s) block release."
+                ),
+            )
+        )
+
+    if (
+        pol.block_on_perf_regression
+        and domain_intelligence is not None
+        and domain_intelligence.performance is not None
+    ):
+        reg = domain_intelligence.performance.regression_detected
+        gates.append(
+            ReleaseGateResult(
+                gate_id="perf_regression",
+                name="Performance Regression Check",
+                status="fail" if reg else "pass",
+                actual="regression" if reg else "clean",
+                target="no regression",
+                blocking=True,
+                explanation=(
+                    "Performance regression or SLA breach detected."
+                    if reg
+                    else "No performance regression detected."
+                ),
+            )
+        )
+
+    if quality_intelligence is not None and pol.min_reliability_index > 0:
+        rel = quality_intelligence.overall_reliability_index
+        gates.append(
+            ReleaseGateResult(
+                gate_id="reliability_index",
+                name="Reliability Index",
+                status="pass" if rel >= pol.min_reliability_index else "warn",
+                actual=str(rel),
+                target=f">= {pol.min_reliability_index}",
+                blocking=False,
+                explanation=(
+                    "Suite reliability meets policy threshold."
+                    if rel >= pol.min_reliability_index
+                    else "Suite reliability is below target index."
+                ),
+            )
+        )
+
+    blocking_fails = sum(1 for g in gates if g.blocking and g.status == "fail")
+    warnings = sum(1 for g in gates if g.status == "warn")
+    if executed == 0:
+        decision: ReleaseDecisionCode = "INCONCLUSIVE"
+        summary = "INCONCLUSIVE — No executable tests ran (empty or all-skipped run)."
+    elif blocking_fails > 0:
+        decision = "NO_GO"
+        summary = f"NO_GO — {blocking_fails} blocking release gate(s) failed."
+    elif warnings > 0:
+        decision = "GO_WITH_CONDITIONS"
+        summary = f"GO_WITH_CONDITIONS — All blocking gates passed with {warnings} warning(s)."
+    else:
+        decision = "GO"
+        summary = "GO — All release quality gates passed."
+
+    return ReleaseDecision(
+        decision=decision,
+        summary=summary,
+        blocking_failures=blocking_fails,
+        warnings=warnings,
+        gates=gates,
+    )
+
+
+def compute_project_health(
+    *,
+    runs_analyzed: int,
+    executed_pass_rate: float,
+    reliability_index: float,
+) -> ProjectHealthScore:
+    """Compute a 0-100 composite project health score with explicit confidence."""
+    if runs_analyzed < 2:
+        return ProjectHealthScore(
+            score=round(executed_pass_rate * 100.0, 1),
+            status="insufficient_data",
+            runs_analyzed=runs_analyzed,
+            pass_rate_component=round(executed_pass_rate * 100.0, 1),
+            stability_component=round(reliability_index, 1),
+            explanation="Need at least 2 runs to establish a reliable project health score.",
+        )
+
+    pass_comp = round(max(0.0, min(100.0, executed_pass_rate * 100.0)), 1)
+    stab_comp = round(max(0.0, min(100.0, reliability_index)), 1)
+    composite = round((pass_comp * 0.6) + (stab_comp * 0.4), 1)
+    status: HealthStatus = (
+        "healthy" if composite >= 85.0 else ("watch" if composite >= 65.0 else "at_risk")
+    )
+    return ProjectHealthScore(
+        score=composite,
+        status=status,
+        runs_analyzed=runs_analyzed,
+        pass_rate_component=pass_comp,
+        stability_component=stab_comp,
+        explanation=(
+            f"Composite health {composite}/100 ({status}) from {runs_analyzed} run(s) "
+            f"(60% executed pass rate, 40% reliability index)."
+        ),
+    )
+
+
+def build_investigation_brief(
+    events: Sequence[EventSchemaV1],
+    *,
+    quality_intelligence: QualityIntelligenceReport | None = None,
+) -> InvestigationBrief:
+    """Build a deterministic, evidence-cited investigation brief ready for AI triage."""
+    failed_evs = [ev for ev in events if ev.status in (EventStatus.FAILED, EventStatus.ERROR)]
+    if not failed_evs:
+        return InvestigationBrief(
+            summary="No failing or errored events require investigation.",
+            findings=[],
+            citations=[],
+            suggested_prompt="All executed tests passed. No failure investigation required.",
+        )
+
+    citations: list[InvestigationCitation] = []
+    findings: list[str] = []
+    for ev in failed_evs[:10]:
+        tp = str(ev.metadata.get("traceparent") or f"00-{ev.trace_id}-{ev.span_id}-01")
+        citations.append(
+            InvestigationCitation(
+                event_id=ev.event_id,
+                test_case=f"{ev.suite_name}::{ev.test_case}",
+                layer=ev.layer,
+                traceparent=tp,
+                error_fingerprint=ev.error_fingerprint,
+                evidence_ids=[ref.evidence_id for ref in ev.evidence],
+                evidence_paths=[ref.path for ref in ev.evidence],
+            )
+        )
+        msg = f"{ev.error.error_type}: {ev.error.message}" if ev.error else "Failure without error"
+        findings.append(
+            f"[{ev.layer.value}/{ev.engine_name}] {ev.suite_name}::{ev.test_case} — "
+            f"{msg} (event_id={ev.event_id}, evidence={len(ev.evidence)})"
+        )
+
+    origin_hint = ""
+    if quality_intelligence is not None and quality_intelligence.root_causes:
+        top = quality_intelligence.root_causes[0]
+        origin_hint = f" Probable origin: {top.probable_origin_layer.value} ({top.root_cause_key})."
+
+    summary = f"{len(failed_evs)} failing/errored event(s) cited for investigation.{origin_hint}"
+    prompt = (
+        "Investigate the failures below using only the cited event IDs, traceparents, and "
+        "evidence paths. Cite every claim with its event_id or evidence_id."
+    )
+    return InvestigationBrief(
+        summary=summary,
+        findings=findings,
+        citations=citations,
+        suggested_prompt=prompt,
+    )
+
+
+def build_decision_support(
+    events: Sequence[EventSchemaV1],
+    *,
+    historical_run_count: int = 1,
+    executed_pass_rate: float = 0.0,
+    expected_requirements: Sequence[str] | None = None,
+    expected_layers: Sequence[LayerType] | None = None,
+    release_policy: ReleaseGatePolicy | None = None,
+    quality_intelligence: QualityIntelligenceReport | None = None,
+    domain_intelligence: DomainIntelligenceReport | None = None,
+) -> DecisionSupportReport:
+    """Build the complete Phase 4 Quality Coverage & Decision Support report."""
+    traceability = build_requirements_traceability(
+        events,
+        expected_requirements=expected_requirements,
+    )
+    gaps = analyze_coverage_gaps(events, traceability, expected_layers=expected_layers)
+    decision = evaluate_release_gates(
+        events,
+        policy=release_policy,
+        quality_intelligence=quality_intelligence,
+        domain_intelligence=domain_intelligence,
+    )
+    rel_idx = (
+        quality_intelligence.overall_reliability_index
+        if quality_intelligence is not None
+        else round(executed_pass_rate * 100.0, 1)
+    )
+    health = compute_project_health(
+        runs_analyzed=historical_run_count,
+        executed_pass_rate=executed_pass_rate,
+        reliability_index=rel_idx,
+    )
+    brief = build_investigation_brief(events, quality_intelligence=quality_intelligence)
+    return DecisionSupportReport(
+        requirements_traceability=traceability,
+        coverage_gaps=gaps,
+        release_decision=decision,
+        project_health=health,
+        investigation_brief=brief,
+    )

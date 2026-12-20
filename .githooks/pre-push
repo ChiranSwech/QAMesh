@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -e
+
+REMOTE_NAME="${1:-origin}"
+CHANGED_FILES="$(git diff --name-only "$REMOTE_NAME/main"...HEAD 2>/dev/null || git diff --name-only HEAD~1...HEAD 2>/dev/null || true)"
+
+HAS_CODE=0
+for f in $CHANGED_FILES; do
+  case "$f" in
+    src/*|tests/*|pyproject.toml|uv.lock) HAS_CODE=1 ;;
+  esac
+done
+
+if [ "$HAS_CODE" -eq 1 ]; then
+  echo "[pre-push] Code changes detected. Running pytest..."
+  uv run pytest -q -m "not real_tools"
+else
+  echo "[pre-push] No src/tests changes detected. Skipping pytest."
+fi

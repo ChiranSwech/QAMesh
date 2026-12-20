@@ -1,0 +1,85 @@
+#!/usr/bin/env sh
+set -e
+
+echo "[pre-commit] Checking staged changes..."
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+HAS_PY=0
+HAS_DASHBOARD=0
+HAS_DOCS=0
+
+for f in $STAGED_FILES; do
+  case "$f" in
+    *.py) HAS_PY=1 ;;
+    dashboard/*) HAS_DASHBOARD=1 ;;
+    docs/*|mkdocs.yml) HAS_DOCS=1 ;;
+  esac
+done
+
+if [ "$HAS_PY" -eq 1 ]; then
+  echo "[pre-commit] Running ruff check..."
+  uv run ruff check .
+
+  echo "[pre-commit] Running ruff format --check..."
+  if ! uv run ruff format --check .; then
+    echo ""
+    echo "[pre-commit] Code is not formatted. Run: uv run ruff format ."
+    exit 1
+  fi
+
+  echo "[pre-commit] Running pyright..."
+  if ! uv run pyright 2>/dev/null; then
+    uv run python -m pyright
+  fi
+fi
+
+if [ "$HAS_DASHBOARD" -eq 1 ]; then
+  if command -v pnpm >/dev/null 2>&1; then
+    echo "[pre-commit] Running dashboard typecheck & test..."
+    pnpm --dir dashboard run typecheck
+    pnpm --dir dashboard run test
+  else
+    echo "[pre-commit] Skipping dashboard checks (pnpm not found)."
+  fi
+fi
+
+if [ "$HAS_DOCS" -eq 1 ]; then
+  if command -v mkdocs >/dev/null 2>&1; then
+    echo "[pre-commit] Running mkdocs build --strict..."
+    mkdocs build --strict
+  else
+    echo "[pre-commit] Verifying mkdocs.yml nav & markdown links..."
+    uv run python -c "
+import pathlib, re, sys, yaml
+cfg = yaml.safe_load(open('mkdocs.yml', encoding='utf-8').read().replace('!!python/name:pymdownx.superfences.fence_code_format', 'mermaid_fmt'))
+missing = []
+def walk(n):
+    items = n.values() if isinstance(n, dict) else n
+    for v in items:
+        if isinstance(v, (dict, list)): walk(v)
+        elif not (pathlib.Path('docs') / v).is_file(): missing.append(v)
+walk(cfg['nav'])
+if missing:
+    print('Missing doc files referenced in mkdocs.yml:', missing)
+    sys.exit(1)
+skip = {'PROPOSAL.md', 'IMPLEMENTATION_AUDIT.md', 'IMPLEMENTATION_STATUS.md', 'TECHNICAL_DEBT.md'}
+pat = re.compile(r'\]\(([^)#]+\.md)\)')
+broken = []
+for p in pathlib.Path('docs/en').rglob('*.md'):
+    for m in pat.findall(p.read_text(encoding='utf-8')):
+        if m.startswith(('http://', 'https://')): continue
+        if not (p.parent / m).resolve().is_file():
+            broken.append((str(p), m))
+if broken:
+    print('Broken relative markdown links:', broken)
+    sys.exit(1)
+print('Docs nav and links OK')
+"
+  fi
+fi
+
+echo "[pre-commit] All checks passed."
