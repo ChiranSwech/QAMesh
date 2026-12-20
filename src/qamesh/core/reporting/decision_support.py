@@ -404,21 +404,48 @@ def evaluate_release_gates(
     a11y_data = domain_intelligence.accessibility if domain_intelligence is not None else None
     if a11y_data is not None:
         crit = a11y_data.critical_count
-        gates.append(
-            ReleaseGateResult(
-                gate_id="a11y_critical",
-                name="Critical Accessibility Violations",
-                status="pass" if crit <= pol.max_critical_a11y else "fail",
-                actual=str(crit),
-                target=f"<= {pol.max_critical_a11y}",
-                blocking=True,
-                explanation=(
-                    "Critical WCAG violations within policy."
-                    if crit <= pol.max_critical_a11y
-                    else f"{crit} critical accessibility violation(s) block release."
-                ),
+        if crit > pol.max_critical_a11y:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="a11y_critical",
+                    name="Critical Accessibility Violations",
+                    status="fail",
+                    actual=str(crit),
+                    target=f"<= {pol.max_critical_a11y}",
+                    blocking=True,
+                    explanation=f"{crit} critical accessibility violation(s) block release.",
+                )
             )
-        )
+        elif a11y_data.critical_metric_missing:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="a11y_critical",
+                    name="Critical Accessibility Violations",
+                    status="inconclusive",
+                    actual=(
+                        f"incomplete ({a11y_data.critical_audits_reporting}/"
+                        f"{a11y_data.total_audits} reporting critical count)"
+                    ),
+                    target=f"<= {pol.max_critical_a11y}",
+                    blocking=pol.require_accessibility,
+                    explanation=(
+                        "Accessibility audit events lacked critical-violation measurements; "
+                        "missing counts are not treated as zero."
+                    ),
+                )
+            )
+        else:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="a11y_critical",
+                    name="Critical Accessibility Violations",
+                    status="pass",
+                    actual=str(crit),
+                    target=f"<= {pol.max_critical_a11y}",
+                    blocking=True,
+                    explanation="Critical WCAG violations within policy (explicitly measured).",
+                )
+            )
     elif pol.require_accessibility:
         gates.append(
             ReleaseGateResult(
@@ -436,31 +463,63 @@ def evaluate_release_gates(
         )
 
     perf_data = domain_intelligence.performance if domain_intelligence is not None else None
-    if pol.block_on_perf_regression and perf_data is not None:
-        reg = perf_data.regression_detected
-        gates.append(
-            ReleaseGateResult(
-                gate_id="perf_regression",
-                name="Performance Regression Check",
-                status="fail" if reg else "pass",
-                actual="regression" if reg else "clean",
-                target="no regression",
-                blocking=True,
-                explanation=(
-                    "Performance regression or SLA breach detected."
-                    if reg
-                    else "No performance regression detected."
-                ),
+    if perf_data is not None:
+        if pol.block_on_perf_regression and perf_data.regression_detected:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="perf_regression",
+                    name="Performance Regression Check",
+                    status="fail",
+                    actual="regression",
+                    target="no regression",
+                    blocking=True,
+                    explanation="Performance regression or SLA breach detected.",
+                )
             )
-        )
-    elif pol.require_performance and perf_data is None:
+        elif pol.require_performance and (
+            perf_data.p95_profiles_reporting == 0 or perf_data.partial_metrics
+        ):
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="perf_regression",
+                    name="Performance Evidence & Regression",
+                    status="inconclusive",
+                    actual=(
+                        f"incomplete ({perf_data.p95_profiles_reporting}/"
+                        f"{perf_data.profiles_count} reporting p95)"
+                    ),
+                    target="all required profiles report metrics",
+                    blocking=True,
+                    explanation=(
+                        "Performance evidence is required by policy, but required latency "
+                        "metrics are missing or incomplete."
+                    ),
+                )
+            )
+        elif pol.require_performance or pol.block_on_perf_regression:
+            gates.append(
+                ReleaseGateResult(
+                    gate_id="perf_regression",
+                    name="Performance Evidence & Regression",
+                    status="pass",
+                    actual="clean",
+                    target="no regression",
+                    blocking=True,
+                    explanation=(
+                        "Required performance evidence is complete and no regression detected."
+                        if pol.block_on_perf_regression
+                        else "Required performance evidence is present and complete."
+                    ),
+                )
+            )
+    elif pol.require_performance:
         gates.append(
             ReleaseGateResult(
                 gate_id="perf_regression",
-                name="Performance Regression Check",
+                name="Performance Evidence & Regression",
                 status="inconclusive",
                 actual="not evaluated",
-                target="no regression",
+                target="required performance evidence",
                 blocking=True,
                 explanation=(
                     "Performance evidence is required by policy but no performance "

@@ -72,6 +72,8 @@ class PerformanceDomainAnalytics(StrictSchemaModel):
     )
     percentile_aggregation_note: str = ""
     rps_aggregation_basis: Literal["single_profile", "unmerged_multiple_profiles", "none"] = "none"
+    avg_latency_basis: Literal["single_profile", "mean_of_profile_avgs", "none"] = "none"
+    error_rate_basis: Literal["single_profile", "max_of_profile_error_rates", "none"] = "none"
     p95_delta_ms: float | None = None
     p95_delta_pct: float | None = None
     rps_delta: float | None = None
@@ -86,6 +88,8 @@ class AccessibilityDomainAnalytics(StrictSchemaModel):
     critical_count: int = Field(ge=0)
     serious_count: int = Field(ge=0)
     geometry_issues: int = Field(ge=0)
+    critical_audits_reporting: int = Field(default=0, ge=0)
+    critical_metric_missing: bool = False
     violation_delta: int | None = None
     trend_direction: TrendDirection = "no_baseline"
 
@@ -279,6 +283,16 @@ def analyze_performance_domain(
         rps_basis = "unmerged_multiple_profiles"
 
     err_rate = round(max(errs), 4) if errs else 0.0
+    avg_basis: Literal["single_profile", "mean_of_profile_avgs", "none"] = (
+        "none"
+        if not avgs
+        else ("single_profile" if total_profiles == 1 else "mean_of_profile_avgs")
+    )
+    err_basis: Literal["single_profile", "max_of_profile_error_rates", "none"] = (
+        "none"
+        if not errs
+        else ("single_profile" if total_profiles == 1 else "max_of_profile_error_rates")
+    )
     sla_passed = sum(1 for ev in perf_evs if ev.status == EventStatus.PASSED)
     sla_failed = sum(1 for ev in perf_evs if ev.status in (EventStatus.FAILED, EventStatus.ERROR))
 
@@ -323,6 +337,8 @@ def analyze_performance_domain(
         percentile_aggregation_basis=pct_basis,
         percentile_aggregation_note=pct_note,
         rps_aggregation_basis=rps_basis,
+        avg_latency_basis=avg_basis,
+        error_rate_basis=err_basis,
         p95_delta_ms=p95_delta_ms,
         p95_delta_pct=p95_delta_pct,
         rps_delta=rps_delta,
@@ -338,25 +354,30 @@ def analyze_accessibility_domain(
     if not a11y_evs:
         return None
 
-    def _sum_counts(evs: Sequence[EventSchemaV1]) -> tuple[int, int, int, int]:
+    def _sum_counts(evs: Sequence[EventSchemaV1]) -> tuple[int, int, int, int, int]:
         viols = 0
         crit = 0
         serious = 0
         geom = 0
+        crit_reporting = 0
         for ev in evs:
             viols += int(_metric(ev, "violations", "violation_count") or 0)
-            crit += int(_metric(ev, "critical", "critical_violations") or 0)
+            raw_crit = _metric(ev, "critical", "critical_violations")
+            if raw_crit is not None:
+                crit_reporting += 1
+                crit += int(raw_crit)
             serious += int(_metric(ev, "serious", "serious_violations") or 0)
             geom += int(_metric(ev, "geometry_issues", "layout_issues") or 0)
-        return viols, crit, serious, geom
+        return viols, crit, serious, geom, crit_reporting
 
-    viols, crit, serious, geom = _sum_counts(a11y_evs)
+    viols, crit, serious, geom, crit_reporting = _sum_counts(a11y_evs)
+    crit_missing = crit_reporting < len(a11y_evs)
     delta: int | None = None
     trend: TrendDirection = "no_baseline"
     if baseline_events:
         b_a11y = [ev for ev in baseline_events if ev.layer == LayerType.ACCESSIBILITY]
         if b_a11y:
-            b_viols, _, _, _ = _sum_counts(b_a11y)
+            b_viols, _, _, _, _ = _sum_counts(b_a11y)
             delta = viols - b_viols
             trend = "improved" if delta < 0 else ("regressed" if delta > 0 else "unchanged")
 
@@ -366,6 +387,8 @@ def analyze_accessibility_domain(
         critical_count=crit,
         serious_count=serious,
         geometry_issues=geom,
+        critical_audits_reporting=crit_reporting,
+        critical_metric_missing=crit_missing,
         violation_delta=delta,
         trend_direction=trend,
     )
