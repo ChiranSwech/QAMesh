@@ -34,17 +34,38 @@ class ApiDomainAnalytics(StrictSchemaModel):
     )
 
 
+class PerformanceProfileSummary(StrictSchemaModel):
+    """Exact profile-level latency and throughput metrics (never falsely merged)."""
+
+    profile_name: str
+    avg_ms: float | None = None
+    p90_ms: float | None = None
+    p95_ms: float | None = None
+    rps: float | None = None
+    error_rate: float | None = None
+    status: EventStatus
+
+
 class PerformanceDomainAnalytics(StrictSchemaModel):
     """Performance telemetry and optional baseline SLA/latency comparison."""
 
     profiles_count: int = Field(ge=0)
+    profiles: list[PerformanceProfileSummary] = Field(
+        default_factory=list[PerformanceProfileSummary]
+    )
     avg_ms: float = Field(ge=0.0)
     p90_ms: float = Field(ge=0.0)
     p95_ms: float = Field(ge=0.0)
+    mean_of_profile_p95_ms: float | None = None
     rps: float = Field(ge=0.0)
     error_rate: float = Field(ge=0.0, le=1.0)
     sla_passed: int = Field(ge=0)
     sla_failed: int = Field(ge=0)
+    percentile_aggregation_basis: Literal["single_profile", "max_of_profile_summaries", "none"] = (
+        "none"
+    )
+    percentile_aggregation_note: str = ""
+    rps_aggregation_basis: Literal["single_profile", "unmerged_multiple_profiles", "none"] = "none"
     p95_delta_ms: float | None = None
     p95_delta_pct: float | None = None
     rps_delta: float | None = None
@@ -173,24 +194,73 @@ def analyze_performance_domain(
     if not perf_evs:
         return None
 
-    avgs = [
-        v for ev in perf_evs if (v := _metric(ev, "http_req_duration_avg", "avg_ms")) is not None
-    ]
-    p90s = [
-        v for ev in perf_evs if (v := _metric(ev, "http_req_duration_p90", "p90_ms")) is not None
-    ]
-    p95s = [
-        v for ev in perf_evs if (v := _metric(ev, "http_req_duration_p95", "p95_ms")) is not None
-    ]
-    rpss = [v for ev in perf_evs if (v := _metric(ev, "http_reqs_rate", "rps")) is not None]
-    errs = [
-        v for ev in perf_evs if (v := _metric(ev, "http_req_failed_rate", "error_rate")) is not None
-    ]
+    profiles: list[PerformanceProfileSummary] = []
+    avgs: list[float] = []
+    p90s: list[float] = []
+    p95s: list[float] = []
+    rpss: list[float] = []
+    errs: list[float] = []
+
+    for ev in perf_evs:
+        p_avg = _metric(ev, "http_req_duration_avg", "avg_ms")
+        p_p90 = _metric(ev, "http_req_duration_p90", "p90_ms")
+        p_p95 = _metric(ev, "http_req_duration_p95", "p95_ms")
+        p_rps = _metric(ev, "http_reqs_rate", "rps")
+        p_err = _metric(ev, "http_req_failed_rate", "error_rate")
+        profiles.append(
+            PerformanceProfileSummary(
+                profile_name=f"{ev.suite_name}::{ev.test_case}",
+                avg_ms=p_avg,
+                p90_ms=p_p90,
+                p95_ms=p_p95,
+                rps=p_rps,
+                error_rate=p_err,
+                status=ev.status,
+            )
+        )
+        if p_avg is not None:
+            avgs.append(p_avg)
+        if p_p90 is not None:
+            p90s.append(p_p90)
+        if p_p95 is not None:
+            p95s.append(p_p95)
+        if p_rps is not None:
+            rpss.append(p_rps)
+        if p_err is not None:
+            errs.append(p_err)
 
     avg_ms = round(sum(avgs) / len(avgs), 3) if avgs else 0.0
-    p90_ms = round(sum(p90s) / len(p90s), 3) if p90s else 0.0
-    p95_ms = round(sum(p95s) / len(p95s), 3) if p95s else 0.0
-    rps = round(sum(rpss), 3) if rpss else 0.0
+    if not p95s:
+        p95_ms = 0.0
+        mean_p95: float | None = None
+        pct_basis: Literal["single_profile", "max_of_profile_summaries", "none"] = "none"
+        pct_note = "No percentile summary metrics reported."
+    elif len(p95s) == 1:
+        p95_ms = round(p95s[0], 3)
+        mean_p95 = p95_ms
+        pct_basis = "single_profile"
+        pct_note = "Exact p95 from single performance profile."
+    else:
+        p95_ms = round(max(p95s), 3)
+        mean_p95 = round(sum(p95s) / len(p95s), 3)
+        pct_basis = "max_of_profile_summaries"
+        pct_note = (
+            "Multiple profiles lack raw latency distributions; reporting conservative max "
+            "of profile p95 summaries rather than a falsely averaged combined p95."
+        )
+
+    p90_ms = round(max(p90s), 3) if p90s else 0.0
+    if not rpss:
+        rps = 0.0
+        rps_basis: Literal["single_profile", "unmerged_multiple_profiles", "none"] = "none"
+    elif len(rpss) == 1:
+        rps = round(rpss[0], 3)
+        rps_basis = "single_profile"
+    else:
+        # Do not sum RPS blindly across potentially incompatible workloads/windows.
+        rps = round(max(rpss), 3)
+        rps_basis = "unmerged_multiple_profiles"
+
     err_rate = round(max(errs), 4) if errs else 0.0
     sla_passed = sum(1 for ev in perf_evs if ev.status == EventStatus.PASSED)
     sla_failed = sum(1 for ev in perf_evs if ev.status in (EventStatus.FAILED, EventStatus.ERROR))
@@ -206,25 +276,30 @@ def analyze_performance_domain(
             v for ev in b_perf if (v := _metric(ev, "http_req_duration_p95", "p95_ms")) is not None
         ]
         b_rpss = [v for ev in b_perf if (v := _metric(ev, "http_reqs_rate", "rps")) is not None]
-        if b_p95s and p95s:
-            b_p95 = sum(b_p95s) / len(b_p95s)
+        if len(b_p95s) == 1 and len(p95s) == 1:
+            b_p95 = b_p95s[0]
             p95_delta_ms = round(p95_ms - b_p95, 3)
             if b_p95 > 0:
                 p95_delta_pct = round((p95_delta_ms / b_p95) * 100.0, 1)
             if p95_delta_ms > 20.0 and (p95_delta_pct is None or p95_delta_pct >= 10.0):
                 regressed = True
-        if b_rpss and rpss:
-            rps_delta = round(rps - sum(b_rpss), 3)
+        if len(b_rpss) == 1 and len(rpss) == 1:
+            rps_delta = round(rps - b_rpss[0], 3)
 
     return PerformanceDomainAnalytics(
         profiles_count=len(perf_evs),
+        profiles=profiles,
         avg_ms=avg_ms,
         p90_ms=p90_ms,
         p95_ms=p95_ms,
+        mean_of_profile_p95_ms=mean_p95,
         rps=rps,
         error_rate=err_rate,
         sla_passed=sla_passed,
         sla_failed=sla_failed,
+        percentile_aggregation_basis=pct_basis,
+        percentile_aggregation_note=pct_note,
+        rps_aggregation_basis=rps_basis,
         p95_delta_ms=p95_delta_ms,
         p95_delta_pct=p95_delta_pct,
         rps_delta=rps_delta,

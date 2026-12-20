@@ -70,10 +70,13 @@ def test_phase4_traceability_gaps_release_gates_health_and_citations() -> None:
     # Requirements traceability
     rt = ds.requirements_traceability
     assert rt.total_requirements == 3
+    assert rt.linked_count == 2
     assert rt.verified_count == 1
     assert rt.failing_count == 1
     assert rt.uncovered_count == 1
-    assert rt.coverage_pct == 66.7
+    assert rt.linked_coverage_pct == 66.7
+    assert rt.verified_coverage_pct == 33.3
+    assert rt.coverage_pct == 33.3
 
     # Coverage gaps
     gap_types = {g.gap_type for g in ds.coverage_gaps.gaps}

@@ -37,12 +37,21 @@ class RequirementTraceEntry(StrictSchemaModel):
 
 
 class RequirementsTraceability(StrictSchemaModel):
-    """Aggregated requirements-to-tests traceability matrix."""
+    """Aggregated requirements-to-tests traceability matrix.
+
+    Separates linked coverage (any associated test, including skipped) from verified
+    coverage (executed with >= 1 passing test and 0 failing/errored tests).
+    """
 
     total_requirements: int = Field(ge=0)
+    linked_count: int = Field(default=0, ge=0)
+    executed_count: int = Field(default=0, ge=0)
     verified_count: int = Field(ge=0)
     failing_count: int = Field(ge=0)
+    skipped_only_count: int = Field(default=0, ge=0)
     uncovered_count: int = Field(ge=0)
+    linked_coverage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    verified_coverage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     coverage_pct: float = Field(ge=0.0, le=100.0)
     entries: list[RequirementTraceEntry] = Field(default_factory=list[RequirementTraceEntry])
 
@@ -170,8 +179,11 @@ def build_requirements_traceability(
 
     all_ids = sorted(set(buckets.keys()) | set(expected_requirements or ()))
     entries: list[RequirementTraceEntry] = []
+    linked = 0
+    executed_reqs = 0
     verified = 0
     failing = 0
+    skipped_only = 0
     uncovered = 0
 
     for req_id in all_ids:
@@ -180,9 +192,12 @@ def build_requirements_traceability(
             uncovered += 1
             entries.append(RequirementTraceEntry(requirement_id=req_id, status="uncovered"))
             continue
+        linked += 1
         passed = sum(1 for e in evs if e.status == EventStatus.PASSED)
         failed = sum(1 for e in evs if e.status in (EventStatus.FAILED, EventStatus.ERROR))
         skipped = sum(1 for e in evs if e.status == EventStatus.SKIPPED)
+        if passed + failed > 0:
+            executed_reqs += 1
         if failed > 0:
             status: RequirementStatus = "failing"
             failing += 1
@@ -191,6 +206,7 @@ def build_requirements_traceability(
             verified += 1
         else:
             status = "skipped"
+            skipped_only += 1
         entries.append(
             RequirementTraceEntry(
                 requirement_id=req_id,
@@ -203,14 +219,19 @@ def build_requirements_traceability(
         )
 
     total = len(all_ids)
-    covered = total - uncovered
-    pct = round((covered / total) * 100.0, 1) if total > 0 else 0.0
+    linked_pct = round((linked / total) * 100.0, 1) if total > 0 else 0.0
+    verified_pct = round((verified / total) * 100.0, 1) if total > 0 else 0.0
     return RequirementsTraceability(
         total_requirements=total,
+        linked_count=linked,
+        executed_count=executed_reqs,
         verified_count=verified,
         failing_count=failing,
+        skipped_only_count=skipped_only,
         uncovered_count=uncovered,
-        coverage_pct=pct,
+        linked_coverage_pct=linked_pct,
+        verified_coverage_pct=verified_pct,
+        coverage_pct=verified_pct,
         entries=entries,
     )
 

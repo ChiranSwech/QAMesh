@@ -32,6 +32,7 @@ from qamesh.core.events.trace import format_traceparent, is_valid_span_id, is_va
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.reporting.decision_support import (
     DecisionSupportReport,
+    ReleaseDecision,
     ReleaseGatePolicy,
     build_decision_support,
 )
@@ -834,6 +835,46 @@ def _count_evidence(events: Sequence[EventSchemaV1]) -> tuple[int, dict[str, int
     return total, {k: counts[k] for k in sorted(counts)}
 
 
+def _readiness_from_canonical_decision(
+    decision: ReleaseDecision,
+    *,
+    executed_events: int,
+    executed_pass_rate: float,
+) -> QualityReadiness:
+    """Project canonical ReleaseDecision into QualityReadiness so surfaces never diverge."""
+    status_map: dict[str, ReadinessStatus] = {
+        "GO": "ready",
+        "GO_WITH_CONDITIONS": "ready_with_warnings",
+        "NO_GO": "not_ready",
+        "INCONCLUSIVE": "inconclusive",
+    }
+    r_status: ReadinessStatus = status_map.get(decision.decision, "inconclusive")
+    gates = [
+        ReadinessGate(
+            gate_id=g.gate_id,
+            name=g.name,
+            status=g.status,
+            actual=g.actual,
+            threshold=g.target,
+            explanation=g.explanation,
+        )
+        for g in decision.gates
+    ]
+    return QualityReadiness(
+        status=r_status,
+        headline=decision.summary,
+        summary=(
+            f"Executed pass rate: {round(executed_pass_rate * 100.0, 1)}% "
+            f"({executed_events} executed)."
+            if executed_events > 0
+            else "No executable tests ran."
+        ),
+        executed_events=executed_events,
+        executed_pass_rate=executed_pass_rate,
+        gates=gates,
+    )
+
+
 def build_run_report(
     run: RunRecord,
     events: Sequence[EventSchemaV1],
@@ -882,20 +923,6 @@ def build_run_report(
             )
         clusters = updated_clusters
 
-    readiness = evaluate_quality_readiness(
-        safe_run,
-        safe_events,
-        completeness,
-        historical_run_count=historical_run_count,
-    )
-    exec_summary = build_executive_summary(
-        safe_run,
-        safe_events,
-        layers,
-        clusters,
-        completeness,
-        readiness,
-    )
     intelligence = build_quality_intelligence(
         safe_events,
         historical_events=hist_events,
@@ -909,15 +936,38 @@ def build_run_report(
             else None
         ),
     )
+    if safe_events:
+        passed_cnt = sum(1 for ev in safe_events if ev.status == EventStatus.PASSED)
+        skipped_cnt = sum(1 for ev in safe_events if ev.status == EventStatus.SKIPPED)
+        executed_cnt = max(0, len(safe_events) - skipped_cnt)
+    else:
+        passed_cnt = safe_run.passed_events
+        executed_cnt = max(0, safe_run.total_events - safe_run.skipped_events)
+    executed_rate = _compute_executed_rate(passed_cnt, executed_cnt)
+
+    # REM-027: Single canonical release-readiness evaluation shared by all report surfaces.
     decision_sup = build_decision_support(
         safe_events,
         historical_run_count=historical_run_count,
-        executed_pass_rate=readiness.executed_pass_rate,
+        executed_pass_rate=executed_rate,
         expected_requirements=expected_requirements,
         expected_layers=expected_layers,
         release_policy=release_policy,
         quality_intelligence=intelligence,
         domain_intelligence=domain_intel,
+    )
+    readiness = _readiness_from_canonical_decision(
+        decision_sup.release_decision,
+        executed_events=executed_cnt,
+        executed_pass_rate=executed_rate,
+    )
+    exec_summary = build_executive_summary(
+        safe_run,
+        safe_events,
+        layers,
+        clusters,
+        completeness,
+        readiness,
     )
     return RunReport(
         run=safe_run,

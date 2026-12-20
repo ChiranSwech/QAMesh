@@ -74,15 +74,21 @@ class TestReliabilityScore(StrictSchemaModel):
 
 
 class RetryAnalytics(StrictSchemaModel):
-    """First-attempt pass yield vs eventual pass rate with retry breakdown."""
+    """First-attempt pass yield vs eventual pass rate grouped by logical test execution."""
 
     total_executed: int = Field(ge=0)
+    total_attempts: int = Field(default=0, ge=0)
     first_attempt_passed: int = Field(ge=0)
+    first_attempt_failed: int = Field(default=0, ge=0)
     passed_on_retry: int = Field(ge=0)
     warn_count: int = Field(default=0, ge=0)
     failed_all_attempts: int = Field(ge=0)
+    interrupted_retry_count: int = Field(default=0, ge=0)
     first_pass_yield_pct: float = Field(ge=0.0, le=100.0)
     eventual_pass_rate_pct: float = Field(ge=0.0, le=100.0)
+    first_attempt_failure_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    eventual_failure_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    retry_recovery_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     retried_tests: list[str] = Field(default_factory=list[str])
 
 
@@ -245,48 +251,105 @@ def correlate_root_causes(events: Sequence[EventSchemaV1]) -> list[RootCauseCorr
 
 
 def compute_retry_analytics(events: Sequence[EventSchemaV1]) -> RetryAnalytics:
-    """Compute first-pass yield vs eventual pass rate, deduplicating repeated event_ids."""
+    """Group retry attempts into logical test executions within each run.
+
+    Two attempts of the same test inside the same ``run_id`` count as ONE logical execution
+    with retries. The same test executing in two separate ``run_id``s counts as TWO
+    independent logical executions.
+    """
     seen_ids: set[str] = set()
-    executed: list[EventSchemaV1] = []
+    grouped: dict[tuple[str, str, str, str, str], list[EventSchemaV1]] = defaultdict(list)
+
     for ev in events:
         if ev.event_id in seen_ids:
             continue
         seen_ids.add(ev.event_id)
-        if ev.status != EventStatus.SKIPPED:
-            executed.append(ev)
+        if ev.status == EventStatus.SKIPPED:
+            continue
+        logical_key = (ev.run_id, ev.engine_name, ev.layer.value, ev.suite_name, ev.test_case)
+        grouped[logical_key].append(ev)
 
-    total = len(executed)
+    total_logical = len(grouped)
+    total_attempts = 0
     first_pass = 0
+    first_fail = 0
     retry_pass = 0
     warn_count = 0
     failed_all = 0
+    interrupted_retries = 0
     retried_tests: list[str] = []
 
-    for ev in executed:
-        retries = _event_retry_count(ev)
-        if retries > 0:
-            retried_tests.append(f"{ev.suite_name}::{ev.test_case}")
-        if ev.status == EventStatus.PASSED:
-            if retries > 0:
-                retry_pass += 1
-            else:
-                first_pass += 1
-        elif ev.status == EventStatus.WARN:
-            warn_count += 1
-        else:
-            failed_all += 1
+    for attempts in grouped.values():
+        ordered = sorted(
+            attempts,
+            key=lambda e: (_event_retry_count(e), e.started_at, e.event_id),
+        )
+        total_attempts += len(ordered)
+        first = ordered[0]
+        last = ordered[-1]
+        has_retry = len(ordered) > 1 or any(_event_retry_count(e) > 0 for e in ordered)
+        bad_statuses = {EventStatus.FAILED, EventStatus.ERROR}
 
-    fpy = round((first_pass / total) * 100.0, 1) if total > 0 else 0.0
-    eventual = round(((first_pass + retry_pass) / total) * 100.0, 1) if total > 0 else 0.0
+        if has_retry:
+            retried_tests.append(f"{last.suite_name}::{last.test_case}")
+
+        if len(ordered) > 1:
+            if first.status in bad_statuses:
+                first_fail += 1
+                if last.status == EventStatus.PASSED:
+                    retry_pass += 1
+                elif last.status == EventStatus.WARN:
+                    warn_count += 1
+                else:
+                    failed_all += 1
+                    if last.metadata.get("interrupted") is True:
+                        interrupted_retries += 1
+            elif first.status == EventStatus.PASSED:
+                first_pass += 1
+            elif first.status == EventStatus.WARN:
+                warn_count += 1
+            else:
+                first_fail += 1
+                failed_all += 1
+        else:
+            ev = ordered[0]
+            retries = _event_retry_count(ev)
+            if ev.status == EventStatus.PASSED:
+                if retries > 0:
+                    first_fail += 1
+                    retry_pass += 1
+                else:
+                    first_pass += 1
+            elif ev.status == EventStatus.WARN:
+                warn_count += 1
+            else:
+                first_fail += 1
+                failed_all += 1
+
+    fpy = round((first_pass / total_logical) * 100.0, 1) if total_logical > 0 else 0.0
+    eventual = (
+        round(((first_pass + retry_pass) / total_logical) * 100.0, 1) if total_logical > 0 else 0.0
+    )
+    first_fail_rate = round((first_fail / total_logical) * 100.0, 1) if total_logical > 0 else 0.0
+    eventual_fail_rate = (
+        round((failed_all / total_logical) * 100.0, 1) if total_logical > 0 else 0.0
+    )
+    recovery_rate = round((retry_pass / first_fail) * 100.0, 1) if first_fail > 0 else 0.0
 
     return RetryAnalytics(
-        total_executed=total,
+        total_executed=total_logical,
+        total_attempts=total_attempts,
         first_attempt_passed=first_pass,
+        first_attempt_failed=first_fail,
         passed_on_retry=retry_pass,
         warn_count=warn_count,
         failed_all_attempts=failed_all,
+        interrupted_retry_count=interrupted_retries,
         first_pass_yield_pct=fpy,
         eventual_pass_rate_pct=eventual,
+        first_attempt_failure_rate_pct=first_fail_rate,
+        eventual_failure_rate_pct=eventual_fail_rate,
+        retry_recovery_rate_pct=recovery_rate,
         retried_tests=sorted(set(retried_tests)),
     )
 
