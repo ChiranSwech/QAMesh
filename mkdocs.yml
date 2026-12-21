@@ -93,4 +93,6 @@ nav:
       - pytest Fixtures: en/reference/pytest-fixtures.md
       - MCP Server (IDE AI): en/reference/mcp.md
       - Extending with Plugins: en/reference/plugins.md
+  - Architecture:
+      - Hosted Multi-Team Portal: en/architecture/hosted-multi-team-portal.md
   - FAQ: en/faq.md

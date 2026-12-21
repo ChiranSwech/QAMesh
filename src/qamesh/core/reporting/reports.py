@@ -1123,6 +1123,133 @@ def format_run_report_text(report: RunReport) -> str:
     return "\n".join(lines)
 
 
+def _markdown_plain_text(value: object) -> str:
+    """Collapse and escape untrusted text before embedding it in a Markdown summary."""
+    normalized = " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+    escapable = frozenset("\\`*_{}[]()#+-.!|>")
+    return "".join(
+        f"\\{char}" if char in escapable else "&lt;" if char == "<" else char for char in normalized
+    )
+
+
+def _format_notification_delivery_lines(run: RunRecord) -> list[str]:
+    """Render persisted notifier outcomes as safe Markdown lines."""
+    raw_deliveries = run.metadata.get("notification_deliveries")
+    if not isinstance(raw_deliveries, list) or not raw_deliveries:
+        return []
+    lines = ["", "## Notification delivery", ""]
+    for raw_delivery in cast(list[Any], raw_deliveries):
+        if not isinstance(raw_delivery, dict):
+            continue
+        delivery = cast(dict[str, Any], raw_delivery)
+        notifier = _markdown_plain_text(cast(object, delivery.get("notifier", "unknown")))
+        status_text = str(delivery.get("status", "unknown")).replace("_", " ")
+        status = _markdown_plain_text(status_text)
+        line = f"- **{notifier}:** `{status}`"
+        error: object = delivery.get("error")
+        if isinstance(error, str) and error.strip():
+            line += f" — {_markdown_plain_text(error)[:240]}"
+        lines.append(line)
+    return lines
+
+
+def format_team_summary_markdown(report: RunReport) -> str:
+    """Render a concise, shareable release summary with links to detailed evidence."""
+    run = report.run
+    decision = (
+        report.decision_support.release_decision if report.decision_support is not None else None
+    )
+    decision_code = decision.decision if decision is not None else run.status.value.upper()
+    decision_summary = (
+        decision.summary
+        if decision is not None
+        else (report.executive_summary.headline if report.executive_summary is not None else "")
+    )
+    lines = [
+        "# QAMesh Team Summary",
+        "",
+        f"**Release decision: `{decision_code}`**",
+        _markdown_plain_text(decision_summary),
+        "",
+        f"- **Project:** {_markdown_plain_text(run.project_name)}",
+        f"- **Environment:** {_markdown_plain_text(run.environment)}",
+        f"- **Run:** {_markdown_plain_text(run.run_id)}",
+        f"- **Run result:** `{run.status.value.upper()}`",
+        f"- **Engines:** {_markdown_plain_text(', '.join(run.engines) or 'none')}",
+        (
+            f"- **Counts:** {run.passed_events} passed, {run.failed_events} failed, "
+            f"{run.error_events} errors, {run.skipped_events} skipped"
+        ),
+    ]
+
+    if report.executive_summary is not None:
+        summary = report.executive_summary
+        lines.extend(
+            [
+                (
+                    f"- **Executed pass rate:** {round(summary.executed_pass_rate * 100.0, 1)}% "
+                    f"({summary.executed_events} executed; skipped tests excluded)"
+                ),
+                f"- **P95 duration:** {summary.p95_duration_ms} ms",
+            ]
+        )
+
+    if report.evidence_completeness is not None:
+        evidence = report.evidence_completeness
+        lines.append(
+            f"- **Failure evidence:** {evidence.failure_coverage_pct}% "
+            f"({evidence.failed_events_with_evidence}/{evidence.failed_events} failures covered)"
+        )
+
+    if report.regression_summary is not None:
+        regression = report.regression_summary
+        lines.extend(
+            [
+                "",
+                f"## Change vs. baseline `{_markdown_plain_text(regression.baseline_run_id)}`",
+                "",
+                (
+                    f"{len(regression.new_regressions)} new regression(s), "
+                    f"{len(regression.fixes_verified)} verified fix(es), and "
+                    f"{len(regression.persisting_failures)} persisting failure(s)."
+                ),
+            ]
+        )
+
+    if report.failure_clusters:
+        lines.extend(["", "## Top issues", ""])
+        for cluster in report.failure_clusters[:3]:
+            lines.append(
+                f"- **{cluster.severity.upper()} · {cluster.count} occurrence(s):** "
+                f"{_markdown_plain_text(cluster.message)[:240]}"
+            )
+
+    if report.quality_intelligence is not None and report.quality_intelligence.recommendations:
+        lines.extend(["", "## Suggested next actions", ""])
+        for recommendation in report.quality_intelligence.recommendations[:3]:
+            lines.append(
+                f"- **{_markdown_plain_text(recommendation.priority.upper())}:** "
+                f"{_markdown_plain_text(recommendation.title)} — "
+                f"{_markdown_plain_text(recommendation.action)}"
+            )
+
+    lines.extend(_format_notification_delivery_lines(run))
+
+    lines.extend(
+        [
+            "",
+            "## Detailed report",
+            "",
+            "- [Interactive dashboard](index.html)",
+            "- [Standalone HTML report](report.html)",
+            "- [Machine-readable overview](data/manifest.json)",
+            "",
+            "Review screenshots and traces for personal or sensitive data before sharing.",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
 def format_run_report_markdown(report: RunReport) -> str:
     """Render a deterministic Markdown report suitable for CI summaries or docs."""
     run = report.run
@@ -1348,6 +1475,8 @@ def format_run_report_markdown(report: RunReport) -> str:
             f"`{span.suite_name}::{span.test_case}` | {span.duration_ms} | "
             f"`{span.traceparent}` | {len(span.evidence)} |"
         )
+
+    lines.extend(_format_notification_delivery_lines(run))
 
     return "\n".join(lines)
 

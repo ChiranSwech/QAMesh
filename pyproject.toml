@@ -135,13 +135,15 @@ venvPath = "."
 venv = ".venv"
 typeCheckingMode = "standard"
 strict = ["src/qamesh/core"]
-include = ["src", "tests"]
+include = ["src", "tests", "services/qamesh-cloud/src"]
 exclude = [".venv", ".clean-venv", ".qamesh"]
+extraPaths = ["services/qamesh-cloud/src"]
 reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers -m 'not real_tools and not sandbox_smoke'"
+pythonpath = ["src", "services/qamesh-cloud/src"]
 markers = [
     "contract: reusable EngineAdapter contract verification tests",
     "integration: SQLite and CLI end-to-end integration tests",

@@ -22,7 +22,8 @@ from qamesh.core.events import (
     RunRecord,
     RunStatus,
 )
-from qamesh.core.storage.sqlite import CURRENT_SCHEMA_VERSION, SQLiteStore, StorageError
+from qamesh.core.storage.base import StorageError
+from qamesh.core.storage.sqlite import CURRENT_SCHEMA_VERSION, SQLiteStore
 
 _RUN_COLUMNS = (
     "run_id",

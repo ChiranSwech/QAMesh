@@ -1575,7 +1575,7 @@ def test_rem022_windows_acl_fail_closed_and_cleanup(
 
     try:
         monkeypatch.setattr(isolated_worker, "_is_windows", lambda: True)
-        monkeypatch.setattr(isolated_worker.subprocess, "Popen", _spy_popen)
+        monkeypatch.setattr(subprocess, "Popen", _spy_popen)
 
         # 1. SID resolution failure aborts dir creation, payload write, and worker startup
         monkeypatch.setattr(isolated_worker, "_get_current_windows_sid", lambda: None)
@@ -1611,7 +1611,7 @@ def test_rem022_windows_acl_fail_closed_and_cleanup(
                 )
             return real_run(cmd, **kwargs)
 
-        monkeypatch.setattr(isolated_worker.subprocess, "run", _failing_icacls_run)
+        monkeypatch.setattr(subprocess, "run", _failing_icacls_run)
 
         before_nz_dirs = _temp_names("qamesh_rem022_nz_*")
         with pytest.raises(PermissionError) as exc_dir:
@@ -1644,7 +1644,7 @@ def test_rem022_windows_acl_fail_closed_and_cleanup(
                 )
             return real_run(cmd, **kwargs)
 
-        monkeypatch.setattr(isolated_worker.subprocess, "run", _fail_file_only_icacls)
+        monkeypatch.setattr(subprocess, "run", _fail_file_only_icacls)
         with pytest.raises(PermissionError, match="exit code 5"):
             runner.run(engines=["iso_state_a"])
         assert popen_calls == []
@@ -1656,7 +1656,7 @@ def test_rem022_windows_acl_fail_closed_and_cleanup(
                 raise FileNotFoundError("icacls executable not found")
             return real_run(cmd, **kwargs)
 
-        monkeypatch.setattr(isolated_worker.subprocess, "run", _missing_icacls_run)
+        monkeypatch.setattr(subprocess, "run", _missing_icacls_run)
         before_nf_dirs = _temp_names("qamesh_rem022_nf_*")
         with pytest.raises(PermissionError) as exc_nf_dir:
             create_secure_worker_dir(prefix="qamesh_rem022_nf_")

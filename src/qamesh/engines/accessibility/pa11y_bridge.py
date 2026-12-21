@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from qamesh.core.config import redact_secrets
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import EngineContext, EngineResult, ExecutionRequest
-from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,

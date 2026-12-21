@@ -14,7 +14,7 @@ import uuid
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import typer
 import yaml
@@ -23,6 +23,7 @@ from qamesh import __version__
 from qamesh.core.config import (
     ConfigError,
     PermissionProfile,
+    ProviderInstanceConfig,
     QAMeshConfig,
     find_config_file,
     load_config,
@@ -65,10 +66,12 @@ from qamesh.core.reporting import (
     load_run_events,
     select_risk_based_tests,
 )
+from qamesh.core.reporting.interoperability import format_junit_xml, format_sarif
 from qamesh.core.storage import SQLiteStore, StorageError
 from qamesh.core.storage.merge import merge_databases
 from qamesh.core.storage.prune import prune_runs
 from qamesh.notifiers.common import NotifierDeliveryError
+from qamesh.notifiers.connectivity import check_notifier_connectivity
 from qamesh.notifiers.test_management import check_mappings, resolve_external_id
 from qamesh.notifiers.testrail import TestRailCredentials, create_testrail_run
 
@@ -106,7 +109,7 @@ app.add_typer(mcp_app, name="mcp")
 app.add_typer(report_app, name="report")
 app.add_typer(explore_app, name="explore")
 
-_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html"})
+_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html", "junit", "sarif"})
 
 
 def _print_json(payload: Any) -> None:
@@ -179,6 +182,371 @@ def _build_remediation_hints(optional_deps: dict[str, bool]) -> dict[str, str]:
     }
 
 
+def _command_is_available(command: object, *, base_dir: Path | None = None) -> tuple[bool, str]:
+    """Check whether a configured executable is on PATH or names an existing file."""
+    if isinstance(command, list):
+        executable = str(command[0]).strip() if command else ""
+    else:
+        executable = str(command).strip() if command is not None else ""
+    if not executable:
+        return False, ""
+
+    executable_path = Path(executable).expanduser()
+    has_path_separator = "/" in executable or "\\" in executable
+    if executable_path.is_absolute():
+        available = executable_path.is_file()
+    elif has_path_separator:
+        candidate = base_dir / executable_path if base_dir is not None else executable_path
+        available = candidate.is_file()
+    else:
+        available = shutil.which(executable) is not None
+    return available, Path(executable).name
+
+
+def _playwright_browser_available(options: dict[str, Any], root_dir: Path) -> bool:
+    """Check a configured Playwright browser binary without launching a browser."""
+    executable_path = options.get("executable_path")
+    if executable_path:
+        path = Path(str(executable_path)).expanduser()
+        if not path.is_absolute():
+            path = root_dir / path
+        return path.is_file()
+    try:
+        from playwright.sync_api import sync_playwright
+
+        browser_name = str(options.get("browser", "chromium"))
+        with sync_playwright() as playwright:
+            browser_type = getattr(playwright, browser_name)
+            return Path(browser_type.executable_path).is_file()
+    except Exception:
+        return False
+
+
+def _plugin_prerequisites(
+    kind: str,
+    name: str,
+    options: dict[str, Any],
+    optional_deps: dict[str, bool],
+    root_dir: Path,
+) -> list[dict[str, Any]]:
+    """Check known local prerequisites without executing commands or making network calls."""
+    dependencies: list[tuple[str, bool, str]] = []
+    if kind == "notifier":
+        if name == "github_checks":
+            for option, env_option, default_env in (
+                ("token", "token_env", "GITHUB_TOKEN"),
+                ("repository", "repository_env", "GITHUB_REPOSITORY"),
+                ("head_sha", "head_sha_env", "GITHUB_SHA"),
+            ):
+                env_name = str(options.get(env_option) or default_env)
+                available = bool(options.get(option) or os.environ.get(env_name, "").strip())
+                dependencies.append((f"{option} ({env_name})", available, "GitHub Checks input"))
+        else:
+            return []
+    elif kind != "engine":
+        return []
+
+    if name == "api":
+        mode = options.get("mode", "auto")
+        if mode == "pytest" or (mode == "auto" and options.get("pytest_paths")):
+            dependencies.append(("pytest", optional_deps.get("pytest", False), "pytest suite"))
+        else:
+            dependencies.append(("httpx", optional_deps.get("httpx", False), "HTTPX requests"))
+    elif name == "playwright":
+        uses_typescript = any(
+            options.get(key) for key in ("ts_project_dir", "playwright_config", "ts_command")
+        )
+        if uses_typescript:
+            command = options.get("ts_command") or ["npx"]
+            available, executable = _command_is_available(command, base_dir=root_dir)
+            dependencies.append((executable or "npx", available, "TypeScript runner"))
+        else:
+            dependencies.append(
+                ("playwright", optional_deps.get("playwright", False), "Python browser runtime")
+            )
+            if optional_deps.get("playwright", False) and (
+                not options.get("channel") or options.get("executable_path")
+            ):
+                browser = str(options.get("browser", "chromium"))
+                dependencies.append(
+                    (
+                        f"{browser} browser binary",
+                        _playwright_browser_available(options, root_dir),
+                        "browser runtime",
+                    )
+                )
+    elif name == "accessibility":
+        uses_pa11y = options.get("mode") == "pa11y" or bool(options.get("pa11y_command"))
+        if uses_pa11y:
+            command = options.get("pa11y_command") or ["pa11y"]
+            available, executable = _command_is_available(command, base_dir=root_dir)
+            dependencies.append((executable or "pa11y", available, "Pa11y audit"))
+        else:
+            dependencies.append(
+                ("playwright", optional_deps.get("playwright", False), "browser audit runtime")
+            )
+            if optional_deps.get("playwright", False) and (
+                not options.get("channel") or options.get("executable_path")
+            ):
+                browser = str(options.get("browser", "chromium"))
+                dependencies.append(
+                    (
+                        f"{browser} browser binary",
+                        _playwright_browser_available(options, root_dir),
+                        "browser audit runtime",
+                    )
+                )
+    elif name == "k6":
+        command = options.get("k6_command") or options.get("k6_binary") or "k6"
+        available, executable = _command_is_available(command, base_dir=root_dir)
+        dependencies.append((executable or "k6", available, "performance runner"))
+    elif name == "evals" and (
+        options.get("mode") == "promptfoo"
+        or options.get("promptfoo_config")
+        or options.get("promptfoo_command")
+    ):
+        command = options.get("promptfoo_command") or ["promptfoo"]
+        available, executable = _command_is_available(command, base_dir=root_dir)
+        dependencies.append((executable or "promptfoo", available, "Promptfoo evaluation"))
+    elif name == "explore":
+        uses_mobile = options.get("mode") == "mobile_swarm" or bool(options.get("mobile_ws_url"))
+        if not uses_mobile:
+            dependencies.append(
+                ("playwright", optional_deps.get("playwright", False), "browser exploration")
+            )
+            if optional_deps.get("playwright", False) and (
+                not options.get("channel") or options.get("executable_path")
+            ):
+                browser = str(options.get("browser", "chromium"))
+                dependencies.append(
+                    (
+                        f"{browser} browser binary",
+                        _playwright_browser_available(options, root_dir),
+                        "browser exploration",
+                    )
+                )
+    elif name == "mobile":
+        uses_typescript = any(
+            options.get(key) for key in ("ts_command", "ts_project_dir", "mobilewright_config")
+        )
+        if uses_typescript:
+            command = options.get("ts_command") or ["npx"]
+            available, executable = _command_is_available(command, base_dir=root_dir)
+            dependencies.append((executable or "npx", available, "TypeScript runner"))
+        else:
+            command = options.get("mobilecli_binary") or "mobilecli"
+            available, executable = _command_is_available(command, base_dir=root_dir)
+            dependencies.append((executable or "mobilecli", available, "mobile device runner"))
+    elif name in {"appium", "cypress", "robotframework", "selenium"}:
+        command = options.get("command")
+        if command:
+            working_dir = root_dir / str(options.get("working_dir", "."))
+            available, executable = _command_is_available(command, base_dir=working_dir)
+            dependencies.append((executable or "configured command", available, "test runner"))
+    elif options.get("command"):
+        # External plugins can opt into this conventional command option without a QAMesh
+        # dependency on their package. Only the executable is inspected; it is never run.
+        available, executable = _command_is_available(options["command"], base_dir=root_dir)
+        dependencies.append((executable or "configured command", available, "test runner"))
+
+    return [
+        {
+            "name": dependency,
+            "available": available,
+            "required": True,
+            "purpose": purpose,
+        }
+        for dependency, available, purpose in dependencies
+    ]
+
+
+def _validate_plugin_options(plugin: object, options: dict[str, Any]) -> list[dict[str, str]]:
+    """Validate plugin options without returning values that could contain credentials."""
+    try:
+        validator = cast(Any, plugin).validate_config
+        validator(options)
+    except Exception as exc:
+        errors_method = getattr(exc, "errors", None)
+        if callable(errors_method):
+            try:
+                errors = cast(
+                    list[dict[str, Any]],
+                    errors_method(include_input=False, include_context=False),
+                )
+            except TypeError:
+                errors = cast(list[dict[str, Any]], errors_method())
+            return [
+                {
+                    "field": ".".join(str(part) for part in error.get("loc", ())) or "options",
+                    "code": str(error.get("type", "invalid")),
+                }
+                for error in errors
+            ] or [{"field": "options", "code": "invalid"}]
+        return [{"field": "options", "code": type(exc).__name__}]
+    return []
+
+
+def _plugin_check_report(
+    cfg: QAMeshConfig,
+    registry: PluginRegistry,
+    optional_deps: dict[str, bool],
+    *,
+    root_dir: Path,
+    connectivity: bool = False,
+) -> dict[str, Any]:
+    """Build local, offline readiness checks for registered and configured plugins."""
+    categories: dict[str, list[dict[str, Any]]] = {}
+    for kind, registered, configured in (
+        ("engine", registry.list_engines(), cfg.engines),
+        ("notifier", registry.list_notifiers(), cfg.notifiers),
+        ("provider", registry.list_providers(), cfg.providers),
+    ):
+        entries: list[dict[str, Any]] = []
+        registered_names = {meta.name for meta in registered}
+        for meta in registered:
+            name = meta.name
+            instance_cfg = configured.get(name)
+            entry: dict[str, Any] = {
+                "name": name,
+                "registered": True,
+                "configured": instance_cfg is not None,
+                "enabled": bool(instance_cfg and instance_cfg.enabled),
+                "configuration": "not_checked",
+                "prerequisites": [],
+                "issues": [],
+            }
+            if instance_cfg is None:
+                entry["status"] = "not_configured"
+            elif not instance_cfg.enabled:
+                entry["status"] = "disabled"
+            else:
+                options = dict(instance_cfg.options)
+                if (
+                    kind == "provider"
+                    and isinstance(instance_cfg, ProviderInstanceConfig)
+                    and instance_cfg.model is not None
+                ):
+                    options.setdefault("model", instance_cfg.model)
+                try:
+                    plugin = (
+                        registry.get_engine(name)
+                        if kind == "engine"
+                        else registry.get_notifier(name)
+                        if kind == "notifier"
+                        else registry.get_provider(name)
+                    )
+                    issues = _validate_plugin_options(plugin, options)
+                    entry["configuration"] = "invalid" if issues else "valid"
+                    entry["issues"] = issues
+                    prerequisites = _plugin_prerequisites(
+                        kind,
+                        name,
+                        options,
+                        optional_deps,
+                        root_dir,
+                    )
+                    entry["prerequisites"] = prerequisites
+                    missing = [item["name"] for item in prerequisites if not item["available"]]
+                    if issues:
+                        entry["status"] = "needs_attention"
+                    elif missing:
+                        entry["status"] = "needs_attention"
+                        entry["issues"] = [
+                            {"field": "runtime", "code": f"missing prerequisite: {item}"}
+                            for item in missing
+                        ]
+                    else:
+                        entry["status"] = "ready"
+                except PluginRegistryError:
+                    entry["configuration"] = "unavailable"
+                    entry["status"] = "needs_attention"
+                    entry["issues"] = [{"field": "plugin", "code": "not_registered"}]
+            entries.append(entry)
+
+        for name, instance_cfg in configured.items():
+            if name in registered_names:
+                continue
+            entries.append(
+                {
+                    "name": name,
+                    "registered": False,
+                    "configured": True,
+                    "enabled": instance_cfg.enabled,
+                    "configuration": "unavailable",
+                    "prerequisites": [],
+                    "status": "needs_attention" if instance_cfg.enabled else "disabled",
+                    "issues": (
+                        [{"field": "plugin", "code": "not_registered"}]
+                        if instance_cfg.enabled
+                        else []
+                    ),
+                }
+            )
+        categories[f"{kind}s"] = entries
+
+    connectivity_summary = {"passed": 0, "failed": 0, "unsupported": 0, "not_run": 0}
+    if connectivity:
+        for entry in categories["notifiers"]:
+            if not entry["enabled"]:
+                continue
+            if entry["configuration"] != "valid":
+                result = {
+                    "status": "not_run",
+                    "operation": "read_api",
+                    "detail": "configuration_invalid",
+                    "duration_ms": 0,
+                }
+            else:
+                instance_cfg = cfg.notifiers.get(entry["name"])
+                result = (
+                    check_notifier_connectivity(entry["name"], dict(instance_cfg.options))
+                    if instance_cfg is not None
+                    else {
+                        "status": "not_run",
+                        "operation": "read_api",
+                        "detail": "configuration_unavailable",
+                        "duration_ms": 0,
+                    }
+                )
+            entry["connectivity"] = result
+            result_status = str(result["status"])
+            if result_status in connectivity_summary:
+                connectivity_summary[result_status] += 1
+
+    active_entries = [
+        entry for entries in categories.values() for entry in entries if entry["enabled"]
+    ]
+    attention_count = sum(entry["status"] == "needs_attention" for entry in active_entries)
+    readiness_status = (
+        "needs_attention" if attention_count else "ready" if active_entries else "not_configured"
+    )
+    registered_count = sum(
+        entry["registered"] for entries in categories.values() for entry in entries
+    )
+    return {
+        "status": readiness_status,
+        "network_checks": "completed" if connectivity else "not_run",
+        **({"connectivity_summary": connectivity_summary} if connectivity else {}),
+        "summary": {
+            "registered": registered_count,
+            "configured_enabled": len(active_entries),
+            "ready": sum(entry["status"] == "ready" for entry in active_entries),
+            "needs_attention": attention_count,
+            "not_configured": sum(
+                entry["status"] == "not_configured"
+                for entries in categories.values()
+                for entry in entries
+            ),
+            "disabled": sum(
+                entry["status"] == "disabled"
+                for entries in categories.values()
+                for entry in entries
+            ),
+        },
+        **categories,
+    }
+
+
 def _parse_engine_options(
     option_args: list[str] | None,
     scenario: str | None,
@@ -213,15 +581,22 @@ def _render_report(
     cfg: QAMeshConfig | None = None,
     store: SQLiteStore | None = None,
     root_dir: Path | None = None,
+    junit_warn_as: Literal["failure", "skipped"] | None = None,
 ) -> str:
     fmt = report_format.lower()
     if fmt not in _REPORT_FORMATS:
         allowed = ", ".join(sorted(_REPORT_FORMATS))
         raise ValueError(f"Unsupported report format '{report_format}'. Choose from: {allowed}")
+    if junit_warn_as is not None and fmt != "junit":
+        raise ValueError("--junit-warn-as is only valid with --report-format junit.")
     if fmt == "json":
         return json.dumps(run_report.model_dump(mode="json"), indent=2, default=str)
     if fmt == "markdown":
         return format_run_report_markdown(run_report)
+    if fmt == "junit":
+        return format_junit_xml(run_report.run, events or (), warn_as=junit_warn_as)
+    if fmt == "sarif":
+        return format_sarif(run_report.run, events or ())
     if fmt == "html":
         if store is not None and cfg is not None:
             return build_standalone_html_from_store(
@@ -257,6 +632,17 @@ def doctor(
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
     ] = None,
+    plugins: Annotated[
+        bool,
+        typer.Option("--plugins", help="Validate enabled plugin config and local prerequisites."),
+    ] = False,
+    connectivity: Annotated[
+        bool,
+        typer.Option(
+            "--connectivity",
+            help="Run opt-in read-only GET checks for supported notifier services.",
+        ),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit diagnostics as JSON."),
@@ -279,6 +665,7 @@ def doctor(
     }
 
     healthy = True
+    plugin_attention = False
     store: SQLiteStore | None = None
     try:
         cfg, registry, store = _load_runtime(config)
@@ -298,6 +685,23 @@ def doctor(
             }
             for meta in registry.list_providers()
         ]
+        if plugins or connectivity:
+            plugin_root = config.resolve().parent if config is not None else Path.cwd()
+            plugin_readiness = _plugin_check_report(
+                cfg,
+                registry,
+                optional_deps,
+                root_dir=plugin_root,
+                connectivity=connectivity,
+            )
+            checks["plugin_readiness"] = plugin_readiness
+            plugin_attention = plugin_readiness["status"] == "needs_attention"
+            if connectivity:
+                plugin_attention = (
+                    plugin_attention or plugin_readiness["connectivity_summary"]["failed"] > 0
+                )
+            if plugin_attention:
+                healthy = False
     except (ConfigError, PluginRegistryError, StorageError) as exc:
         healthy = False
         checks["error"] = redact_text(str(exc))
@@ -305,7 +709,9 @@ def doctor(
         if store is not None:
             store.close()
 
-    checks["status"] = "ok" if healthy else "error"
+    checks["status"] = (
+        "error" if "error" in checks else "needs_attention" if plugin_attention else "ok"
+    )
 
     if json_output:
         _print_json(checks)
@@ -327,6 +733,8 @@ def doctor(
             typer.echo(f"  sqlite:  {checks['sqlite_path']}")
             engines = ", ".join(checks["registered_engines"]) or "(none)"
             typer.echo(f"  engines: {engines}")
+            notifiers = ", ".join(checks["registered_notifiers"]) or "(none)"
+            typer.echo(f"  notifiers: {notifiers}")
             providers = (
                 ", ".join(
                     f"{p['name']}({'enabled' if p['enabled'] else 'disabled'})"
@@ -336,7 +744,46 @@ def doctor(
             )
             typer.echo(f"  providers: {providers}")
         else:
-            typer.echo(f"  error:   {checks['error']}", err=True)
+            if "error" in checks:
+                typer.echo(f"  error:   {checks['error']}", err=True)
+            else:
+                typer.echo(
+                    "  plugin checks need attention; see the readiness details below",
+                    err=True,
+                )
+        if (plugins or connectivity) and "plugin_readiness" in checks:
+            plugin_report = checks["plugin_readiness"]
+            typer.echo(
+                "  plugins: "
+                f"{plugin_report['summary']['ready']} ready, "
+                f"{plugin_report['summary']['needs_attention']} need attention, "
+                f"{plugin_report['summary']['not_configured']} not configured; "
+                + (
+                    "read-only connectivity checks complete"
+                    if connectivity
+                    else "network checks not run"
+                )
+            )
+            if connectivity:
+                summary = plugin_report["connectivity_summary"]
+                typer.echo(
+                    "  connectivity: "
+                    f"{summary['passed']} passed, {summary['failed']} failed, "
+                    f"{summary['unsupported']} unsupported, {summary['not_run']} not run"
+                )
+            for category in ("engines", "notifiers", "providers"):
+                for item in plugin_report[category]:
+                    if not item["configured"] and item["status"] != "needs_attention":
+                        continue
+                    typer.echo(
+                        f"    {category[:-1] if category != 'notifiers' else 'notifier'} "
+                        f"{item['name']}: {item['status']}"
+                    )
+                    if "connectivity" in item:
+                        probe = item["connectivity"]
+                        typer.echo(f"      connectivity: {probe['status']} ({probe['detail']})")
+                    for issue in item["issues"]:
+                        typer.echo(f"      - {issue['field']}: {issue['code']}")
 
     if not healthy:
         raise typer.Exit(code=2)
@@ -659,9 +1106,16 @@ def run(
         str,
         typer.Option(
             "--report-format",
-            help="Report format when saving --report-out (text|markdown|json|html).",
+            help=("Report format when saving --report-out (text|markdown|json|html|junit|sarif)."),
         ),
     ] = "text",
+    junit_warn_as: Annotated[
+        Literal["failure", "skipped"] | None,
+        typer.Option(
+            "--junit-warn-as",
+            help="Map QAMesh warn events to JUnit failure or skipped when warnings exist.",
+        ),
+    ] = None,
     report_out: Annotated[
         Path | None,
         typer.Option("--report-out", help="Write deterministic run report to file."),
@@ -712,6 +1166,7 @@ def run(
                 cfg=cfg,
                 store=store,
                 root_dir=root_dir,
+                junit_warn_as=junit_warn_as,
             )
     except KeyboardInterrupt as exc:
         if json_output:
@@ -1198,8 +1653,19 @@ def report_run_cmd(
     run_id: Annotated[str, typer.Argument(help="Run ID to generate a report for.")],
     report_format: Annotated[
         str,
-        typer.Option("--format", "-f", help="Report format: text, markdown, json, or html."),
+        typer.Option(
+            "--format",
+            "-f",
+            help="Report format: text, markdown, json, html, junit, or sarif.",
+        ),
     ] = "text",
+    junit_warn_as: Annotated[
+        Literal["failure", "skipped"] | None,
+        typer.Option(
+            "--junit-warn-as",
+            help="Map QAMesh warn events to JUnit failure or skipped when warnings exist.",
+        ),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option("--output", "-o", help="Optional path to write the rendered report."),
@@ -1239,6 +1705,7 @@ def report_run_cmd(
             cfg=cfg,
             store=store,
             root_dir=root_dir,
+            junit_warn_as=junit_warn_as,
         )
     except (ConfigError, StorageError, ValueError) as exc:
         typer.echo(f"Failed to generate report for '{run_id}': {exc}", err=True)

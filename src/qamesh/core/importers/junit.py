@@ -89,6 +89,11 @@ class JUnitImporter:
             error_type = outcome.attrib.get("type", "").strip() if outcome is not None else ""
             combined = " ".join((error_type, message, body))
             expected = bool(_EXPECTED_RE.search(combined))
+            qamesh_warning = (
+                outcome is not None
+                and local_name(outcome) == "skipped"
+                and error_type.casefold() == "qameshwarning"
+            )
 
             attempt = next_attempt(context, classname, name)
             metadata: dict[str, object] = {
@@ -99,6 +104,11 @@ class JUnitImporter:
             metadata.update(_case_metadata(case))
             if outcome is None:
                 status = EventStatus.PASSED
+            elif qamesh_warning:
+                status = EventStatus.WARN
+                metadata["exported_status"] = "warn"
+                if message or body:
+                    metadata["warning_reason"] = redacted_error_text(message or body)
             elif local_name(outcome) == "skipped":
                 if expected:
                     status = EventStatus.WARN

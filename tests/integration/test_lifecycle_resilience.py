@@ -24,6 +24,7 @@ from qamesh.cli.app import app
 from qamesh.core.config import (
     EngineInstanceConfig,
     ExecutionConfig,
+    NotifierInstanceConfig,
     QAMeshConfig,
     StorageConfig,
 )
@@ -219,8 +220,13 @@ class _TeardownCrashAndStreamAdapter:
 
 
 class _CaptureNotifierPlugin:
-    def __init__(self, payloads: list[NotificationPayload]) -> None:
+    def __init__(
+        self,
+        payloads: list[NotificationPayload],
+        failure_message: str | None = None,
+    ) -> None:
         self._payloads = payloads
+        self._failure_message = failure_message
 
     @hookimpl
     def qamesh_register_notifiers(self) -> list[Any]:
@@ -240,6 +246,8 @@ class _CaptureNotifierPlugin:
 
             def notify(self, payload: NotificationPayload) -> None:
                 parent._payloads.append(payload)
+                if parent._failure_message is not None:
+                    raise RuntimeError(parent._failure_message)
 
         return [_Notifier()]
 
@@ -489,6 +497,48 @@ def test_keyboard_interrupt_persists_interrupted_run_and_cli_exits_130(
         assert len(store.list_events(saved.run_id)) == 2
         assert len(payloads) == 1
         assert payloads[0].run.status == RunStatus.INTERRUPTED
+        assert saved.metadata["notification_deliveries"][0]["status"] == "sent"
+    finally:
+        store.close()
+
+
+@pytest.mark.integration
+def test_notifier_delivery_outcomes_are_persisted_and_redacted(tmp_path: Path) -> None:
+    from qamesh.engines.dummy import DummyEngineAdapter
+
+    payloads: list[NotificationPayload] = []
+    registry = PluginRegistry()
+    registry.register_engine(DummyEngineAdapter())
+    registry.register_plugin(
+        _CaptureNotifierPlugin(payloads, "Notifier rejected Bearer notification_secret_98765"),
+        name="capture_notif",
+    )
+    cfg = _make_config(
+        tmp_path,
+        engines={"dummy": EngineInstanceConfig(enabled=True, options={})},
+    ).model_copy(
+        update={
+            "notifiers": {
+                "capture": NotifierInstanceConfig(enabled=True, options={}),
+            }
+        }
+    )
+    store = SQLiteStore(cfg.storage.sqlite_path)
+    runner = ExecutionRunner(config=cfg, registry=registry, store=store)
+
+    try:
+        run, _ = runner.run(engines=["dummy"])
+        persisted = store.get_run(run.run_id)
+        assert persisted is not None
+        delivery = run.metadata["notification_deliveries"][0]
+        assert delivery["notifier"] == "capture"
+        assert delivery["status"] == "failed"
+        assert "notification_secret_98765" not in str(delivery)
+        assert (
+            persisted.metadata["notification_deliveries"] == run.metadata["notification_deliveries"]
+        )
+        assert run.status == RunStatus.PASSED
+        assert len(payloads) == 1
     finally:
         store.close()
 

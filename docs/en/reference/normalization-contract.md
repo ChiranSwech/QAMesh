@@ -29,6 +29,10 @@ Requirements link to events through tags prefixed with `req:`, `requirement:`, `
 
 These are policy outcomes, not a rewrite of individual event statuses. The default policy requires a 100% executed pass rate, allows no failures, and treats missing required performance/accessibility/reliability evidence according to the configured policy.
 
+## Interchange export boundaries
+
+JUnit XML has no canonical warning status. `qamesh runs report --format junit` therefore requires an explicit `--junit-warn-as failure` or `--junit-warn-as skipped` mapping when a run contains `warn` events. The skipped mapping writes a `QAMeshWarning` marker that the QAMesh JUnit importer restores as `warn`; other JUnit consumers may display it as skipped. SARIF 2.1.0 preserves QAMesh warnings at `warning` level, failed/error events at `error` level, and omits passed/skipped events. SARIF results get a physical source location only when the event contains a safe relative source path and valid line metadata; otherwise the report retains the logical test name.
+
 ## Canonical metadata keys
 
 Metadata remains an open JSON object for compatibility. Adapters should use these shared keys when the corresponding information exists:

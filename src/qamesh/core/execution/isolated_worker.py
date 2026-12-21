@@ -23,6 +23,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.ai import ModelProviderAdapter, VisionAnalyzer
 from qamesh.core.contracts.engine import (
     EngineAdapter,
@@ -30,7 +31,7 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     ExecutionRequest,
 )
-from qamesh.core.events.redaction import redact_event, redact_text
+from qamesh.core.events.redaction import redact_event
 from qamesh.core.events.schema_v1 import EventSchemaV1, RunStatus
 from qamesh.core.execution.locks import SessionLockManager
 from qamesh.core.execution.subprocess_utils import terminate_process_tree

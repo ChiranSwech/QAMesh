@@ -25,6 +25,7 @@ from qamesh.core.reporting import build_run_report, load_run_events
 from qamesh.core.storage import SQLiteStore, StorageError
 from qamesh.core.storage.merge import merge_databases
 from qamesh.core.storage.prune import prune_runs
+from qamesh.dashboard.exporter import build_run_detail_payload
 
 runner = CliRunner()
 
@@ -368,6 +369,9 @@ def test_merge_is_idempotent_preserves_traces_and_combined_lineage(tmp_path: Pat
     combined_report = build_run_report(combined, load_run_events(merged, combined))
     assert combined_report.decision_support is not None
     assert combined_report.decision_support.release_decision.decision == "GO"
+    detail_payload = build_run_detail_payload(merged, combined.run_id)
+    assert detail_payload is not None
+    assert len(detail_payload["events"]) == 3
     assert len(merged.list_events_by_trace(trace_id)) == 3
     for event in merged.list_events("run-web"):
         ref = event.evidence[0]

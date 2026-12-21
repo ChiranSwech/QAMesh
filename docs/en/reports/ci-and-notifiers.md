@@ -25,6 +25,63 @@ QAMesh uses standard CI exit codes:
     path: .qamesh/report.html
 ```
 
+For a team handoff, export the full report packet and upload its directory:
+
+```yaml
+- name: Export team report packet
+  if: always()
+  run: uv run qamesh report export --out .qamesh/report-bundle --limit 50
+
+- name: Upload team report packet
+  if: always()
+  uses: actions/upload-artifact@v4
+  with:
+    name: qamesh-team-report
+    path: .qamesh/report-bundle/
+```
+
+The packet contains a concise `summary.md`, an interactive `index.html`, a standalone `report.html`,
+and machine-readable run data. Review image and trace evidence before sharing the artifact externally.
+
+### GitLab CI
+
+Export in `after_script` so the packet is generated after a successful or failed test step, then
+retain it as a downloadable pipeline artifact:
+
+```yaml
+qamesh-tests:
+  script:
+    - uv run qamesh run --engine playwright
+  after_script:
+    - uv run qamesh report export --out .qamesh/report-bundle --limit 50
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .qamesh/report-bundle/
+```
+
+### Azure DevOps
+
+Publish the same packet with a pipeline artifact, including when the test step fails:
+
+```yaml
+steps:
+  - script: uv run qamesh run --engine playwright
+    displayName: Run QAMesh
+
+  - script: uv run qamesh report export --out .qamesh/report-bundle --limit 50
+    displayName: Export QAMesh team report
+    condition: always()
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish QAMesh team report
+    condition: always()
+    inputs:
+      targetPath: .qamesh/report-bundle
+      artifact: qamesh-team-report
+```
+
 ## Import Existing CI Reports
 
 Keep your existing test runner and import its JUnit XML or .NET TRX output:
@@ -76,6 +133,11 @@ Configure post-run notifications under `notifiers:` in `qamesh.yaml`. Every noti
 | `github_checks` | `GITHUB_REPOSITORY`, `GITHUB_SHA`, GitHub App token | Creates a Check Run with outcome and optional source annotations |
 | `xray` | `client_id`, `client_secret`, `project_key`, test mappings | Publishes final mapped results to Xray Cloud |
 | `testrail` | `base_url`, `username`, `api_key`, `run_id`, case mappings | Adds final mapped results to the configured TestRail run |
+
+Enabled notifier outcomes are saved in run metadata and shown in the team `summary.md` as `sent`,
+`failed`, or `skipped_by_policy`. `sent` means the notifier call returned successfully; it does not
+confirm that a person viewed the message. Notification failures remain non-blocking for the test
+run, and their sanitized error details are included in the report.
 
 ## GitHub Checks quality gate
 

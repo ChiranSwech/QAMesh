@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from qamesh.core.config import redact_secrets
+from qamesh.core.config.loader import redact_text
 from qamesh.core.contracts.engine import (
     EngineAdapter,
     EngineCapability,
@@ -29,7 +30,6 @@ from qamesh.core.contracts.engine import (
     EngineResult,
     ExecutionRequest,
 )
-from qamesh.core.events.redaction import redact_text
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,

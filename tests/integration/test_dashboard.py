@@ -304,6 +304,13 @@ def test_static_bundle_export_and_offline_ui_rendering(
     assert summary["traces_exported"] == 1
     assert summary["failures_exported"] == 1
     assert summary["artifacts_copied"] >= 3
+    assert (export_dir / "summary.md").is_file()
+    assert (export_dir / "README.md").is_file()
+    team_summary = (export_dir / "summary.md").read_text(encoding="utf-8")
+    bundle_readme = (export_dir / "README.md").read_text(encoding="utf-8")
+    assert "# QAMesh Team Summary" in team_summary
+    assert "[Interactive dashboard](index.html)" in team_summary
+    assert "binary image contents are not automatically scrubbed" in bundle_readme
 
     assert (export_dir / "index.html").is_file()
     manifest = json.loads((export_dir / "data" / "manifest.json").read_text(encoding="utf-8"))

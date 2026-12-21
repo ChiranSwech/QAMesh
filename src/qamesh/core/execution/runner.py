@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from qamesh.core.config.loader import redact_text
 from qamesh.core.config.models import QAMeshConfig
 from qamesh.core.contracts.engine import (
     EngineAdapter,
@@ -22,7 +23,7 @@ from qamesh.core.contracts.engine import (
     ExecutionRequest,
 )
 from qamesh.core.contracts.notifier import NotificationPayload
-from qamesh.core.events.redaction import redact_event, redact_run, redact_text
+from qamesh.core.events.redaction import redact_event, redact_run
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EventStatus,
@@ -42,6 +43,7 @@ from qamesh.core.execution.locks import SessionLockManager
 from qamesh.core.execution.worker_guard import ACTIVE_WORKER_GUARD
 from qamesh.core.plugins.registry import PluginRegistry
 from qamesh.core.storage.base import RunStore, StorageError
+from qamesh.notifiers.common import NotifierTrigger, should_notify
 
 logger = logging.getLogger("qamesh.runner")
 
@@ -764,7 +766,15 @@ class ExecutionRunner:
                 self._store.update_run(interrupted_run)
             except StorageError:
                 logger.exception("Failed to persist interrupted run state for '%s'", run_id)
-            self._dispatch_notifications(interrupted_run, safe_events)
+            delivery_results = self._dispatch_notifications(interrupted_run, safe_events)
+            interrupted_run = self._attach_notification_results(interrupted_run, delivery_results)
+            if delivery_results:
+                try:
+                    self._store.update_run(interrupted_run)
+                except StorageError:
+                    logger.exception(
+                        "Failed to persist notification results for interrupted run '%s'", run_id
+                    )
             raise
         finally:
             if installed_sigterm and prev_sigterm is not None:
@@ -784,7 +794,13 @@ class ExecutionRunner:
             )
         )
         self._store.update_run(final_run)
-        self._dispatch_notifications(final_run, safe_events)
+        delivery_results = self._dispatch_notifications(final_run, safe_events)
+        final_run = self._attach_notification_results(final_run, delivery_results)
+        if delivery_results:
+            try:
+                self._store.update_run(final_run)
+            except StorageError:
+                logger.exception("Failed to persist notification results for run '%s'", run_id)
         return final_run, safe_events
 
     @staticmethod
@@ -844,22 +860,64 @@ class ExecutionRunner:
         self,
         run: RunRecord,
         events: Sequence[EventSchemaV1],
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         safe_run = redact_run(run)
         events_tuple = tuple(redact_event(ev, sanitize_paths=True) for ev in events)
+        results: list[dict[str, Any]] = []
         for meta in self._registry.list_notifiers():
             cfg = self._config.notifiers.get(meta.name)
             if cfg is None or not cfg.enabled:
                 continue
-            notifier = self._registry.get_notifier(meta.name)
             options = dict(cfg.options)
-            payload = NotificationPayload(
-                run=safe_run,
-                events=events_tuple,
-                config=options,
-            )
+            started_at = datetime.now(UTC)
+            start_time = time.monotonic()
             try:
+                notifier = self._registry.get_notifier(meta.name)
                 notifier.validate_config(options)
-                notifier.notify(payload)
-            except Exception:
-                logger.exception("Notifier '%s' failed; continuing cleanly", meta.name)
+                notify_on = cast(NotifierTrigger, options.get("notify_on", "always"))
+                if should_notify(safe_run, notify_on):
+                    payload = NotificationPayload(
+                        run=safe_run,
+                        events=events_tuple,
+                        config=options,
+                    )
+                    notifier.notify(payload)
+                    status = "sent"
+                else:
+                    status = "skipped_by_policy"
+                result: dict[str, Any] = {
+                    "notifier": meta.name,
+                    "status": status,
+                    "started_at": started_at.isoformat(),
+                    "duration_ms": round((time.monotonic() - start_time) * 1000.0, 3),
+                }
+            except Exception as exc:
+                safe_error = redact_text(str(exc))
+                logger.warning(
+                    "Notifier '%s' failed (%s): %s",
+                    meta.name,
+                    type(exc).__name__,
+                    safe_error,
+                )
+                result = {
+                    "notifier": meta.name,
+                    "status": "failed",
+                    "started_at": started_at.isoformat(),
+                    "duration_ms": round((time.monotonic() - start_time) * 1000.0, 3),
+                    "error_type": type(exc).__name__,
+                    "error": safe_error[:500] or "Notifier failed without an error message.",
+                }
+            results.append(result)
+        return results
+
+    @staticmethod
+    def _attach_notification_results(
+        run: RunRecord,
+        results: Sequence[dict[str, Any]],
+    ) -> RunRecord:
+        """Attach sanitized notifier outcomes to run metadata for reports and consumers."""
+        if not results:
+            return run
+        metadata = dict(run.metadata)
+        metadata["notification_deliveries"] = [dict(result) for result in results]
+        return run.model_copy(update={"metadata": metadata})

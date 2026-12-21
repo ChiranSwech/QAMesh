@@ -72,6 +72,7 @@ from qamesh.core.reporting.intelligence import (
     correlate_root_causes,
     generate_risk_recommendations,
 )
+from qamesh.core.reporting.interoperability import format_junit_xml, format_sarif
 from qamesh.core.reporting.reports import (
     ClusterSeverity,
     CorrelatedEvidence,
@@ -103,6 +104,7 @@ from qamesh.core.reporting.reports import (
     evaluate_quality_readiness,
     format_run_report_markdown,
     format_run_report_text,
+    format_team_summary_markdown,
     format_trace_report_text,
     inspect_failure_event,
     load_run_events,
@@ -195,9 +197,12 @@ __all__ = [
     "correlate_trace_evidence",
     "evaluate_quality_readiness",
     "evaluate_release_gates",
+    "format_junit_xml",
     "format_run_report_html",
     "format_run_report_markdown",
     "format_run_report_text",
+    "format_sarif",
+    "format_team_summary_markdown",
     "format_trace_report_text",
     "generate_risk_recommendations",
     "inspect_failure_event",

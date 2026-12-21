@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling>=1.27.0,<2.0.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qamesh-cloud"
+version = "0.1.0"
+description = "Hosted-service contracts and tenant authorization for QAMesh."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"
+license = { text = "MIT" }
+dependencies = ["qamesh>=0.7.0,<0.8.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qamesh_cloud"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/qamesh_cloud", "README.md", "pyproject.toml"]

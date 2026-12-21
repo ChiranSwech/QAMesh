@@ -64,6 +64,9 @@ jobs:
       - name: Type check with Pyright
         run: uv run pyright
 
+      - name: Build hosted-service foundation package
+        run: uv build services/qamesh-cloud --out-dir dist/qamesh-cloud
+
       - name: Run unit, integration, and contract tests
         run: uv run pytest
 

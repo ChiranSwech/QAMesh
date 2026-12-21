@@ -21,6 +21,7 @@ from qamesh.core.reporting import (
     build_trace_report,
     format_run_report_markdown,
     format_run_report_text,
+    format_team_summary_markdown,
     format_trace_report_text,
 )
 
@@ -133,6 +134,77 @@ def test_build_trace_report_correlates_multiple_runs() -> None:
     rendered = format_trace_report_text(trace_report)
     assert f"QAMesh Trace Correlation: {trace_id}" in rendered
     assert "backend_traceparents=" in rendered
+
+
+def test_team_summary_is_concise_and_escapes_untrusted_markdown() -> None:
+    trace_id = new_trace_id()
+    run = RunRecord(
+        run_id="team-summary-run",
+        project_name="checkout <script>",
+        environment="ci",
+        engines=["api"],
+        status=RunStatus.FAILED,
+        trace_id=trace_id,
+        total_events=1,
+        failed_events=1,
+    )
+    event = EventSchemaV1(
+        run_id=run.run_id,
+        trace_id=trace_id,
+        engine_name="api",
+        layer=LayerType.API,
+        suite_name="checkout",
+        test_case="test_payment",
+        status=EventStatus.FAILED,
+        error=ExecutionError(
+            error_type="AssertionError",
+            message="unexpected <script>| `payload`",
+        ),
+    )
+
+    rendered = format_team_summary_markdown(build_run_report(run, [event]))
+
+    assert "# QAMesh Team Summary" in rendered
+    assert "**Release decision:" in rendered
+    assert "## Top issues" in rendered
+    assert "[Interactive dashboard](index.html)" in rendered
+    assert "checkout" in rendered
+    assert "<script>" not in rendered
+    assert "\\|" in rendered
+    assert "\\`payload\\`" in rendered
+
+
+def test_team_summary_shows_notification_delivery_outcomes() -> None:
+    run = RunRecord(
+        run_id="delivery-summary-run",
+        project_name="checkout",
+        environment="ci",
+        engines=["dummy"],
+        status=RunStatus.PASSED,
+        trace_id=new_trace_id(),
+        metadata={
+            "notification_deliveries": [
+                {"notifier": "slack", "status": "sent"},
+                {
+                    "notifier": "jira",
+                    "status": "failed",
+                    "error": "Transport error: Bearer ***REDACTED***",
+                },
+                {"notifier": "teams", "status": "skipped_by_policy"},
+            ]
+        },
+    )
+
+    report = build_run_report(run, [])
+    rendered = format_team_summary_markdown(report)
+    detailed = format_run_report_markdown(report)
+
+    assert "## Notification delivery" in rendered
+    assert "**slack:** `sent`" in rendered
+    assert "**jira:** `failed`" in rendered
+    assert "**teams:** `skipped by policy`" in rendered
+    assert "## Notification delivery" in detailed
+    assert "**jira:** `failed`" in detailed
 
 
 def test_phase1_readiness_evidence_completeness_and_regression(tmp_path: object) -> None:

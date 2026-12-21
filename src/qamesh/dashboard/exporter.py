@@ -27,7 +27,9 @@ from qamesh.core.reporting import (
     build_trace_report,
     compute_quality_trends,
     correlate_trace_evidence,
+    format_team_summary_markdown,
     inspect_failure_event,
+    load_run_events,
 )
 from qamesh.core.reporting.reports import read_evidence_excerpt
 from qamesh.core.storage import RunStore
@@ -113,7 +115,7 @@ def build_run_detail_payload(
     if run is None:
         return None
 
-    events = store.list_events(run_id)
+    events = load_run_events(store, run)
     report = build_run_report(run, events)
     excerpts: dict[str, Any] = {}
     urls: dict[str, str] = {}
@@ -315,7 +317,7 @@ def export_static_bundle(
     exported_failures = 0
 
     for run in target_runs:
-        events = store.list_events(run.run_id)
+        events = load_run_events(store, run)
         for ev in events:
             for ref in ev.evidence:
                 src = resolve_evidence_file(
@@ -411,6 +413,33 @@ def export_static_bundle(
     standalone_path = resolved_out / "report.html"
     standalone_path.write_text(standalone_html, encoding="utf-8")
 
+    team_summary_path = resolved_out / "summary.md"
+    if target_runs:
+        latest_run = target_runs[0]
+        latest_events = load_run_events(store, latest_run)
+        team_summary = format_team_summary_markdown(build_run_report(latest_run, latest_events))
+    else:
+        team_summary = (
+            "# QAMesh Team Summary\n\nNo QAMesh runs are available in this report bundle yet.\n"
+        )
+    team_summary_path.write_text(team_summary, encoding="utf-8")
+
+    readme_path = resolved_out / "README.md"
+    readme_path.write_text(
+        "# QAMesh team report bundle\n\n"
+        "Start with [summary.md](summary.md) for the release decision and key findings.\n\n"
+        "## Files\n\n"
+        "- [index.html](index.html): interactive report dashboard.\n"
+        "- [report.html](report.html): portable standalone report.\n"
+        "- [data/manifest.json](data/manifest.json): machine-readable overview and history.\n"
+        "- `data/runs/`, `data/traces/`, and `data/failures/`: detailed run and evidence data.\n"
+        "- `artifacts/`: copied evidence files referenced by the report.\n\n"
+        "## Before sharing\n\n"
+        "Review screenshots and traces for personal or sensitive data. Text and JSON evidence "
+        "is redacted where supported; binary image contents are not automatically scrubbed.\n",
+        encoding="utf-8",
+    )
+
     if not assets_bundled:
         (resolved_out / "index.html").write_text(standalone_html, encoding="utf-8")
 
@@ -423,4 +452,6 @@ def export_static_bundle(
         "artifacts_copied": copied_artifacts,
         "index_file": str(resolved_out / "index.html"),
         "standalone_report_file": str(standalone_path),
+        "team_summary_file": str(team_summary_path),
+        "bundle_readme_file": str(readme_path),
     }
