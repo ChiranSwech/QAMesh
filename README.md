@@ -4,7 +4,7 @@
   <img src="docs/assets/qamesh-logo.png" alt="qaMesh" width="540" />
 </a>
 
-<h3>One Unified Execution &amp; Evidence Control Plane for Web, Mobile, API, Accessibility, Performance, and AI Evaluations.</h3>
+<h3>One trustworthy release report across your testing layers.</h3>
 
 *AI-first, not AI-dependent.* Deterministic execution, W3C trace correlation, SQLite persistence, and portable single-file HTML reports—with **zero mandatory AI API keys** or Node.js build steps.
 
@@ -21,16 +21,24 @@
 
 ## Why QAMesh
 
-Modern QA teams juggle fragmented tools—Playwright for browsers, Mobilewright for Android and iOS, `httpx`/`pytest` for APIs, `axe-core` for WCAG, Grafana `k6` for load, and DeepEval/Ragas/Promptfoo for AI evals. Results, screenshots, traces, and metrics live in disconnected silos.
+QAMesh is for QA and engineering teams that run two or more testing layers—web, API, mobile, accessibility, performance, or AI evaluations—and need one trustworthy release report. Results, screenshots, traces, and metrics often live in disconnected silos.
 
 **QAMesh unifies every layer behind one stable execution and evidence model:**
 
 - **Engine-agnostic microkernel:** Every framework plugs in behind an `EngineAdapter` protocol and `pluggy` entry point, emitting immutable `EventSchemaV1` records.
 - **Test apps in any language:** Core runs on Python 3.11+, while testing Java, C#, Node.js, Go, PHP, Ruby, Python, Android, or iOS apps—using YAML, `pytest`, TypeScript Playwright, TypeScript Mobilewright, or `k6` JS.
-- **Cross-layer W3C trace correlation:** One `trace_id` links browser clicks, mobile taps, API calls, and `k6` load traffic end to end via `traceparent`.
+- **W3C trace context:** QAMesh injects `traceparent` into supported requests. End-to-end backend correlation depends on the target service propagating or echoing that context; reports mark confirmed matches.
 - **Self-contained offline HTML reports:** Generate a single `file://`-ready HTML5 report with embedded charts, redacted HTTP exchanges, trace swimlanes, and base64 screenshots—plus an optional live React dashboard.
-- **Built-in enterprise security:** Automatic secret redaction (`***REDACTED***`), fail-closed Host/Origin controls, approval-gated self-healing, and per-device `SessionLock` guards.
-- **IDE AI ready (`qamesh[mcp]`):** Native MCP server exposing deterministic execution, failure clustering, and evidence correlation over `stdio` or `streamable-http`.
+- **Security controls:** Secret redaction for supported text and structured fields, fail-closed Host/Origin controls, configurable screenshot and trace capture, and per-device `SessionLock` guards. Binary screenshots and trace archives can still contain sensitive data.
+- **Opt-in capabilities:** The IDE MCP server (`qamesh[mcp]`), exploratory testing and healing, and third-party plugins are optional additions.
+
+Redaction has clear limits: QAMesh masks supported text and structured secrets, but it does not inspect screenshot pixels, opaque trace archives, or arbitrary application PII. Use failure-only or disabled capture where appropriate and set short CI artifact retention.
+
+| Redacted automatically | Not redacted automatically |
+| :--- | :--- |
+| Supported text logs, headers, tokens, DSNs, URL credentials/query secrets, sensitive JSON keys/values, and displayed artifact paths | Pixels in binary screenshots, Playwright trace ZIP contents, and arbitrary free-text PII in app payloads |
+
+For Playwright, set `capture_screenshot: "on_failure" | "never"` and `capture_trace: "on_failure" | "never"` as needed. Protect remote report access with `--auth-token` and `--allowed-host`, and use short CI artifact retention.
 
 ## Architecture at a Glance
 
@@ -42,7 +50,7 @@ flowchart TB
     Layers --> Schema["EventSchemaV1 & Error Fingerprint"]
     Schema --> Store["SQLite WAL Store (qamesh.db)"]
     Store --> Reports["Standalone HTML · Live Dashboard · Markdown/JSON"]
-    Store --> Notifiers["Slack · MS Teams · Jira · GitHub PR"]
+    Store --> Notifiers["Slack · MS Teams · Jira · GitHub PR/Checks · Xray · TestRail"]
 ```
 
 ## Built-in Ecosystem
@@ -51,12 +59,18 @@ flowchart TB
 | :--- | :--- | :--- |
 | **`playwright`** | `web` | YAML scenarios, `pytest` fixtures, TS bridge, screenshots, traces, `traceparent` |
 | **`mobile`** | `mobile` | Mobilewright dual-mode: pure-Python `mobilecli` WS RPC (17 actions) & TS bridge for Android/iOS |
+| **`appium`** | `mobile` | Runs existing Appium suites through their native command and imports JUnit results |
+| **`cypress`** | `web` | Runs Cypress with its built-in JUnit reporter and normalizes fresh per-spec reports |
+| **`robotframework`** | `core` | Runs Robot Framework and normalizes its xUnit-compatible result report |
+| **`selenium`** | `web` | Runs existing Selenium suites through their native command and imports JUnit results |
 | **`api`** | `api` | Declarative HTTPX chains (`{var}` extract/assert), `pytest` fixture, W3C headers, secret redaction |
 | **`accessibility`** | `accessibility` | `axe-core` / built-in WCAG 2.1 AA, DOM geometry checks (`overlap`, `clipping`, `touch_target`, `rtl`) |
 | **`k6`** | `performance` | Grafana `k6` runner, NDJSON time-series, `TRACEPARENT`, SLA threshold gates |
 | **`evals`** | `ai_eval` | Zero-key deterministic checks plus DeepEval, Ragas, and Promptfoo normalizers |
 | **`explore`** | `exploratory` | `Explore -> Capture -> Compile -> Replay`, Visual QA, approval-gated selector healing |
-| **Notifiers** | `integrations` | Deduplicated **Jira** issues, **Slack** Block Kit, **MS Teams** cards, **GitHub** sticky PR comments |
+| **Notifiers** | `integrations` | Deduplicated **Jira** issues, **Slack** Block Kit, **MS Teams** cards, **GitHub** PR comments and Checks, **Xray**, and **TestRail** result sync |
+
+For Xray and TestRail, `qamesh notifiers check-mappings RUN_ID --notifier testrail|xray` diagnoses local test ID coverage without API calls. `qamesh notifiers testrail create-run` explicitly creates a TestRail run containing only the mapped cases from a stored QAMesh run.
 
 ## Quickstart
 

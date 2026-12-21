@@ -1,6 +1,6 @@
 # QAMesh
 
-**One unified execution and evidence control plane for Web, Mobile, API, Accessibility, Performance, and AI Evaluations.**
+**One trustworthy release report for QA and engineering teams running two or more testing layers.**
 
 *AI-first, not AI-dependent.* Core execution, event normalization, SQLite persistence, and standalone HTML reporting run deterministically with **zero AI API keys** or Node.js build steps required.
 
@@ -8,7 +8,9 @@
 
 ## Why QAMesh?
 
-Teams already use specialized tools—Playwright for web, Mobilewright for Android/iOS, `httpx`/`pytest` for APIs, `axe-core` for WCAG, Grafana `k6` for load testing, and DeepEval/Ragas/Promptfoo for AI evals. QAMesh runs them behind one `qamesh.yaml` config, links them with W3C `trace_id`, saves everything to SQLite, and produces a single self-contained HTML report.
+Teams already use specialized tools for web, API, mobile, accessibility, performance, and AI evaluations. QAMesh brings results from two or more layers into one SQLite-backed history and a self-contained release report. IDE MCP, exploratory testing and healing, and third-party plugins are opt-in capabilities.
+
+QAMesh injects W3C `traceparent` into supported requests. Backend correlation depends on the target service propagating or echoing that context; reports show a `MATCH` only when matching trace context is confirmed.
 
 ```mermaid
 flowchart TB
@@ -18,7 +20,7 @@ flowchart TB
     Layers --> Schema["EventSchemaV1 & Error Fingerprint"]
     Schema --> Store["SQLite WAL Store (qamesh.db)"]
     Store --> Reports["Standalone HTML · Live Dashboard · Markdown/JSON"]
-    Store --> Notifiers["Slack · MS Teams · Jira · GitHub PR"]
+    Store --> Notifiers["Slack · MS Teams · Jira · GitHub PR/Checks · Xray · TestRail"]
 ```
 
 ## Jump Right In
@@ -35,6 +37,10 @@ flowchart TB
 | :--- | :--- | :--- |
 | `playwright` | `web` | YAML scenarios, `pytest` fixtures, or TypeScript Playwright bridge |
 | `mobile` | `mobile` | Native `mobilecli` WebSocket RPC (Android/iOS) or TypeScript Mobilewright bridge |
+| `appium` | `mobile` | Existing Appium suite command with normalized JUnit XML results |
+| `cypress` | `web` | Cypress command with normalized JUnit reports from each spec |
+| `robotframework` | `core` | Robot Framework command with normalized xUnit-compatible results |
+| `selenium` | `web` | Existing Selenium suite command with normalized JUnit XML results |
 | `api` | `api` | Declarative HTTPX runner or `pytest` fixture (`qamesh_httpx_client`) |
 | `accessibility` | `accessibility` | `axe-core` / built-in WCAG 2.1 AA + DOM geometry checks (`overlap`, `clipping`, `touch_target`, `rtl`) |
 | `k6` | `performance` | Grafana `k6` orchestration, NDJSON time-series, SLA threshold gates |

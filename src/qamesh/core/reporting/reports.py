@@ -208,6 +208,21 @@ class TraceReport(StrictSchemaModel):
     evidence_by_kind: dict[str, int]
 
 
+def load_run_events(store: RunStore, run: RunRecord) -> list[EventSchemaV1]:
+    """Load events for a run, expanding optional merged-run lineage deterministically."""
+    lineage = run.metadata.get("merged_from_runs")
+    lineage_values = cast(list[Any], lineage) if isinstance(lineage, list) else []
+    run_ids: list[str] = [item for item in lineage_values if isinstance(item, str)] or [run.run_id]
+    events: list[EventSchemaV1] = []
+    seen: set[str] = set()
+    for run_id in run_ids:
+        for event in store.list_events(run_id):
+            if event.event_id not in seen:
+                seen.add(event.event_id)
+                events.append(event)
+    return events
+
+
 def _summarize_layers(events: Sequence[EventSchemaV1]) -> list[LayerSummary]:
     grouped: dict[LayerType, list[EventSchemaV1]] = defaultdict(list)
     for event in events:

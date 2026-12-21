@@ -105,6 +105,18 @@
       justify-content: space-between;
       gap: 0.85rem;
     }
+    .privacy-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.38rem 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.74rem;
+      background: var(--surface-subtle);
+    }
+    .privacy-note[hidden] { display: none; }
     .brand {
       display: flex;
       align-items: center;
@@ -775,6 +787,10 @@
         <button id="btn-shortcuts" class="btn" type="button" title="Keyboard Shortcuts">?</button>
       </div>
     </div>
+    <div id="privacy-note" class="privacy-note" role="note">
+      <span>Review screenshots and traces for personal or sensitive data before sharing this report.</span>
+      <button id="privacy-note-dismiss" class="btn btn-xs" type="button" aria-label="Dismiss privacy reminder">Dismiss</button>
+    </div>
     <nav class="nav-bar" aria-label="Report sections">
       <div id="nav-tabs" class="nav-inner"></div>
     </nav>
@@ -830,8 +846,15 @@
       function readPayload() {
         const node = document.getElementById("qamesh-report-payload");
         if (!node) return null;
+        const rawPayload = node.textContent || "{}";
+        if (rawPayload.trim() === "__QAMESH_REPORT_JSON__") {
+          return {
+            _template_error:
+              "This is the report template without embedded data. Generate a report with `qamesh report export --single-file`.",
+          };
+        }
         try {
-          return JSON.parse(node.textContent || "{}");
+          return JSON.parse(rawPayload);
         } catch (err) {
           return { _parse_error: String(err) };
         }
@@ -900,6 +923,11 @@
         window.clearTimeout(el._timer);
         el._timer = window.setTimeout(() => el.classList.remove("show"), 2200);
       }
+
+      document.getElementById("privacy-note-dismiss")?.addEventListener("click", () => {
+        const note = document.getElementById("privacy-note");
+        if (note) note.hidden = true;
+      });
 
       function copyText(txt, label) {
         const text = String(txt ?? "");
@@ -2256,6 +2284,10 @@
 
         const root = document.getElementById("app-root");
         if (!root) return;
+        if (DATA._template_error) {
+          root.innerHTML = `<div class="panel"><h3 class="amber">Report Data Missing</h3><p>${esc(DATA._template_error)}</p></div>`;
+          return;
+        }
         if (DATA._parse_error) {
           root.innerHTML = `<div class="panel"><h3 class="rose">Report Data Parse Error</h3><pre class="code-block">${esc(DATA._parse_error)}</pre></div>`;
           return;

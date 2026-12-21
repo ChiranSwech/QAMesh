@@ -79,18 +79,25 @@ Issues = "https://github.com/ChiranSwech/QAMesh/issues"
 [project.entry-points."qamesh.engines"]
 accessibility = "qamesh.engines.accessibility.adapter:AccessibilityEnginePlugin"
 api = "qamesh.engines.api.adapter:ApiEnginePlugin"
+appium = "qamesh.engines.appium.adapter:AppiumEnginePlugin"
+cypress = "qamesh.engines.cypress.adapter:CypressEnginePlugin"
 dummy = "qamesh.engines.dummy.adapter:DummyEnginePlugin"
 evals = "qamesh.engines.evals.adapter:EvalsEnginePlugin"
 explore = "qamesh.engines.explore.adapter:ExplorationEnginePlugin"
 k6 = "qamesh.engines.k6.adapter:K6EnginePlugin"
 mobile = "qamesh.engines.mobilewright.adapter:MobilewrightEnginePlugin"
 playwright = "qamesh.engines.playwright.adapter:PlaywrightEnginePlugin"
+robotframework = "qamesh.engines.robotframework.adapter:RobotFrameworkEnginePlugin"
+selenium = "qamesh.engines.selenium.adapter:SeleniumEnginePlugin"
 
 [project.entry-points."qamesh.notifiers"]
 github = "qamesh.notifiers.github:GitHubPRNotifierPlugin"
+github_checks = "qamesh.notifiers.github_checks:GitHubChecksNotifierPlugin"
 jira = "qamesh.notifiers.jira:JiraNotifierPlugin"
 slack = "qamesh.notifiers.slack:SlackNotifierPlugin"
 teams = "qamesh.notifiers.teams:TeamsNotifierPlugin"
+testrail = "qamesh.notifiers.testrail:TestRailNotifierPlugin"
+xray = "qamesh.notifiers.xray:XrayNotifierPlugin"
 
 [dependency-groups]
 dev = [
@@ -134,9 +141,10 @@ reportMissingTypeStubs = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers -m 'not real_tools'"
+addopts = "-ra --strict-markers -m 'not real_tools and not sandbox_smoke'"
 markers = [
     "contract: reusable EngineAdapter contract verification tests",
     "integration: SQLite and CLI end-to-end integration tests",
     "real_tools: non-stubbed tests invoking real external binaries (k6, pa11y, axe-core, promptfoo, playwright/test)",
+      "sandbox_smoke: opt-in live smoke tests against external suite and test-management sandboxes",
 ]

@@ -73,6 +73,8 @@ nav:
       - Run the 10-Second Demo: en/getting-started/demo.md
   - Test Guides:
       - Web (Playwright): en/guides/web-playwright.md
+      - Selenium & Appium Suites: en/guides/selenium-appium.md
+      - Cypress & Robot Framework: en/guides/cypress-robotframework.md
       - Mobile (Mobilewright): en/guides/mobile-mobilewright.md
       - API (HTTPX & pytest): en/guides/api.md
       - Accessibility (WCAG): en/guides/accessibility.md
@@ -86,6 +88,7 @@ nav:
       - CI/CD & Notifiers: en/reports/ci-and-notifiers.md
   - Reference:
       - Configuration (qamesh.yaml): en/reference/configuration.md
+      - Normalization Contract: en/reference/normalization-contract.md
       - CLI Commands: en/reference/cli.md
       - pytest Fixtures: en/reference/pytest-fixtures.md
       - MCP Server (IDE AI): en/reference/mcp.md

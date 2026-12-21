@@ -8,7 +8,7 @@ import mimetypes
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from qamesh import __version__
 from qamesh.core.config.loader import redact_secrets
@@ -33,6 +33,7 @@ from qamesh.core.reporting.reports import (
     build_trace_report,
     compute_quality_trends,
     correlate_trace_evidence,
+    load_run_events,
     read_evidence_excerpt,
 )
 from qamesh.core.storage.base import RunStore
@@ -290,8 +291,44 @@ def render_standalone_html_payload(
     if _PAYLOAD_PLACEHOLDER not in template:
         raise RuntimeError(f"Standalone report template missing '{_PAYLOAD_PLACEHOLDER}' marker")
     safe_payload = payload if already_redacted else redact_secrets(payload)
+    safe_payload = _deduplicate_standalone_payload(safe_payload)
     encoded = _safe_json_for_script_tag(safe_payload)
     return template.replace(_PAYLOAD_PLACEHOLDER, encoded, 1)
+
+
+def _deduplicate_standalone_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Remove report/trace copies of event summaries represented in the canonical payload."""
+    compact = dict(payload)
+    raw_details = compact.get("run_details")
+    if isinstance(raw_details, dict):
+        details = cast(dict[str, Any], raw_details)
+        for detail in details.values():
+            if not isinstance(detail, dict):
+                continue
+            detail_map = cast(dict[str, Any], detail)
+            raw_report = detail_map.get("report")
+            if isinstance(raw_report, dict):
+                cast(dict[str, Any], raw_report).pop("spans", None)
+    raw_traces = compact.get("traces")
+    if isinstance(raw_traces, dict):
+        traces = cast(dict[str, Any], raw_traces)
+        for trace in traces.values():
+            if not isinstance(trace, dict):
+                continue
+            trace_map = cast(dict[str, Any], trace)
+            raw_report = trace_map.get("trace_report")
+            if isinstance(raw_report, dict):
+                report_map = cast(dict[str, Any], raw_report)
+                keep_spans: Any = report_map.get("spans", [])
+                report_map.clear()
+                report_map["spans"] = keep_spans
+            raw_correlated = trace_map.get("correlated")
+            if isinstance(raw_correlated, dict):
+                correlated_map = cast(dict[str, Any], raw_correlated)
+                layers: Any = correlated_map.get("layers_present", [])
+                correlated_map.clear()
+                correlated_map["layers_present"] = layers
+    return compact
 
 
 def _event_to_synthetic(report: RunReport) -> list[EventSchemaV1]:
@@ -342,26 +379,11 @@ def format_run_report_html(
     trace_id = report.run.trace_id
     trace_report = build_trace_report(trace_id, [report.run], resolved_events)
     trace_payload = {
-        "trace_report": trace_report.model_dump(mode="json"),
+        "trace_report": {
+            "spans": [span.model_dump(mode="json") for span in trace_report.spans],
+        },
         "correlated": {
-            "trace_id": trace_id,
-            "run_ids": [report.run.run_id],
             "layers_present": [ls.layer.value for ls in trace_report.layers],
-            "spans": [sp.model_dump(mode="json") for sp in trace_report.spans],
-            "traceparent_links": [
-                {
-                    "engine": sp.engine_name,
-                    "layer": sp.layer.value,
-                    "test_case": sp.test_case,
-                    "traceparent": sp.traceparent,
-                    "correlated_traceparents": sp.correlated_traceparents,
-                }
-                for sp in trace_report.spans
-            ],
-            "evidence_items": [],
-            "failure_clusters": [
-                cl.model_dump(mode="json") for cl in trace_report.failure_clusters
-            ],
         },
     }
 
@@ -432,7 +454,7 @@ def build_standalone_html_from_store(
 
     total_target_runs = len(target_runs)
     for idx, run in enumerate(target_runs):
-        evs = store.list_events(run.run_id)
+        evs = load_run_events(store, run)
         events_by_run[run.run_id] = evs
         prev_run = target_runs[idx + 1] if idx + 1 < total_target_runs else None
         prev_evs = store.list_events(prev_run.run_id) if prev_run is not None else None
@@ -444,26 +466,31 @@ def build_standalone_html_from_store(
             historical_run_count=total_target_runs,
         )
         excerpts, media_urls = _collect_evidence_bundle(evs, allowed_dirs=allowed_dirs)
+        report_payload = rep.model_dump(mode="json")
+        report_payload.pop("spans", None)
         run_details[run.run_id] = {
-            "report": rep.model_dump(mode="json"),
+            "report": report_payload,
             "events": [redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in evs],
             "evidence_excerpts": excerpts,
             "evidence_urls": media_urls,
         }
-        if run.trace_id not in traces:
-            tr_runs = store.list_runs_by_trace(run.trace_id)
-            tr_events = store.list_events_by_trace(run.trace_id)
-            tr_rep = build_trace_report(run.trace_id, tr_runs, tr_events)
+        relevant_trace_ids = {ev.trace_id for ev in evs} or {run.trace_id}
+        for trace_id in relevant_trace_ids - traces.keys():
+            tr_runs = store.list_runs_by_trace(trace_id)
+            tr_events = store.list_events_by_trace(trace_id)
+            tr_rep = build_trace_report(trace_id, tr_runs, tr_events)
             corr = correlate_trace_evidence(
                 store,
-                trace_id=run.trace_id,
+                trace_id=trace_id,
                 max_excerpt_bytes=16384,
                 root_dir=root_dir,
                 allowed_dirs=allowed_dirs or None,
             )
-            traces[run.trace_id] = {
-                "trace_report": tr_rep.model_dump(mode="json"),
-                "correlated": corr.model_dump(mode="json"),
+            traces[trace_id] = {
+                "trace_report": {
+                    "spans": [span.model_dump(mode="json") for span in tr_rep.spans],
+                },
+                "correlated": {"layers_present": corr.layers_present},
             }
 
     if target_outside_recent:

@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import glob
+import hashlib
 import importlib.util
 import json
+import os
 import platform
 import shutil
 import sys
+import uuid
 import webbrowser
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -25,6 +30,10 @@ from qamesh.core.config import (
     redact_text,
 )
 from qamesh.core.events import (
+    EventSchemaV1,
+    EvidenceKind,
+    EvidenceRef,
+    RunRecord,
     RunStatus,
     format_traceparent,
     is_valid_span_id,
@@ -40,6 +49,8 @@ from qamesh.core.execution import (
     ExecutionRunnerError,
     PermissionDeniedError,
 )
+from qamesh.core.importers import ImportContext, build_importer_registry
+from qamesh.core.importers.base import ImportErrorBase
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
 from qamesh.core.reporting import (
@@ -51,9 +62,15 @@ from qamesh.core.reporting import (
     format_run_report_markdown,
     format_run_report_text,
     format_trace_report_text,
+    load_run_events,
     select_risk_based_tests,
 )
 from qamesh.core.storage import SQLiteStore, StorageError
+from qamesh.core.storage.merge import merge_databases
+from qamesh.core.storage.prune import prune_runs
+from qamesh.notifiers.common import NotifierDeliveryError
+from qamesh.notifiers.test_management import check_mappings, resolve_external_id
+from qamesh.notifiers.testrail import TestRailCredentials, create_testrail_run
 
 app = typer.Typer(
     name="qamesh",
@@ -63,6 +80,7 @@ app = typer.Typer(
 )
 engines_app = typer.Typer(help="Discover and inspect registered QAMesh engine adapters.")
 notifiers_app = typer.Typer(help="Discover and inspect registered QAMesh notification plugins.")
+testrail_app = typer.Typer(help="Create and manage explicit TestRail run setup actions.")
 runs_app = typer.Typer(help="Inspect persisted test runs, reports, and cross-layer traces.")
 plan_app = typer.Typer(help="Generate deterministic and risk-based execution plans.")
 plugin_app = typer.Typer(help="Scaffold and inspect external QAMesh plugins.")
@@ -80,6 +98,7 @@ explore_app = typer.Typer(
 )
 app.add_typer(engines_app, name="engines")
 app.add_typer(notifiers_app, name="notifiers")
+notifiers_app.add_typer(testrail_app, name="testrail")
 app.add_typer(runs_app, name="runs")
 app.add_typer(plan_app, name="plan")
 app.add_typer(plugin_app, name="plugin")
@@ -92,6 +111,14 @@ _REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html"}
 
 def _print_json(payload: Any) -> None:
     typer.echo(json.dumps(payload, indent=2, default=str))
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _load_runtime(
@@ -400,6 +427,196 @@ def list_notifiers_cmd(
         typer.echo(f"{meta.name} (v{meta.version}) - {meta.description}")
 
 
+@notifiers_app.command("check-mappings")
+def check_notifier_mappings_cmd(
+    run_id: Annotated[str, typer.Argument(help="Persisted QAMesh run ID to inspect.")],
+    notifier: Annotated[
+        Literal["testrail", "xray"],
+        typer.Option("--notifier", help="Test-management notifier whose mappings to check."),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit mapping diagnostics as JSON."),
+    ] = False,
+) -> None:
+    """Check stored test IDs, unmapped cases, duplicates, and TestRail ID syntax locally."""
+    store: SQLiteStore | None = None
+    try:
+        cfg = load_config(config_path=config)
+        notifier_cfg = cfg.notifiers.get(notifier)
+        if notifier_cfg is None:
+            raise ValueError(f"Notifier '{notifier}' is not configured in qamesh.yaml")
+        options = notifier_cfg.options
+        if notifier == "testrail":
+            direct_key, map_key, integer_ids = "testrail_case_id", "case_id_map", True
+        else:
+            direct_key, map_key, integer_ids = "xray_test_key", "test_key_map", False
+        id_map = options.get(map_key, {})
+        if not isinstance(id_map, dict):
+            raise ValueError(f"notifiers.{notifier}.options.{map_key} must be a mapping")
+
+        store = SQLiteStore(cfg.storage.sqlite_path)
+        store.initialize()
+        run_record = store.get_run(run_id)
+        if run_record is None:
+            raise ValueError(f"QAMesh run '{run_id}' was not found")
+        diagnostics = check_mappings(
+            store.list_events(run_id),
+            direct_metadata_key=direct_key,
+            id_map=id_map,
+            require_integer_ids=integer_ids,
+        )
+        report = {"notifier": notifier, "run_id": run_id, **diagnostics}
+    except (ConfigError, StorageError, ValueError) as exc:
+        typer.echo(f"Mapping check failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    if json_output:
+        _print_json(report)
+    else:
+        readiness = "READY" if diagnostics["ready"] else "NOT READY"
+        typer.echo(f"{notifier} mapping check for run {run_id}: {readiness}")
+        typer.echo(
+            f"  events={diagnostics['total_events']} mapped={diagnostics['mapped_events']} "
+            f"unmapped={len(diagnostics['unmapped_tests'])} "
+            f"duplicates={len(diagnostics['duplicate_external_ids'])} "
+            f"invalid_ids={len(diagnostics['invalid_integer_ids'])}"
+        )
+        for test_case in diagnostics["unmapped_tests"]:
+            typer.echo(f"  unmapped: {test_case}")
+        for external_id, tests in diagnostics["duplicate_external_ids"].items():
+            typer.echo(f"  duplicate ID {external_id}: {', '.join(tests)}")
+        for test_case, external_id in diagnostics["invalid_integer_ids"].items():
+            typer.echo(f"  invalid TestRail case ID for {test_case}: {external_id}")
+
+    if not diagnostics["ready"]:
+        raise typer.Exit(code=1)
+
+
+@testrail_app.command("create-run")
+def create_testrail_run_cmd(
+    qamesh_run_id: Annotated[
+        str,
+        typer.Option("--qamesh-run-id", help="Stored QAMesh run whose mapped cases to include."),
+    ],
+    project_id: Annotated[int, typer.Option("--project-id", min=1)],
+    suite_id: Annotated[int, typer.Option("--suite-id", min=1)],
+    name: Annotated[
+        str | None,
+        typer.Option("--name", help="TestRail run title; defaults to the QAMesh project and run."),
+    ] = None,
+    description: Annotated[
+        str | None,
+        typer.Option("--description", help="Optional TestRail run description."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit the created run ID and selected cases as JSON."),
+    ] = False,
+) -> None:
+    """Create a TestRail run for explicitly mapped cases from one stored QAMesh run."""
+    store: SQLiteStore | None = None
+    try:
+        cfg = load_config(config_path=config)
+        notifier_cfg = cfg.notifiers.get("testrail")
+        if notifier_cfg is None:
+            raise ValueError("Notifier 'testrail' is not configured in qamesh.yaml")
+        raw_options = notifier_cfg.options
+        credentials = TestRailCredentials.model_validate(
+            {
+                key: raw_options[key]
+                for key in ("base_url", "username", "api_key", "timeout_seconds")
+                if key in raw_options
+            }
+        )
+        case_id_map = raw_options.get("case_id_map", {})
+        if not isinstance(case_id_map, dict):
+            raise ValueError("notifiers.testrail.options.case_id_map must be a mapping")
+
+        store = SQLiteStore(cfg.storage.sqlite_path)
+        store.initialize()
+        run_record = store.get_run(qamesh_run_id)
+        if run_record is None:
+            raise ValueError(f"QAMesh run '{qamesh_run_id}' was not found")
+        events = store.list_events(qamesh_run_id)
+        diagnostics = check_mappings(
+            events,
+            direct_metadata_key="testrail_case_id",
+            id_map=case_id_map,
+            require_integer_ids=True,
+        )
+        if not diagnostics["ready"]:
+            report = {"created": False, "run_id": qamesh_run_id, **diagnostics}
+            if json_output:
+                _print_json(report)
+            else:
+                typer.echo("TestRail run not created because mappings are not ready.", err=True)
+                typer.echo(json.dumps(diagnostics, indent=2, default=str), err=True)
+            raise typer.Exit(code=1)
+
+        case_ids = sorted(
+            {
+                int(
+                    resolve_external_id(
+                        event,
+                        direct_metadata_key="testrail_case_id",
+                        id_map=case_id_map,
+                    )
+                    or "0"
+                )
+                for event in events
+            }
+        )
+        selected_suites = sorted({event.suite_name for event in events})
+        run_name = name or f"QAMesh {run_record.project_name} {qamesh_run_id}"
+        run_description = description or (
+            f"QAMesh run {qamesh_run_id}; environment {run_record.environment}; "
+            f"trace {run_record.trace_id}; suites {', '.join(selected_suites)}"
+        )
+        testrail_run_id = create_testrail_run(
+            credentials,
+            project_id=project_id,
+            suite_id=suite_id,
+            name=run_name,
+            description=run_description,
+            case_ids=case_ids,
+        )
+    except (ConfigError, StorageError, ValueError, NotifierDeliveryError) as exc:
+        typer.echo(f"TestRail run creation failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+
+    report = {
+        "created": True,
+        "qamesh_run_id": qamesh_run_id,
+        "testrail_run_id": testrail_run_id,
+        "project_id": project_id,
+        "suite_id": suite_id,
+        "name": run_name,
+        "case_ids": case_ids,
+    }
+    if json_output:
+        _print_json(report)
+    else:
+        typer.echo(
+            f"Created TestRail run {testrail_run_id} with {len(case_ids)} mapped cases. "
+            "Set notifiers.testrail.options.run_id to this ID to publish results."
+        )
+
+
 @app.command()
 def run(
     engine: Annotated[
@@ -540,6 +757,181 @@ def run(
         raise typer.Exit(code=2)
 
 
+@app.command("import")
+def import_results_cmd(
+    format_name: Annotated[
+        str,
+        typer.Option("--format", help="Result format: junit or trx."),
+    ],
+    inputs: Annotated[
+        list[str],
+        typer.Option("--input", help="Input file or glob; repeat to add more patterns."),
+    ],
+    suite: Annotated[str, typer.Option("--suite", help="Logical suite name.")],
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Stable run ID (defaults to CI_RUN_ID or a new ID)."),
+    ] = None,
+    max_file_size_mb: Annotated[
+        int,
+        typer.Option("--max-file-size-mb", min=1, max=500, help="Maximum XML file size."),
+    ] = 50,
+    attach_source: Annotated[
+        bool,
+        typer.Option("--attach-source", help="Attach each original report as evidence."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate and count results without writing SQLite."),
+    ] = False,
+    no_fail_on_test_failure: Annotated[
+        bool,
+        typer.Option(
+            "--no-fail-on-test-failure",
+            help="Return success even when imported tests failed or errored.",
+        ),
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+) -> None:
+    """Import JUnit XML or .NET TRX results into the QAMesh SQLite history."""
+    store: SQLiteStore | None = None
+    try:
+        if not inputs:
+            raise ImportErrorBase("At least one --input is required")
+        cfg = load_config(config_path=config)
+        importer = build_importer_registry().get(format_name)
+        matched: list[Path] = []
+        for pattern in inputs:
+            raw_path = Path(pattern)
+            candidates = (
+                [str(raw_path)] if raw_path.is_file() else glob.glob(pattern, recursive=True)
+            )
+            matched.extend(Path(item) for item in candidates if Path(item).is_file())
+        source_files = sorted({item.resolve() for item in matched}, key=lambda item: str(item))
+        if not source_files:
+            raise ImportErrorBase("No input files matched the supplied --input pattern(s)")
+
+        effective_run_id = (run_id or os.environ.get("CI_RUN_ID") or uuid.uuid4().hex).strip()
+        if not effective_run_id:
+            raise ImportErrorBase("--run-id must not be empty")
+        if not suite.strip():
+            raise ImportErrorBase("--suite must not be empty")
+        context = ImportContext(
+            run_id=effective_run_id,
+            trace_id=hashlib.sha256(effective_run_id.encode("utf-8")).hexdigest()[:32],
+            project_name=cfg.project_name,
+            environment=cfg.environment,
+            suite_name=suite,
+            max_file_size=max_file_size_mb * 1024 * 1024,
+        )
+        events: list[EventSchemaV1] = []
+        workspace = (config.resolve().parent if config is not None else Path.cwd()).resolve()
+        for source in source_files:
+            result = importer.parse(source, context)
+            parsed_events = result.events
+            if attach_source:
+                try:
+                    source.relative_to(workspace)
+                except ValueError as exc:
+                    raise ImportErrorBase(
+                        f"--attach-source requires inputs inside the workspace: {source}"
+                    ) from exc
+                digest = _sha256_file(source)
+                source_media_type = (
+                    "application/xml"
+                    if format_name.lower() == "junit"
+                    else "application/vnd.microsoft.visualstudio.testresults.trx"
+                )
+                parsed_events = [
+                    event.model_copy(
+                        update={
+                            "evidence": [
+                                *event.evidence,
+                                EvidenceRef(
+                                    evidence_id=hashlib.sha256(
+                                        f"{event.event_id}:source:{digest}".encode()
+                                    ).hexdigest()[:32],
+                                    kind=EvidenceKind.ARTIFACT,
+                                    path=str(source),
+                                    media_type=source_media_type,
+                                    sha256=digest,
+                                    description=f"Original {format_name.upper()} report",
+                                    metadata={"imported_from": format_name.lower()},
+                                ),
+                            ]
+                        }
+                    )
+                    for event in parsed_events
+                ]
+            events.extend(parsed_events)
+        if not events:
+            raise ImportErrorBase("No test events were parsed")
+
+        now = datetime.now(UTC)
+        started = min(event.started_at for event in events)
+        ended = max(event.ended_at for event in events)
+        errors = sum(event.status.value == "error" for event in events)
+        failures = sum(event.status.value == "failed" for event in events)
+        skipped = sum(event.status.value == "skipped" for event in events)
+        run_status = (
+            RunStatus.ERROR if errors else (RunStatus.FAILED if failures else RunStatus.PASSED)
+        )
+        imported_run = RunRecord(
+            run_id=effective_run_id,
+            project_name=cfg.project_name,
+            environment=cfg.environment,
+            engines=[importer.format_name],
+            status=run_status,
+            trace_id=context.trace_id,
+            started_at=started,
+            ended_at=ended if ended >= started else now,
+            duration_ms=round(max(0.0, (ended - started).total_seconds() * 1000.0), 3),
+            total_events=len(events),
+            passed_events=sum(event.status.value == "passed" for event in events),
+            failed_events=failures,
+            skipped_events=skipped,
+            error_events=errors,
+            metadata={
+                "imported_from": importer.format_name,
+                "source_files": len(source_files),
+                "suite": suite,
+            },
+        )
+        if dry_run:
+            typer.echo(
+                f"Validated {len(source_files)} {importer.format_name} file(s): "
+                f"{len(events)} events, passed={imported_run.passed_events}, "
+                f"failed={failures}, error={errors}, skipped={skipped}, "
+                f"warn={sum(event.status.value == 'warn' for event in events)}."
+            )
+        else:
+            store = SQLiteStore(cfg.storage.sqlite_path)
+            store.initialize()
+            existing = store.get_run(effective_run_id)
+            if existing is None:
+                store.create_run(imported_run)
+            else:
+                store.update_run(imported_run)
+            store.save_events(events, upsert=True)
+            typer.echo(
+                f"Imported {len(events)} event(s) from {len(source_files)} file(s) "
+                f"into run {effective_run_id}: passed={imported_run.passed_events}, "
+                f"failed={failures}, error={errors}, skipped={skipped}, "
+                f"warn={sum(event.status.value == 'warn' for event in events)}."
+            )
+    except (ConfigError, StorageError, ImportErrorBase, ValueError, OSError) as exc:
+        typer.echo(f"Import failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if store is not None:
+            store.close()
+    if not dry_run and not no_fail_on_test_failure and (failures or errors):
+        raise typer.Exit(code=1)
+
+
 @runs_app.command("list")
 def list_runs_cmd(
     limit: Annotated[
@@ -585,6 +977,96 @@ def list_runs_cmd(
             f"total={r.total_events} passed={r.passed_events} failed={r.failed_events} "
             f"started={r.started_at.isoformat()}"
         )
+
+
+@runs_app.command("merge")
+def merge_runs_cmd(
+    input_patterns: Annotated[
+        list[str],
+        typer.Option("--input", help="Shard SQLite file or glob; repeat for more patterns."),
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Merged SQLite database path.")],
+    suite: Annotated[str, typer.Option("--suite", help="Merged release suite label.")],
+    combined_run: Annotated[
+        bool,
+        typer.Option(
+            "--combined-run",
+            help="Create an umbrella RunRecord while preserving every shard run.",
+        ),
+    ] = False,
+) -> None:
+    """Validate shard stores and atomically merge runs, events, and evidence."""
+    try:
+        paths: list[Path] = []
+        for pattern in input_patterns:
+            candidate = Path(pattern)
+            matches = (
+                [str(candidate)] if candidate.is_file() else glob.glob(pattern, recursive=True)
+            )
+            paths.extend(Path(item) for item in matches if Path(item).is_file())
+        result = merge_databases(paths, out, suite=suite, combined_run=combined_run)
+    except (StorageError, OSError, ValueError) as exc:
+        typer.echo(f"Merge failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(
+        f"Merged {len(paths)} shard database(s) into {out}: "
+        f"{result['runs']} runs, {result['events']} events, {result['artifacts']} evidence files."
+    )
+    if result.get("combined_run_id"):
+        typer.echo(f"Combined run: {result['combined_run_id']}")
+
+
+@runs_app.command("prune")
+def prune_runs_cmd(
+    keep_last: Annotated[
+        int,
+        typer.Option("--keep-last", min=0, help="Always keep this many newest runs."),
+    ] = 30,
+    max_age_days: Annotated[
+        int,
+        typer.Option("--max-age-days", min=0, help="Keep runs newer than this many days."),
+    ] = 30,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run/--apply", help="Preview (default) or apply retention cleanup."),
+    ] = True,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+) -> None:
+    """Preview or apply run and orphaned artifact retention."""
+    try:
+        cfg = load_config(config_path=config)
+        root = config.resolve().parent if config is not None else Path.cwd()
+        artifacts = cfg.execution.artifacts_dir
+        if not artifacts.is_absolute():
+            artifacts = root / artifacts
+        summary = prune_runs(
+            cfg.storage.sqlite_path
+            if cfg.storage.sqlite_path.is_absolute()
+            else root / cfg.storage.sqlite_path,
+            artifacts_dir=artifacts,
+            keep_last=keep_last,
+            max_age_days=max_age_days,
+            dry_run=dry_run,
+        )
+    except (ConfigError, StorageError, OSError, ValueError) as exc:
+        typer.echo(f"Prune failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    action = "Would remove" if dry_run else "Removed"
+    typer.echo(
+        f"{action} {summary['runs']} run(s), {summary['events']} event(s), "
+        f"and {summary['artifact_dirs']} artifact directory(ies)."
+    )
+    run_ids = summary.get("run_ids")
+    if isinstance(run_ids, list):
+        for run_id in run_ids:
+            typer.echo(f"run: {run_id}")
+    artifact_paths = summary.get("artifact_paths")
+    if isinstance(artifact_paths, list):
+        for path in artifact_paths:
+            typer.echo(f"artifact directory: {path}")
 
 
 @runs_app.command("recover")
@@ -658,7 +1140,7 @@ def show_run_cmd(
         if run_record is None:
             typer.echo(f"Run '{run_id}' not found.", err=True)
             raise typer.Exit(code=2)
-        events = store.list_events(run_id)
+        events = load_run_events(store, run_record)
     except (ConfigError, StorageError) as exc:
         typer.echo(f"Failed to load run '{run_id}': {redact_text(str(exc))}", err=True)
         raise typer.Exit(code=2) from exc
@@ -747,7 +1229,7 @@ def report_run_cmd(
         if run_record is None:
             typer.echo(f"Run '{run_id}' not found.", err=True)
             raise typer.Exit(code=2)
-        events = store.list_events(run_id)
+        events = load_run_events(store, run_record)
         run_report = build_run_report(run_record, events)
         root_dir = config.resolve().parent if config is not None else Path.cwd()
         rendered = _render_report(

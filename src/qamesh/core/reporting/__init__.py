@@ -105,6 +105,7 @@ from qamesh.core.reporting.reports import (
     format_run_report_text,
     format_trace_report_text,
     inspect_failure_event,
+    load_run_events,
 )
 
 __all__ = [
@@ -200,6 +201,7 @@ __all__ = [
     "format_trace_report_text",
     "generate_risk_recommendations",
     "inspect_failure_event",
+    "load_run_events",
     "render_standalone_html_payload",
     "select_risk_based_tests",
 ]
