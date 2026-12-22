@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import threading
+from datetime import UTC, datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -17,14 +18,159 @@ from typer.testing import CliRunner
 
 from qamesh.cli.app import app
 from qamesh.core.config import ExecutionConfig, QAMeshConfig, StorageConfig
-from qamesh.core.events import EvidenceKind
+from qamesh.core.events import (
+    EventSchemaV1,
+    EventStatus,
+    EvidenceKind,
+    LayerType,
+    RunRecord,
+    RunStatus,
+)
+from qamesh.core.events.schema_v1 import new_trace_id
 from qamesh.core.execution import ExecutionRunner
 from qamesh.core.plugins import PluginRegistry
 from qamesh.core.storage import SQLiteStore
 from qamesh.dashboard import create_dashboard_server
+from qamesh.dashboard import exporter as dashboard_exporter
 
 cli_runner = CliRunner()
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+
+
+@pytest.mark.integration
+def test_dashboard_run_api_uses_cursor_pages_and_database_filters(
+    tmp_path: Path,
+    phase1_registry: PluginRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "data" / "paged.db"
+    artifact_path = tmp_path / "artifacts"
+    cfg = QAMeshConfig(
+        project_name="paged-dashboard",
+        environment="test",
+        storage=StorageConfig(sqlite_path=db_path),
+        execution=ExecutionConfig(artifacts_dir=artifact_path),
+    )
+    run_id = "paged-run"
+    trace_id = new_trace_id()
+    started = datetime.now(UTC)
+    run = RunRecord(
+        run_id=run_id,
+        project_name=cfg.project_name,
+        environment=cfg.environment,
+        engines=["dummy"],
+        status=RunStatus.PASSED,
+        trace_id=trace_id,
+        started_at=started,
+        ended_at=started + timedelta(seconds=3),
+        total_events=3,
+        passed_events=3,
+    )
+    events = [
+        EventSchemaV1(
+            run_id=run_id,
+            trace_id=trace_id,
+            engine_name="dummy",
+            layer=layer,
+            suite_name="paged-suite",
+            test_case=f"test_{layer.value}",
+            status=EventStatus.PASSED,
+            started_at=started + timedelta(seconds=index),
+            ended_at=started + timedelta(seconds=index, milliseconds=1),
+            duration_ms=1,
+            owner="payments",
+        )
+        for index, layer in enumerate((LayerType.API, LayerType.WEB, LayerType.API))
+    ]
+    store = SQLiteStore(db_path)
+    store.initialize()
+    store.create_run(run)
+    store.save_events(events)
+    plan = (
+        store._connection()
+        .execute(
+            "EXPLAIN QUERY PLAN SELECT * FROM events WHERE run_id = ? "
+            "ORDER BY started_at ASC, event_id ASC LIMIT ?",
+            (run_id, 1),
+        )
+        .fetchall()
+    )
+    assert any("idx_events_run_started_event" in str(row[3]) for row in plan)
+    aggregate = store.get_run_aggregate_summary(run_id)
+    assert sum(item["total"] for item in aggregate["layers"]) == 3
+    assert aggregate["event_facets"]["owners"] == ["payments"]
+    store.close()
+
+    server = create_dashboard_server(
+        cfg,
+        host="127.0.0.1",
+        port=0,
+        root_dir=tmp_path,
+        registry=phase1_registry,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        detail_response = httpx.get(f"{server.url}/api/runs/{run_id}?limit=1", timeout=5.0)
+        assert detail_response.status_code == 200
+        detail = detail_response.json()
+        assert len(detail["events"]) == 1
+        assert detail["event_page"]["total_count"] == 3
+        assert detail["event_page"]["next_cursor"]
+        assert detail["report"]["spans"] == []
+        assert detail["event_facets"]["layers"] == ["api", "web"]
+        monkeypatch.setattr(dashboard_exporter, "LARGE_RUN_AGGREGATE_THRESHOLD", 3)
+        aggregate_detail_response = httpx.get(
+            f"{server.url}/api/runs/{run_id}?limit=1", timeout=5.0
+        )
+        assert aggregate_detail_response.status_code == 200
+        aggregate_detail = aggregate_detail_response.json()
+        assert aggregate_detail["report_scope"] == "aggregate"
+        assert aggregate_detail["report"]["spans"] == []
+        assert aggregate_detail["report"]["layers"]
+        assert sum(layer["total"] for layer in aggregate_detail["report"]["layers"]) == 3
+        assert len(aggregate_detail["events"]) == 1
+        assert aggregate_detail["event_facets"]["owners"] == ["payments"]
+        focused = httpx.get(
+            f"{server.url}/api/runs/{run_id}",
+            params={"limit": 100, "event_id": events[1].event_id},
+            timeout=5.0,
+        )
+        assert focused.status_code == 200
+        assert focused.json()["focus_event_id"] == events[1].event_id
+        assert [item["event_id"] for item in focused.json()["events"]] == [events[1].event_id]
+        assert (
+            httpx.get(
+                f"{server.url}/api/runs/{run_id}?limit=1&cursor=broken", timeout=5.0
+            ).status_code
+            == 400
+        )
+
+        page_response = httpx.get(
+            f"{server.url}/api/runs/{run_id}/events",
+            params={"limit": 10, "layer": "web", "owner": "payments"},
+            timeout=5.0,
+        )
+        assert page_response.status_code == 200
+        page = page_response.json()
+        assert len(page["events"]) == 1
+        assert page["events"][0]["layer"] == "web"
+        assert page["event_page"]["total_count"] == 1
+        assert (
+            httpx.get(
+                f"{server.url}/api/runs/{run_id}/events",
+                params={"limit": 1, "layer": "web", "cursor": detail["event_page"]["next_cursor"]},
+                timeout=5.0,
+            ).status_code
+            == 400
+        )
+        assert (
+            httpx.get(f"{server.url}/api/runs/{run_id}?limit=1001", timeout=5.0).status_code == 400
+        )
+    finally:
+        server.shutdown()
+        server.close()
+        thread.join(timeout=5)
 
 
 def _seed_cross_layer_run(
@@ -200,6 +346,35 @@ def test_dashboard_server_api_evidence_and_live_ui(
         run_detail = httpx.get(f"{server.url}/api/runs/{run_id}", timeout=5.0)
         assert run_detail.status_code == 200
         assert len(run_detail.json()["events"]) == 3
+        paged_detail = httpx.get(
+            f"{server.url}/api/runs/{run_id}?limit=1",
+            timeout=5.0,
+        )
+        assert paged_detail.status_code == 200
+        first_page = paged_detail.json()
+        assert len(first_page["events"]) == 1
+        assert first_page["event_page"]["total_count"] == 3
+        assert first_page["event_page"]["next_cursor"]
+        assert first_page["report"]["spans"] == []
+        assert first_page["event_facets"]["layers"] == ["api", "web"]
+        second_page = httpx.get(
+            f"{server.url}/api/runs/{run_id}/events?limit=1&cursor="
+            f"{first_page['event_page']['next_cursor']}",
+            timeout=5.0,
+        )
+        assert second_page.status_code == 200
+        assert len(second_page.json()["events"]) == 1
+        assert second_page.json()["event_page"]["total_count"] == 3
+        assert "evidence_excerpts" in second_page.json()
+        filtered_page = httpx.get(
+            f"{server.url}/api/runs/{run_id}/events?limit=10&layer=web",
+            timeout=5.0,
+        )
+        assert filtered_page.status_code == 200
+        assert all(event["layer"] == "web" for event in filtered_page.json()["events"])
+        assert (
+            httpx.get(f"{server.url}/api/runs/{run_id}?limit=1001", timeout=5.0).status_code == 400
+        )
 
         trace_detail = httpx.get(f"{server.url}/api/traces/{trace_id}", timeout=5.0)
         assert trace_detail.status_code == 200

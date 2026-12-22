@@ -16,6 +16,8 @@ from qamesh.core.config.models import (
     PermissionProfile,
     ProviderInstanceConfig,
     QAMeshConfig,
+    ReportBrandingConfig,
+    ReportColumnConfig,
     StorageConfig,
 )
 
@@ -29,6 +31,8 @@ __all__ = [
     "PermissionProfile",
     "ProviderInstanceConfig",
     "QAMeshConfig",
+    "ReportBrandingConfig",
+    "ReportColumnConfig",
     "StorageConfig",
     "find_config_file",
     "load_config",

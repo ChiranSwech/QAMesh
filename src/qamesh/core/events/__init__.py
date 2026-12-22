@@ -1,5 +1,6 @@
 """Versioned event and evidence models for QAMesh."""
 
+from qamesh.core.events.provenance import detect_run_provenance
 from qamesh.core.events.redaction import (
     redact_event,
     redact_evidence_ref,
@@ -16,6 +17,7 @@ from qamesh.core.events.schema_v1 import (
     EvidenceRef,
     ExecutionError,
     LayerType,
+    RunProvenance,
     RunRecord,
     RunStatus,
     compute_error_fingerprint,
@@ -48,10 +50,12 @@ __all__ = [
     "EvidenceRef",
     "ExecutionError",
     "LayerType",
+    "RunProvenance",
     "RunRecord",
     "RunStatus",
     "TraceContext",
     "compute_error_fingerprint",
+    "detect_run_provenance",
     "extract_origin",
     "extract_traceparent",
     "format_traceparent",

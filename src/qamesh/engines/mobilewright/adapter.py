@@ -541,7 +541,7 @@ class MobilewrightEngineAdapter:
                 log_hint = f" (log: {log_path})" if log_path is not None else ""
                 raise TimeoutError(
                     f"mobilecli daemon did not become ready at '{redact_text(opts.ws_url)}' "
-                    f"({host}:{port}) within {effective_wait:.2f}s "
+                    f"({host}:{port}) before its {effective_wait:.2f}s readiness deadline "
                     f"(last probe: {redact_text(last_reason)}){log_hint}"
                 )
 
@@ -623,12 +623,12 @@ class MobilewrightEngineAdapter:
                         )
                         if (
                             ev.error is not None
-                            and ev.error.error_type == "MobileCLITransportError"
+                            and ev.error.error_type in {"MobileCLITransportError", "TimeoutError"}
                             and daemon_proc is not None
                             and not context.cancel_event.is_set()
                         ):
                             with suppress(subprocess.TimeoutExpired):
-                                daemon_proc.wait(timeout=0.15)
+                                daemon_proc.wait(timeout=0.5)
                             daemon_rc = daemon_proc.poll()
                             if daemon_rc is not None and daemon_rc != 0:
                                 if daemon_drain is not None:

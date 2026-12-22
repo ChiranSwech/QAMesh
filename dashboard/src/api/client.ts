@@ -1,4 +1,9 @@
-import type { DashboardOverview, RunDetailPayload, TraceDetailPayload } from "./types";
+import type {
+  DashboardOverview,
+  RunDetailPayload,
+  RunEventFilters,
+  TraceDetailPayload,
+} from "./types";
 
 export type DataSourceMode = "live" | "static";
 
@@ -88,11 +93,36 @@ export class DashboardClient {
     }
   }
 
-  async loadRunDetail(runId: string): Promise<RunDetailPayload> {
+  async loadRunDetail(runId: string, focusEventId?: string): Promise<RunDetailPayload> {
     if (this.mode === "static") {
       return fetchJson<RunDetailPayload>(`./data/runs/${encodeURIComponent(runId)}.json`, null);
     }
-    return fetchJson<RunDetailPayload>(`/api/runs/${encodeURIComponent(runId)}`, this.token);
+    const params = new URLSearchParams({ limit: "100" });
+    if (focusEventId) params.set("event_id", focusEventId);
+    return fetchJson<RunDetailPayload>(
+      `/api/runs/${encodeURIComponent(runId)}?${params.toString()}`,
+      this.token
+    );
+  }
+
+  async loadRunEventPage(
+    runId: string,
+    cursor: string | null,
+    filters: RunEventFilters
+  ): Promise<Pick<RunDetailPayload, "events" | "event_page" | "evidence_excerpts" | "evidence_urls">> {
+    const params = new URLSearchParams({ limit: "100" });
+    if (cursor) params.set("cursor", cursor);
+    for (const [key, values] of Object.entries(filters)) {
+      if (Array.isArray(values)) {
+        values.forEach((value) => params.append(key, value));
+      } else if (values) {
+        params.set(key, values);
+      }
+    }
+    return fetchJson(
+      `/api/runs/${encodeURIComponent(runId)}/events?${params.toString()}`,
+      this.token
+    );
   }
 
   async loadTraceDetail(traceId: string): Promise<TraceDetailPayload> {

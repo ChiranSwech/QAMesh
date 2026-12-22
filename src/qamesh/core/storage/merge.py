@@ -19,6 +19,7 @@ from qamesh.core.events import (
     EvidenceRef,
     ExecutionError,
     LayerType,
+    RunProvenance,
     RunRecord,
     RunStatus,
 )
@@ -42,6 +43,7 @@ _RUN_COLUMNS = (
     "skipped_events",
     "error_events",
     "metadata_json",
+    "provenance_json",
 )
 _EVENT_COLUMNS = (
     "event_id",
@@ -65,6 +67,9 @@ _EVENT_COLUMNS = (
     "error_fingerprint",
     "tags_json",
     "metadata_json",
+    "test_id",
+    "retry_attempt",
+    "dimensions_json",
 )
 _EVIDENCE_COLUMNS = (
     "evidence_id",
@@ -99,6 +104,11 @@ def _run_from_row(row: sqlite3.Row) -> RunRecord:
         skipped_events=int(row["skipped_events"]),
         error_events=int(row["error_events"]),
         metadata=cast(dict[str, Any], json.loads(str(row["metadata_json"]))),
+        provenance=(
+            RunProvenance.model_validate_json(str(row["provenance_json"]))
+            if row["provenance_json"]
+            else None
+        ),
     )
 
 
@@ -117,6 +127,11 @@ def _evidence_from_row(row: sqlite3.Row) -> EvidenceRef:
 def _event_from_row(row: sqlite3.Row, evidence: list[EvidenceRef]) -> EventSchemaV1:
     raw_error = row["error_json"]
     error = ExecutionError.model_validate_json(str(raw_error)) if raw_error else None
+    dimensions = (
+        cast(dict[str, str | None], json.loads(str(row["dimensions_json"])))
+        if row["dimensions_json"]
+        else {}
+    )
     return EventSchemaV1(
         schema_version=cast(Literal["1.0.0"], str(row["schema_version"])),
         event_id=str(row["event_id"]),
@@ -128,6 +143,12 @@ def _event_from_row(row: sqlite3.Row, evidence: list[EvidenceRef]) -> EventSchem
         layer=LayerType(str(row["layer"])),
         suite_name=str(row["suite_name"]),
         test_case=str(row["test_case"]),
+        test_id=str(row["test_id"]) if row["test_id"] else None,
+        retry_attempt=int(row["retry_attempt"]) if row["retry_attempt"] is not None else None,
+        owner=dimensions.get("owner"),
+        priority=dimensions.get("priority"),
+        module=dimensions.get("module"),
+        feature=dimensions.get("feature"),
         status=EventStatus(str(row["status"])),
         started_at=datetime.fromisoformat(str(row["started_at"])),
         ended_at=datetime.fromisoformat(str(row["ended_at"])),
@@ -330,6 +351,22 @@ def _merge_run_record(
     digest = hashlib.sha256((suite + "\0" + "\0".join(ordered_source_ids)).encode()).hexdigest()
     start = min(run.started_at for run in by_id.values())
     end = max((run.ended_at or run.started_at) for run in by_id.values())
+    provenance_values = [run.provenance for run in by_id.values()]
+    provenance: RunProvenance | None = None
+    if provenance_values and all(value is not None for value in provenance_values):
+        present = cast(list[RunProvenance], provenance_values)
+        if len({value.commit_sha for value in present}) == 1:
+            first = present[0]
+            provenance = first.model_copy(
+                update={
+                    "shard_id": None,
+                    "run_attempt": (
+                        first.run_attempt
+                        if all(value.run_attempt == first.run_attempt for value in present)
+                        else None
+                    ),
+                }
+            )
     return RunRecord(
         run_id=f"merge-{digest[:24]}",
         project_name=next(iter(by_id.values())).project_name,
@@ -346,6 +383,7 @@ def _merge_run_record(
         skipped_events=skipped,
         error_events=errors,
         metadata={"merged_from_runs": ordered_source_ids, "suite": suite},
+        provenance=provenance,
     )
 
 
@@ -473,7 +511,8 @@ def merge_databases(
                     "duration_ms=excluded.duration_ms, "
                     "total_events=excluded.total_events, passed_events=excluded.passed_events, "
                     "failed_events=excluded.failed_events, skipped_events=excluded.skipped_events, "
-                    "error_events=excluded.error_events",
+                    "error_events=excluded.error_events, "
+                    "provenance_json=excluded.provenance_json",
                     (
                         combined.run_id,
                         combined.schema_version,
@@ -491,6 +530,7 @@ def merge_databases(
                         combined.skipped_events,
                         combined.error_events,
                         json.dumps(combined.metadata),
+                        combined.provenance.model_dump_json() if combined.provenance else None,
                     ),
                 )
             counts["runs"] = int(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])

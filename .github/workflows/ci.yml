@@ -40,6 +40,9 @@ jobs:
       - name: Sync dependencies (all extras + dev)
         run: uv sync --locked --python ${{ matrix.python-version }} --all-extras --group dev
 
+      - name: Install hosted-service HTTP and OIDC dependencies
+        run: uv pip install --python .venv "services/qamesh-cloud[server]"
+
       - name: Install Playwright headless Chromium (Linux)
         if: runner.os == 'Linux'
         run: uv run playwright install --with-deps --only-shell chromium
@@ -142,3 +145,43 @@ jobs:
         env:
           QAMESH_REQUIRE_REAL_TOOLS: "1"
         run: uv run pytest -o addopts="-ra --strict-markers" -m real_tools -v
+
+  cloud-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: qamesh_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: qamesh-test-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d qamesh_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      QAMESH_TEST_POSTGRES_ADMIN_DSN: postgresql://postgres:qamesh-test-only@127.0.0.1:5432/qamesh_test
+      QAMESH_TEST_POSTGRES_RUNTIME_DSN: postgresql://qamesh_test_runtime:qamesh-integration-only@127.0.0.1:5432/qamesh_test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.11
+        run: uv python install 3.11
+
+      - name: Sync project dependencies
+        run: uv sync --locked --python 3.11 --all-extras --group dev
+
+      - name: Install hosted-service PostgreSQL dependencies
+        run: uv pip install --python .venv "services/qamesh-cloud[server]"
+
+      - name: Exercise forced-RLS repository as runtime login
+        run: uv run --python 3.11 pytest tests/integration/test_cloud_postgres_repository.py -q

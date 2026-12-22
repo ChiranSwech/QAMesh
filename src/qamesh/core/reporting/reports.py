@@ -44,6 +44,7 @@ from qamesh.core.reporting.intelligence import (
     QualityIntelligenceReport,
     build_quality_intelligence,
 )
+from qamesh.core.reporting.requirements_inventory import RequirementInventory
 from qamesh.core.storage.base import RunStore
 
 
@@ -899,6 +900,7 @@ def build_run_report(
     historical_run_count: int = 1,
     changed_files: Sequence[str] | None = None,
     expected_requirements: Sequence[str] | None = None,
+    requirements_inventory: RequirementInventory | None = None,
     expected_layers: Sequence[LayerType] | None = None,
     release_policy: ReleaseGatePolicy | None = None,
 ) -> RunReport:
@@ -966,6 +968,7 @@ def build_run_report(
         historical_run_count=historical_run_count,
         executed_pass_rate=executed_rate,
         expected_requirements=expected_requirements,
+        requirements_inventory=requirements_inventory,
         expected_layers=expected_layers,
         release_policy=release_policy,
         quality_intelligence=intelligence,

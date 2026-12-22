@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -15,7 +16,11 @@ from qamesh.core.events.schema_v1 import (
     LayerType,
     StrictSchemaModel,
 )
-from qamesh.core.reporting.analytics import FlakyTestInsight, compute_flakiness_from_events
+from qamesh.core.reporting.analytics import (
+    FlakyTestInsight,
+    compute_flakiness_from_events,
+    event_attempt_number,
+)
 
 ConfidenceLevel = Literal["high", "medium", "low"]
 ReliabilityTier = Literal["rock_solid", "reliable", "fragile", "unreliable"]
@@ -119,6 +124,8 @@ class QualityIntelligenceReport(StrictSchemaModel):
     reliability_tier: ReliabilityTier
     root_causes: list[RootCauseCorrelation] = Field(default_factory=list[RootCauseCorrelation])
     test_reliability: list[TestReliabilityScore] = Field(default_factory=list[TestReliabilityScore])
+    test_reliability_limit: int | None = Field(default=None, ge=1)
+    test_reliability_truncated: bool = False
     retry_analytics: RetryAnalytics
     change_impact: list[ChangeImpactItem] = Field(default_factory=list[ChangeImpactItem])
     recommendations: list[QualityRecommendation] = Field(
@@ -393,8 +400,23 @@ def compute_reliability_scores(
     flaky_insights: Sequence[FlakyTestInsight] | None = None,
 ) -> tuple[float, ReliabilityTier, list[TestReliabilityScore]]:
     """Compute a deterministic 0-100 reliability index per test and overall."""
+    overall, tier, scores, _, _ = _compute_reliability_scores(events, flaky_insights)
+    return overall, tier, scores
+
+
+def _compute_reliability_scores(
+    events: Sequence[EventSchemaV1],
+    flaky_insights: Sequence[FlakyTestInsight] | None,
+    *,
+    max_test_scores: int | None = None,
+) -> tuple[float, ReliabilityTier, list[TestReliabilityScore], int, int]:
+    """Compute full aggregates while retaining only the requested worst test scores."""
     if flaky_insights is None:
-        flaky_insights = compute_flakiness_from_events(events, runs_analyzed=1).insights
+        flaky_insights = compute_flakiness_from_events(
+            events,
+            runs_analyzed=1,
+            insights_limit=200 if max_test_scores is not None else None,
+        ).insights
     insight_map = {ins.test_key: ins for ins in flaky_insights}
 
     grouped: dict[str, list[EventSchemaV1]] = defaultdict(list)
@@ -405,7 +427,11 @@ def compute_reliability_scores(
         grouped[key].append(ev)
 
     scores: list[TestReliabilityScore] = []
-    for key in sorted(grouped):
+    score_heap: list[tuple[float, int, TestReliabilityScore]] = []
+    score_sum = 0.0
+    unreliable_count = 0
+    total_score_count = len(grouped)
+    for ordinal, key in enumerate(sorted(grouped)):
         evs = grouped[key]
         latest = evs[-1]
         total = len(evs)
@@ -416,7 +442,25 @@ def compute_reliability_scores(
         )
         pass_rate = passed / total if total > 0 else 0.0
         ins = insight_map.get(key)
-        transitions = ins.transitions if ins is not None else 0
+        ordered = sorted(
+            evs,
+            key=lambda event: (
+                event.started_at,
+                event_attempt_number(event),
+                event.event_id,
+            ),
+        )
+        transitions = 0
+        previous_outcome: bool | None = None
+        for event in ordered:
+            if event.status not in {EventStatus.PASSED, EventStatus.FAILED, EventStatus.ERROR}:
+                continue
+            outcome = event.status == EventStatus.PASSED
+            if previous_outcome is not None and previous_outcome != outcome:
+                transitions += 1
+            previous_outcome = outcome
+        if ins is not None and ins.test_key == key:
+            transitions = ins.transitions
 
         raw_score = pass_rate * 100.0
         reasons: list[str] = []
@@ -435,24 +479,36 @@ def compute_reliability_scores(
 
         final_score = round(max(0.0, min(100.0, raw_score)), 1)
         reason = ", ".join(reasons) if reasons else "Consistent deterministic outcome"
-        scores.append(
-            TestReliabilityScore(
-                test_key=key,
-                engine_name=latest.engine_name,
-                layer=latest.layer,
-                score=final_score,
-                tier=_tier_for_score(final_score),
-                total_executions=total,
-                pass_rate=round(pass_rate, 4),
-                flake_transitions=transitions,
-                retry_passes=retry_passes,
-                reason=reason,
-            )
+        score = TestReliabilityScore(
+            test_key=key,
+            engine_name=latest.engine_name,
+            layer=latest.layer,
+            score=final_score,
+            tier=_tier_for_score(final_score),
+            total_executions=total,
+            pass_rate=round(pass_rate, 4),
+            flake_transitions=transitions,
+            retry_passes=retry_passes,
+            reason=reason,
         )
+        score_sum += final_score
+        unreliable_count += score.tier == "unreliable"
+        if max_test_scores is None:
+            scores.append(score)
+        elif max_test_scores >= 1:
+            heap_item = (-final_score, -ordinal, score)
+            if len(score_heap) < max_test_scores:
+                heapq.heappush(score_heap, heap_item)
+            elif heap_item[:2] > score_heap[0][:2]:
+                heapq.heapreplace(score_heap, heap_item)
 
-    scores.sort(key=lambda item: (item.score, item.test_key))
-    overall = round(sum(s.score for s in scores) / len(scores), 1) if scores else 0.0
-    return overall, _tier_for_score(overall), scores
+    if max_test_scores is None:
+        scores.sort(key=lambda item: (item.score, item.test_key))
+    else:
+        scores = [item[2] for item in score_heap]
+        scores.sort(key=lambda item: (item.score, item.test_key))
+    overall = round(score_sum / total_score_count, 1) if total_score_count else 0.0
+    return overall, _tier_for_score(overall), scores, total_score_count, unreliable_count
 
 
 def analyze_change_impact(
@@ -512,6 +568,8 @@ def generate_risk_recommendations(
     reliability_scores: Sequence[TestReliabilityScore],
     retry_analytics: RetryAnalytics,
     change_impact: Sequence[ChangeImpactItem],
+    *,
+    unreliable_count: int | None = None,
 ) -> list[QualityRecommendation]:
     """Generate ranked, deterministic action items grounded in observed run data."""
     recs: list[QualityRecommendation] = []
@@ -533,12 +591,13 @@ def generate_risk_recommendations(
         )
 
     unreliable = [s for s in reliability_scores if s.tier == "unreliable"]
-    if unreliable:
+    total_unreliable = len(unreliable) if unreliable_count is None else unreliable_count
+    if total_unreliable:
         recs.append(
             QualityRecommendation(
                 priority="high",
                 category="reliability",
-                title=f"Stabilize {len(unreliable)} unreliable test(s)",
+                title=f"Stabilize {total_unreliable} unreliable test(s)",
                 action=(
                     "Review assertions, test data isolation, and timeouts for tests "
                     "scoring below 50 on the Reliability Index."
@@ -607,8 +666,17 @@ def build_quality_intelligence(
 ) -> QualityIntelligenceReport:
     """Build the complete Phase 2 Quality Intelligence report."""
     history = list(historical_events) if historical_events is not None else list(events)
-    flaky_insights = compute_flakiness_from_events(history, runs_analyzed=1).insights
-    overall_score, tier, rel_scores = compute_reliability_scores(events, flaky_insights)
+    test_reliability_limit = 200
+    flaky_insights = compute_flakiness_from_events(
+        history,
+        runs_analyzed=1,
+        insights_limit=test_reliability_limit,
+    ).insights
+    overall_score, tier, rel_scores, score_count, unreliable_count = _compute_reliability_scores(
+        events,
+        flaky_insights,
+        max_test_scores=test_reliability_limit,
+    )
     root_causes = correlate_root_causes(events)
     retry_analytics = compute_retry_analytics(events)
     change_impact = analyze_change_impact(events, changed_files)
@@ -618,12 +686,15 @@ def build_quality_intelligence(
         rel_scores,
         retry_analytics,
         change_impact,
+        unreliable_count=unreliable_count,
     )
     return QualityIntelligenceReport(
         overall_reliability_index=overall_score,
         reliability_tier=tier,
         root_causes=root_causes,
         test_reliability=rel_scores,
+        test_reliability_limit=test_reliability_limit,
+        test_reliability_truncated=score_count > len(rel_scores),
         retry_analytics=retry_analytics,
         change_impact=change_impact,
         recommendations=recs,

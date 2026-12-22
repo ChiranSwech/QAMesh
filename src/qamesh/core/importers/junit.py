@@ -159,6 +159,10 @@ class JUnitImporter:
                     layer=context.layer,
                     suite_name=context.suite_name,
                     test_case=test_case,
+                    test_id="::".join(
+                        (context.engine_name or "junit", context.suite_name, classname, name)
+                    ),
+                    retry_attempt=attempt,
                     status=status,
                     started_at=start,
                     ended_at=end,

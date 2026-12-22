@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -50,6 +51,26 @@ class ImporterProtocol(Protocol):
     format_name: str
 
     def parse(self, path: Path, context: ImportContext) -> ImportResult: ...
+
+
+def read_safe_json(path: Path, *, max_file_size: int) -> object:
+    """Read one bounded JSON document without executing or following directory inputs."""
+    try:
+        if not path.is_file():
+            raise ImportErrorBase(f"JSON input must be a regular file: {path}")
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ImportErrorBase(f"Cannot inspect JSON input {path}: {exc}") from exc
+    if size <= 0:
+        raise ImportErrorBase(f"JSON input is empty: {path}")
+    if size > max_file_size:
+        raise ImportErrorBase(
+            f"JSON input exceeds the {max_file_size}-byte limit: {path} ({size} bytes)"
+        )
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ImportErrorBase(f"Malformed JSON input {path}: {exc}") from exc
 
 
 def read_safe_xml(path: Path, *, max_file_size: int) -> ET.Element:

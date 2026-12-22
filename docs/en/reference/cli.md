@@ -17,13 +17,13 @@
 | `qamesh runs recover` | Recover stale orphaned `running` records |
 | `qamesh runs report <run_id>` | Render `text`, `markdown`, `json`, `html`, `junit`, or `sarif` report |
 | `qamesh runs trace <trace_id>` | View cross-layer W3C trace correlation report |
-| `qamesh runs flakes` | Analyze chronological pass/fail/error transitions |
+| `qamesh runs flakes` | Separate confirmed same-run retry instability from regression/fix history |
 | `qamesh import` | Import supported CI test result files into the SQLite history |
 | `qamesh runs merge` | Merge validated shard databases into one SQLite history |
 | `qamesh runs prune` | Preview or remove old runs and orphaned artifacts |
-| `qamesh plan risk` | Rank and select tests based on changed files |
+| `qamesh plan risk` | Rank tests from optional impact mappings, name hints, and run history |
 | `qamesh report serve` | Start local/remote interactive dashboard server |
-| `qamesh report export` | Export static multi-file bundle or `--single-file` HTML |
+| `qamesh report export` | Export a static multi-file bundle or `--single-file` HTML, with optional `--event-limit` for bounded offline detail |
 | `qamesh explore approve` | Review, approve, or apply a healing proposal |
 | `qamesh mcp serve` | Start MCP server (`stdio` or `streamable-http`) |
 | `qamesh plugin scaffold` | Scaffold a third-party engine or notifier plugin |
@@ -49,6 +49,12 @@ notifiers without a built-in safe probe are also reported as unsupported. Failed
 can write these formats during execution. JUnit has no warning status, so a run with QAMesh `warn` events requires an explicit
 `--junit-warn-as failure` or `--junit-warn-as skipped` choice. SARIF keeps failed/error events at
 `error` level and QAMesh warnings at `warning` level; passing and skipped events are omitted.
+
+`qamesh plan risk --changed src/checkout.py --impact-map qamesh-impact.yaml` accepts a local,
+versioned JSON or YAML impact map. Its `risk_score` is an uncalibrated ranking value, not a
+probability. The JSON output identifies whether each selection came from an explicit mapping,
+coverage rule, historical outcome, or a weak name-based hint. Without provenance, stability reports
+show insufficient history instead of inferring a flake from pass/fail changes across builds.
 
 ## Common `qamesh run` Flags
 

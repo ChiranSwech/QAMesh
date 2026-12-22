@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +37,7 @@ from qamesh.core.reporting.reports import (
     load_run_events,
     read_evidence_excerpt,
 )
+from qamesh.core.reporting.requirements_inventory import RequirementInventory
 from qamesh.core.storage.base import RunStore
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "standalone_report.html"
@@ -276,6 +278,86 @@ def _safe_json_for_script_tag(payload: dict[str, Any]) -> str:
     return raw.replace("</", "<\\/")
 
 
+def _report_customization(
+    config_redacted: dict[str, Any] | None,
+    *,
+    root_dir: Path | None,
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    config = config_redacted or {}
+    raw_branding = config.get("report_branding", {})
+    branding = cast(dict[str, Any], raw_branding) if isinstance(raw_branding, dict) else {}
+    output = {
+        "name": str(branding.get("name") or "QAMesh Quality Report")[:120],
+        "subtitle": str(
+            branding.get("subtitle") or "Standalone Hybrid Execution & Evidence Report"
+        )[:200],
+        "logo_text": str(branding.get("logo_text") or "QM")[:4],
+        "accent_color": str(branding.get("accent_color") or "#6366f1"),
+    }
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", output["accent_color"]):
+        output["accent_color"] = "#6366f1"
+    logo_raw = branding.get("logo_path")
+    if isinstance(logo_raw, str) and logo_raw:
+        candidate = Path(logo_raw)
+        if not candidate.is_absolute() and root_dir is not None:
+            candidate = root_dir / candidate
+        try:
+            if candidate.is_file() and candidate.stat().st_size <= 1_000_000:
+                data = candidate.read_bytes()
+                if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    mime = "image/png"
+                elif data.startswith(b"\xff\xd8\xff"):
+                    mime = "image/jpeg"
+                else:
+                    mime = ""
+                if mime and data:
+                    output["logo_data_uri"] = (
+                        f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+                    )
+        except OSError:
+            pass
+
+    raw_columns = config.get("report_columns", [])
+    columns: list[dict[str, str]] = []
+    if isinstance(raw_columns, list):
+        allowed = re.compile(
+            r"^(status|test_case|test_id|owner|priority|module|feature|engine_name|layer|"
+            r"suite_name|environment|duration_ms|error_fingerprint|metadata\.[A-Za-z0-9_.-]+)$"
+        )
+        for raw_column in cast(list[Any], raw_columns)[:32]:
+            if not isinstance(raw_column, dict):
+                continue
+            column = cast(dict[str, Any], raw_column)
+            label, source = column.get("label"), column.get("source")
+            if (
+                isinstance(label, str)
+                and label.strip()
+                and isinstance(source, str)
+                and allowed.fullmatch(source)
+            ):
+                columns.append({"label": label.strip()[:80], "source": source})
+    if not columns:
+        columns = [
+            {"label": "Status", "source": "status"},
+            {"label": "Test", "source": "test_case"},
+            {"label": "Owner", "source": "owner"},
+            {"label": "Priority", "source": "priority"},
+            {"label": "Module", "source": "module"},
+            {"label": "Feature", "source": "feature"},
+            {"label": "Engine", "source": "engine_name"},
+            {"label": "Duration (ms)", "source": "duration_ms"},
+        ]
+    return output, columns
+
+
+def _portable_config(config: dict[str, Any] | None) -> dict[str, Any]:
+    safe = cast(dict[str, Any], redact_secrets(config or {}))
+    branding = safe.get("report_branding")
+    if isinstance(branding, dict):
+        cast(dict[str, Any], branding).pop("logo_path", None)
+    return safe
+
+
 def load_standalone_template() -> str:
     """Read the packaged standalone HTML5 report template."""
     return _TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -387,9 +469,11 @@ def format_run_report_html(
         },
     }
 
-    flakiness = compute_flakiness_from_events(resolved_events, runs_analyzed=1).model_dump(
-        mode="json"
-    )
+    flakiness = compute_flakiness_from_events(
+        resolved_events,
+        runs_analyzed=1,
+        run_provenance={report.run.run_id: report.run.provenance},
+    ).model_dump(mode="json")
     trends = _synthesise_trends_from_runs([report])
 
     payload: dict[str, Any] = {
@@ -399,7 +483,7 @@ def format_run_report_html(
         "project_name": report.run.project_name,
         "environment": report.run.environment,
         "active_run_id": report.run.run_id,
-        "config": redact_secrets(config_redacted or {}),
+        "config": _portable_config(config_redacted),
         "runs": [redact_run(report.run).model_dump(mode="json")],
         "trends": trends,
         "flakiness": flakiness,
@@ -416,6 +500,10 @@ def format_run_report_html(
         },
         "traces": {trace_id: trace_payload},
     }
+    payload["report_branding"], payload["report_columns"] = _report_customization(
+        config_redacted,
+        root_dir=root_dir,
+    )
     return render_standalone_html_payload(payload, already_redacted=True)
 
 
@@ -429,8 +517,16 @@ def build_standalone_html_from_store(
     run_id: str | None = None,
     artifacts_dir: Path | None = None,
     root_dir: Path | None = None,
+    requirements_inventory: RequirementInventory | None = None,
+    event_limit: int | None = None,
 ) -> str:
-    """Build a multi-run standalone self-contained HTML report directly from RunStore."""
+    """Build a multi-run standalone self-contained HTML report directly from RunStore.
+
+    ``event_limit`` bounds embedded event and trace detail per run while preserving complete
+    run summaries and history metrics. Omit it to include full offline detail.
+    """
+    if event_limit is not None and not 1 <= event_limit <= 10_000:
+        raise ValueError("Standalone event limit must be between 1 and 10000")
     store.initialize()
     if run_id is not None:
         target = store.get_run(run_id)
@@ -451,11 +547,14 @@ def build_standalone_html_from_store(
     run_details: dict[str, dict[str, Any]] = {}
     traces: dict[str, dict[str, Any]] = {}
     events_by_run: dict[str, list[EventSchemaV1]] = {}
+    detail_events_by_run: dict[str, list[EventSchemaV1]] = {}
 
     total_target_runs = len(target_runs)
     for idx, run in enumerate(target_runs):
         evs = load_run_events(store, run)
         events_by_run[run.run_id] = evs
+        detail_events = evs if event_limit is None else evs[:event_limit]
+        detail_events_by_run[run.run_id] = detail_events
         prev_run = target_runs[idx + 1] if idx + 1 < total_target_runs else None
         prev_evs = store.list_events(prev_run.run_id) if prev_run is not None else None
         rep = build_run_report(
@@ -464,21 +563,39 @@ def build_standalone_html_from_store(
             baseline_run=prev_run,
             baseline_events=prev_evs,
             historical_run_count=total_target_runs,
+            requirements_inventory=requirements_inventory,
         )
-        excerpts, media_urls = _collect_evidence_bundle(evs, allowed_dirs=allowed_dirs)
+        excerpts, media_urls = _collect_evidence_bundle(detail_events, allowed_dirs=allowed_dirs)
         report_payload = rep.model_dump(mode="json")
         report_payload.pop("spans", None)
         run_details[run.run_id] = {
             "report": report_payload,
-            "events": [redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in evs],
+            "events": [
+                redact_event(ev, sanitize_paths=True).model_dump(mode="json")
+                for ev in detail_events
+            ],
             "evidence_excerpts": excerpts,
             "evidence_urls": media_urls,
+            "event_export": {
+                "total_count": len(evs),
+                "included_count": len(detail_events),
+                "truncated": len(detail_events) < len(evs),
+            },
         }
-        relevant_trace_ids = {ev.trace_id for ev in evs} or {run.trace_id}
-        for trace_id in relevant_trace_ids - traces.keys():
-            tr_runs = store.list_runs_by_trace(trace_id)
+
+    relevant_trace_ids = {
+        event.trace_id for run_events in detail_events_by_run.values() for event in run_events
+    }
+    detail_events_by_trace: dict[str, list[EventSchemaV1]] = {}
+    if event_limit is not None:
+        for run_events in detail_events_by_run.values():
+            for event in run_events:
+                detail_events_by_trace.setdefault(event.trace_id, []).append(event)
+
+    for trace_id in sorted(relevant_trace_ids):
+        tr_runs = store.list_runs_by_trace(trace_id)
+        if event_limit is None:
             tr_events = store.list_events_by_trace(trace_id)
-            tr_rep = build_trace_report(trace_id, tr_runs, tr_events)
             corr = correlate_trace_evidence(
                 store,
                 trace_id=trace_id,
@@ -486,21 +603,34 @@ def build_standalone_html_from_store(
                 root_dir=root_dir,
                 allowed_dirs=allowed_dirs or None,
             )
-            traces[trace_id] = {
-                "trace_report": {
-                    "spans": [span.model_dump(mode="json") for span in tr_rep.spans],
-                },
-                "correlated": {"layers_present": corr.layers_present},
-            }
+            layers_present = corr.layers_present
+        else:
+            tr_events = detail_events_by_trace.get(trace_id, [])
+            layers_present = sorted({event.layer.value for event in tr_events})
+        tr_rep = build_trace_report(trace_id, tr_runs, tr_events)
+        traces[trace_id] = {
+            "trace_report": {
+                "spans": [span.model_dump(mode="json") for span in tr_rep.spans],
+            },
+            "correlated": {"layers_present": layers_present},
+        }
 
     if target_outside_recent:
-        target_reports = [build_run_report(r, events_by_run.get(r.run_id, [])) for r in target_runs]
+        target_reports = [
+            build_run_report(
+                r,
+                events_by_run.get(r.run_id, []),
+                requirements_inventory=requirements_inventory,
+            )
+            for r in target_runs
+        ]
         trends_dump: dict[str, Any] = _synthesise_trends_from_runs(target_reports)
         ordered_runs = sorted(target_runs, key=lambda r: (r.started_at, r.run_id))
         ordered_events = [ev for r in ordered_runs for ev in events_by_run.get(r.run_id, [])]
         flakiness = compute_flakiness_from_events(
             ordered_events,
             runs_analyzed=len(ordered_runs),
+            run_provenance={run.run_id: run.provenance for run in ordered_runs},
         )
     else:
         trends = compute_quality_trends(store, limit=limit)
@@ -515,11 +645,15 @@ def build_standalone_html_from_store(
         "project_name": project_name,
         "environment": environment,
         "active_run_id": target_runs[0].run_id if target_runs else None,
-        "config": redact_secrets(config_redacted or {}),
+        "config": _portable_config(config_redacted),
         "runs": [redact_run(r).model_dump(mode="json") for r in target_runs],
         "trends": trends_dump,
         "flakiness": flakiness_dump,
         "run_details": run_details,
         "traces": traces,
     }
+    payload["report_branding"], payload["report_columns"] = _report_customization(
+        config_redacted,
+        root_dir=root_dir,
+    )
     return render_standalone_html_payload(payload, already_redacted=True)

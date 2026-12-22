@@ -11,12 +11,22 @@ The current dashboard is a single-workspace report server. Its optional bearer t
 workspace; it does not provide user identity, tenant isolation, membership, or per-project roles.
 The hosted service must add those controls before it stores or serves team data.
 
-The first implementation slice now defines a dependency-free `TenantContext` and role policy in
-`services/qamesh-cloud/src/qamesh_cloud/tenant.py`. It establishes organization/project scope and
-owner, maintainer, and viewer permissions. `contracts.py` defines a strict metadata-only upload
-payload for a completed run and its events. Its preparation helper redacts sensitive fields and
-replaces machine-local evidence paths with opaque references. The HTTP service, OIDC integration,
-and database policies remain behind the delivery gates below.
+The service now defines a dependency-free `TenantContext` and role policy in
+`services/qamesh-cloud/src/qamesh_cloud/tenant.py`, plus a strict metadata-only upload payload in
+`contracts.py`. `http_service.py` exposes fixed-callback OIDC, signed browser sessions, live
+membership checks, CSRF-protected writes, project credential lifecycle, bounded run ingestion,
+authorized run reads, and health/readiness routes. `postgres_repository.py` uses a non-login runtime
+role and migration-defined tenant policies. A dedicated GitHub Actions job provisions PostgreSQL
+16 and exercises the repository as a separate runtime login. The hosted release remains gated until
+that job passes in CI and the live identity-provider and deployment checks below are completed.
+
+The HTTP boundary derives discovery from one configured HTTPS issuer and uses the fixed
+`/auth/callback` URI. It asks Authlib to validate the OIDC authorization-code response with PKCE
+S256, checks the returned issuer and subject, and keeps only the subject in the QAMesh session.
+Memberships are queried again for `/api/me`; roles are never accepted from browser session data.
+The session cookie is signed, HTTP-only, same-site Lax, and secure by default. Logout requires a
+CSRF token. The application writes redacted login, denial, revocation, logout, credential, and
+run-ingest audit entries through its repository boundary.
 
 ## Service Shape
 
@@ -109,21 +119,24 @@ what leaves their runner. Reports should preserve QAMesh's existing redaction di
 
 ## Implementation Status
 
-The current source tree has only started this sequence. Keep the hosted release gated until each
-item has implementation evidence and integration coverage.
+Keep the hosted release gated until the implemented HTTP and PostgreSQL contracts pass integration
+coverage under a production-like database role.
 
 | Delivery item | Status | Remaining work |
 | :--- | :--- | :--- |
-| Threat model and contracts | In progress | Finish token lifecycle, retention, deletion, and export contracts; test the upload contract at service boundaries |
-| Service foundation | In progress | Tenant policy, upload contracts, and a separate package manifest exist; add the HTTP application, OIDC session handling, membership persistence, audit records, and health/readiness checks |
-| Tenant-bound storage | Pending | Add PostgreSQL migrations, tenant-bound `RunStore`, forced row-level security, and integration tests using the production database role |
-| Run ingestion | Pending | Add project credential lifecycle, schema and size validation, idempotency, and explicit replay conflicts |
+| Threat model and contracts | In progress | Complete retention, deletion, export, and operational contracts; test upload limits at service boundaries |
+| Service foundation | Implemented, partially verified | HTTP contracts have fake-provider tests; CI provisions PostgreSQL for repository tests; complete live-provider and deployment verification |
+| Tenant-bound storage | Implemented, CI verification configured | CI exercises forced RLS as a separate non-bypass login; inspect the CI result before hosted beta |
+| Run ingestion | Implemented, CI verification configured | CI covers bounded validation, hash-only credentials, expiry, idempotent and concurrent replay, conflict, audit, and tenant scope |
 | Artifact vault | Pending | Add private object storage, digest and size checks, authorization, retention, and deletion |
 | Team reporting | Pending | Add hosted API adapter, team/project navigation, permission-aware history and comparisons, and audit views |
-| CLI sync and deployment | Pending | Add `qamesh cloud push`, deploy/backup/restore materials, monitoring, and incident procedures |
+| CLI sync and deployment | In progress | `qamesh cloud push` is implemented; complete deployment, backup/restore, export, monitoring, and incident procedures |
 
-The tenant-policy unit tests prove only in-process role and scope behavior. They do not count as
-evidence for database isolation, OIDC, API authorization, or hosted artifact privacy.
+The HTTP service tests use a fake OIDC provider and repository. They prove route behavior and cookie,
+CSRF, membership, and audit contracts. The PostgreSQL integration test runs in its dedicated CI job
+against a real database service, though that job has not been observed in this local session. Live
+provider exchange and hosted artifact privacy still need end-to-end verification. Binary artifact
+storage is not included in this service slice.
 
 ## Release Gates
 

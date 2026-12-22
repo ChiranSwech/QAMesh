@@ -6,6 +6,9 @@ import base64
 import json
 import re
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from qamesh.core.events import (
     EventSchemaV1,
@@ -30,7 +33,7 @@ _PNG_1X1 = base64.b64decode(
 )
 
 
-def _extract_embedded_json(html: str) -> dict[str, object]:
+def _extract_embedded_json(html: str) -> dict[str, Any]:
     m = re.search(
         r'<script id="qamesh-report-payload" type="application/json">(.*?)</script>',
         html,
@@ -226,6 +229,57 @@ def test_build_standalone_html_from_store_multi_run_history(tmp_path: Path) -> N
         assert len(runs) == 2
         flakiness = payload["flakiness"]
         assert isinstance(flakiness, dict)
-        assert flakiness["flaky_tests"] == 1
+        assert flakiness["flaky_tests"] == 0
+        assert flakiness["insufficient_history_tests"] == 1
+    finally:
+        store.close()
+
+
+def test_standalone_event_limit_keeps_full_totals_and_labels_subset(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "bounded-html.db")
+    store.initialize()
+    try:
+        run = RunRecord(
+            run_id="bounded-run",
+            project_name="bounded",
+            engines=["dummy"],
+            status=RunStatus.PASSED,
+            trace_id=new_trace_id(),
+            total_events=2,
+            passed_events=2,
+        )
+        store.create_run(run)
+        store.save_events(
+            [
+                EventSchemaV1(
+                    run_id=run.run_id,
+                    trace_id=run.trace_id,
+                    engine_name="dummy",
+                    layer=LayerType.CORE,
+                    suite_name="smoke",
+                    test_case=f"test_{index}",
+                    status=EventStatus.PASSED,
+                )
+                for index in range(2)
+            ]
+        )
+
+        html = build_standalone_html_from_store(store, run_id=run.run_id, event_limit=1)
+        payload = _extract_embedded_json(html)
+        detail = payload["run_details"][run.run_id]
+        assert len(detail["events"]) == 1
+        assert detail["report"]["run"]["total_events"] == 2
+        assert detail["event_export"] == {
+            "total_count": 2,
+            "included_count": 1,
+            "truncated": True,
+        }
+        assert "This offline export includes" in html
+        assert "eventExport.included_count" in html
+        assert "eventExport.total_count" in html
+        assert sum(layer["total"] for layer in detail["report"]["layers"]) == 2
+
+        with pytest.raises(ValueError, match="between 1 and 10000"):
+            build_standalone_html_from_store(store, run_id=run.run_id, event_limit=0)
     finally:
         store.close()

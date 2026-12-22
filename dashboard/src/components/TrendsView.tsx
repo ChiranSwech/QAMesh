@@ -189,7 +189,9 @@ export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewP
                   <h3>Flakiness &amp; Stability Intelligence</h3>
                   <span className="muted">
                     {overview.flakiness.flaky_tests} flaky ·{" "}
-                    {overview.flakiness.consistently_failing_tests} failing across{" "}
+                    {overview.flakiness.regressed_tests ?? 0} regressed ·{" "}
+                    {overview.flakiness.fixed_tests ?? 0} fixed ·{" "}
+                    {overview.flakiness.consistently_failing_tests} consistently failing across{" "}
                     {overview.flakiness.runs_analyzed} run(s)
                   </span>
                 </div>
@@ -214,7 +216,11 @@ export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewP
                             <td>
                               <span
                                 className={`badge ${
-                                  ins.classification === "flaky" ? "badge-error" : "badge-failed"
+                                  ins.classification === "flaky"
+                                    ? "badge-error"
+                                    : ins.classification === "fixed" || ins.classification === "stable"
+                                      ? "badge-passed"
+                                      : "badge-failed"
                                 }`}
                               >
                                 {ins.classification}
@@ -230,6 +236,11 @@ export function TrendsView({ overview, onSelectRun, onSelectTrace }: TrendsViewP
                     </tbody>
                   </table>
                 </div>
+                {overview.flakiness.insights_truncated && (
+                  <p className="muted small">
+                    Summary counts cover all {overview.flakiness.total_unique_tests} tests. Showing the highest-priority {overview.flakiness.insights.length} insights.
+                  </p>
+                )}
               </section>
             )}
         </>

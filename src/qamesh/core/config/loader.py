@@ -224,6 +224,10 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> QAM
 
     overridden = _apply_env_overrides(raw_data)
     try:
-        return QAMeshConfig.model_validate(overridden)
+        config = QAMeshConfig.model_validate(overridden)
+        from qamesh.core.reporting.decision_support import ReleaseGatePolicy
+
+        ReleaseGatePolicy.model_validate(config.release_policy)
+        return config
     except ValidationError as exc:
         raise ConfigError(f"Configuration validation failed:\n{exc}") from exc

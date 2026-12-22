@@ -47,6 +47,12 @@ export interface EventSchemaV1 {
   layer: LayerType;
   suite_name: string;
   test_case: string;
+  test_id?: string | null;
+  retry_attempt?: number | null;
+  owner?: string | null;
+  priority?: string | null;
+  module?: string | null;
+  feature?: string | null;
   status: EventStatus;
   started_at: string;
   ended_at: string;
@@ -228,6 +234,8 @@ export interface QualityRecommendation {
 export interface QualityIntelligenceReport {
   overall_reliability_index: number;
   reliability_tier: ReliabilityTier;
+  test_reliability_limit?: number | null;
+  test_reliability_truncated?: boolean;
   root_causes: RootCauseCorrelation[];
   retry_analytics: RetryAnalytics;
   recommendations: QualityRecommendation[];
@@ -303,6 +311,20 @@ export interface DecisionSupportReport {
     summary: string;
     blocking_failures: number;
     warnings: number;
+    policy_profile?: "strict" | "balanced" | "smoke";
+    active_waivers?: number;
+    expired_waivers?: number;
+    gates?: Array<{
+      gate_id: string;
+      name: string;
+      status: string;
+      actual: string;
+      target: string;
+      blocking: boolean;
+      explanation: string;
+      waived_count?: number;
+      waived_test_ids?: string[];
+    }>;
   };
   project_health: {
     score: number;
@@ -396,9 +418,20 @@ export interface FlakyTestInsight {
   error_count: number;
   transitions: number;
   flake_rate: number;
-  classification: "stable" | "flaky" | "consistently_failing";
+  classification:
+    | "stable"
+    | "flaky"
+    | "consistently_failing"
+    | "fixed"
+    | "regressed"
+    | "inconsistent_same_revision"
+    | "mixed_revision_history"
+    | "insufficient_history";
   last_status: EventStatus;
   last_run_id: string;
+  revisions?: string[];
+  retry_attempts?: number[];
+  provenance_available?: boolean;
   history?: string[];
 }
 
@@ -408,6 +441,12 @@ export interface FlakinessReport {
   flaky_tests: number;
   consistently_failing_tests: number;
   stable_tests: number;
+  fixed_tests?: number;
+  regressed_tests?: number;
+  inconsistent_same_revision_tests?: number;
+  insufficient_history_tests?: number;
+  insights_limit?: number | null;
+  insights_truncated?: boolean;
   insights: FlakyTestInsight[];
 }
 
@@ -506,9 +545,38 @@ export interface ScreenshotGalleryItem {
 
 export interface RunDetailPayload {
   report: RunReport;
+  report_scope?: "full" | "aggregate";
   events: EventSchemaV1[];
   evidence_excerpts: Record<string, EvidenceExcerpt>;
   evidence_urls: Record<string, string>;
+  event_facets?: {
+    tags: string[];
+    owners: string[];
+    priorities: string[];
+    modules: string[];
+    features: string[];
+    layers: string[];
+    engines: string[];
+  };
+  focus_event_id?: string;
+  event_page?: {
+    limit: number;
+    total_count: number;
+    next_cursor: string | null;
+    cursor: string | null;
+  };
+}
+
+export interface RunEventFilters {
+  status?: string[];
+  tag?: string[];
+  owner?: string[];
+  priority?: string[];
+  module?: string[];
+  feature?: string[];
+  layer?: string[];
+  engine?: string[];
+  q?: string;
 }
 
 export interface CorrelatedEvidence {

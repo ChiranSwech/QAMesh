@@ -770,7 +770,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <div class="brand-logo" aria-hidden="true">QM</div>
+        <div class="brand-logo" id="brand-logo" aria-hidden="true">QM</div>
         <div>
           <div class="brand-title">
             <span id="hdr-project">QAMesh Quality Report</span>
@@ -784,6 +784,7 @@
         <button id="btn-theme" class="btn" type="button" title="Toggle Dark/Light Theme">Theme</button>
         <button id="btn-print" class="btn" type="button" title="Print or Export PDF">Print / PDF</button>
         <button id="btn-download-json" class="btn" type="button" title="Download Redacted Telemetry JSON">JSON</button>
+        <button id="btn-download-csv" class="btn" type="button" title="Download filtered test results as CSV">CSV</button>
         <button id="btn-shortcuts" class="btn" type="button" title="Keyboard Shortcuts">?</button>
       </div>
     </div>
@@ -861,17 +862,41 @@
       }
 
       const DATA = readPayload() || {};
+      const BRANDING = DATA.report_branding || {};
+      const REPORT_COLUMNS = Array.isArray(DATA.report_columns) ? DATA.report_columns : [];
+      const brandTitle = document.getElementById("hdr-project");
+      const brandSubtitle = document.getElementById("hdr-sub");
+      const brandLogo = document.getElementById("brand-logo");
+      if (brandTitle && BRANDING.name) brandTitle.textContent = BRANDING.name;
+      if (brandSubtitle && BRANDING.subtitle) brandSubtitle.textContent = BRANDING.subtitle;
+      if (brandLogo) {
+        if (BRANDING.logo_data_uri) {
+          brandLogo.innerHTML = `<img alt="" src="${esc(BRANDING.logo_data_uri)}" style="width:100%;height:100%;object-fit:contain;border-radius:inherit;" />`;
+        } else {
+          brandLogo.textContent = BRANDING.logo_text || "QM";
+        }
+        if (/^#[0-9a-f]{6}$/i.test(BRANDING.accent_color || "")) {
+          brandLogo.style.background = `linear-gradient(135deg, ${BRANDING.accent_color}, #06b6d4)`;
+          document.documentElement.style.setProperty("--accent", BRANDING.accent_color);
+        }
+      }
+      if (BRANDING.name) document.title = BRANDING.name;
       const state = {
         tab: "overview",
         activeRunId: DATA.active_run_id || (DATA.runs && DATA.runs[0] && DATA.runs[0].run_id) || null,
         selectedEventId: null,
         selectedTraceId: null,
+        eventPage: 1,
         domainSubTab: "all",
         filters: {
           status: "all",
           layer: "all",
           engine: "all",
-          tag: "all",
+          tag: [],
+          owner: [],
+          priority: [],
+          module: [],
+          feature: [],
           device: "all",
           query: "",
           sort: "order",
@@ -1077,7 +1102,11 @@
           if (state.filters.status !== "all" && ev.status !== state.filters.status) return false;
           if (state.filters.layer !== "all" && ev.layer !== state.filters.layer) return false;
           if (state.filters.engine !== "all" && ev.engine_name !== state.filters.engine) return false;
-          if (state.filters.tag !== "all" && !(ev.tags || []).includes(state.filters.tag)) return false;
+          if (state.filters.tag.length && !state.filters.tag.some((tag) => (ev.tags || []).includes(tag))) return false;
+          for (const field of ["owner", "priority", "module", "feature"]) {
+            const selectedValues = state.filters[field] || [];
+            if (selectedValues.length && !selectedValues.includes(String(ev[field] || ""))) return false;
+          }
           if (state.filters.device !== "all") {
             const prof = String((ev.device_info && (ev.device_info.profile_name || ev.device_info.browser)) || "");
             if (prof !== state.filters.device) return false;
@@ -1453,6 +1482,8 @@
               <strong>${esc(ds.release_decision ? ds.release_decision.summary : "")}</strong>
               ${ds.project_health ? ` · Project Health: <span class="mono strong">${ds.project_health.score}/100</span> (<span class="mono">${esc(ds.project_health.status)}</span>)` : ""}
             </div>
+            <div class="xs muted" style="margin-bottom:8px;">Policy: <strong>${esc(ds.release_decision && ds.release_decision.policy_profile || "strict")}</strong> · ${Number(ds.release_decision && ds.release_decision.active_waivers || 0)} active waiver(s) · ${Number(ds.release_decision && ds.release_decision.expired_waivers || 0)} expired waiver(s)</div>
+            ${(ds.release_decision && ds.release_decision.gates || []).map((gate) => `<div class="small" style="margin:3px 0;"><span class="badge ${gate.status === "pass" ? "badge-passed" : gate.status === "fail" ? "badge-failed" : "badge-neutral"}">${esc(gate.status)}</span> <strong>${esc(gate.name)}</strong>: ${esc(gate.actual)} (target ${esc(gate.target)})${gate.waived_count ? ` · ${gate.waived_count} waived` : ""}</div>`).join("")}
             ${ds.requirements_traceability && ds.requirements_traceability.total_requirements > 0 ? `<div class="small" style="margin-bottom:6px;"><strong>Requirements Traceability:</strong> verified <span class="mono">${ds.requirements_traceability.verified_coverage_pct !== undefined ? ds.requirements_traceability.verified_coverage_pct : ds.requirements_traceability.coverage_pct}%</span>${ds.requirements_traceability.linked_coverage_pct !== undefined ? ` · linked <span class="mono">${ds.requirements_traceability.linked_coverage_pct}%</span>` : ""} (${ds.requirements_traceability.verified_count} verified · ${ds.requirements_traceability.warning_count || 0} warning · ${ds.requirements_traceability.failing_count} failing · ${ds.requirements_traceability.skipped_only_count || 0} skipped-only · ${ds.requirements_traceability.uncovered_count} uncovered)</div>` : ""}
             ${ds.coverage_gaps && ds.coverage_gaps.total_gaps > 0 ? `<div class="small" style="margin-bottom:6px;"><strong>Coverage Gaps (${ds.coverage_gaps.total_gaps}):</strong> ${ds.coverage_gaps.gaps.map((g) => `<span class="badge badge-neutral" style="margin-right:4px;">${esc(g.gap_type)}: ${esc(g.target)}</span>`).join("")}</div>` : ""}
             ${ds.investigation_brief && (ds.investigation_brief.citations || []).length ? `<div class="xs muted" style="margin-top:6px;"><strong>Investigation Brief:</strong> ${esc(ds.investigation_brief.summary)} (${ds.investigation_brief.citations.length} cited event(s))</div>` : ""}
@@ -1757,9 +1788,18 @@
         const layers = [...new Set(allEvents.map((e) => e.layer))];
         const engines = [...new Set(allEvents.map((e) => e.engine_name))];
         const tags = [...new Set(allEvents.flatMap((e) => e.tags || []))].sort();
+        const owners = [...new Set(allEvents.map((e) => e.owner).filter(Boolean))].sort();
+        const priorities = [...new Set(allEvents.map((e) => e.priority).filter(Boolean))].sort();
+        const modules = [...new Set(allEvents.map((e) => e.module).filter(Boolean))].sort();
+        const features = [...new Set(allEvents.map((e) => e.feature).filter(Boolean))].sort();
         const devices = [...new Set(allEvents.map((e) => String((e.device_info && (e.device_info.profile_name || e.device_info.browser)) || "")).filter(Boolean))].sort();
 
         const filtered = getFilteredEvents(detail);
+        const pageSize = 100;
+        const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+        state.eventPage = Math.min(state.eventPage, pageCount);
+        const pageStart = (state.eventPage - 1) * pageSize;
+        const visibleEvents = filtered.slice(pageStart, pageStart + pageSize);
         if (!state.selectedEventId || !filtered.some((e) => e.event_id === state.selectedEventId)) {
           const priority = filtered.find((e) => e.status === "failed" || e.status === "error") || filtered[0];
           state.selectedEventId = priority ? priority.event_id : null;
@@ -1768,7 +1808,7 @@
 
         // Group filtered events by Layer -> Suite
         const byLayer = new Map();
-        for (const ev of filtered) {
+        for (const ev of visibleEvents) {
           if (!byLayer.has(ev.layer)) byLayer.set(ev.layer, new Map());
           const suiteMap = byLayer.get(ev.layer);
           const suiteKey = `${ev.engine_name} · ${ev.suite_name}`;
@@ -1810,7 +1850,12 @@
           <section class="panel">
             <div class="panel-header">
               <h3>Execution Tree (${filtered.length}/${allEvents.length})</h3>
-              <button id="btn-reset-filters" class="btn btn-xs" type="button">Reset Filters</button>
+              <div class="toolbar">
+                <button id="btn-explorer-prev" class="btn btn-xs" type="button" ${state.eventPage <= 1 ? "disabled" : ""}>Previous</button>
+                <span class="muted small">Page ${state.eventPage} of ${pageCount} · ${filtered.length ? `${pageStart + 1}–${Math.min(pageStart + pageSize, filtered.length)} of ${filtered.length}` : "0 results"}</span>
+                <button id="btn-explorer-next" class="btn btn-xs" type="button" ${state.eventPage >= pageCount ? "disabled" : ""}>Next</button>
+                <button id="btn-reset-filters" class="btn btn-xs" type="button">Reset Filters</button>
+              </div>
             </div>
             <div class="filter-strip">
               <input id="exp-search" class="search-input" type="text" placeholder="Search test, error, URL, traceparent (/)..." value="${esc(state.filters.query)}" />
@@ -1840,9 +1885,20 @@
                 <option value="all">All Devices</option>
                 ${devices.map((d) => `<option value="${esc(d)}" ${state.filters.device === d ? "selected" : ""}>${esc(d)}</option>`).join("")}
               </select>` : ""}
-              ${tags.length ? `<select id="exp-tag" class="select-input" aria-label="Filter tag">
-                <option value="all">All Tags</option>
-                ${tags.map((t) => `<option value="${esc(t)}" ${state.filters.tag === t ? "selected" : ""}>#${esc(t)}</option>`).join("")}
+              ${owners.length ? `<select id="exp-owner" class="select-input" aria-label="Filter owner" multiple size="2">
+                ${owners.map((value) => `<option value="${esc(value)}" ${state.filters.owner.includes(value) ? "selected" : ""}>Owner: ${esc(value)}</option>`).join("")}
+              </select>` : ""}
+              ${priorities.length ? `<select id="exp-priority" class="select-input" aria-label="Filter priority" multiple size="2">
+                ${priorities.map((value) => `<option value="${esc(value)}" ${state.filters.priority.includes(value) ? "selected" : ""}>Priority: ${esc(value)}</option>`).join("")}
+              </select>` : ""}
+              ${modules.length ? `<select id="exp-module" class="select-input" aria-label="Filter module" multiple size="2">
+                ${modules.map((value) => `<option value="${esc(value)}" ${state.filters.module.includes(value) ? "selected" : ""}>Module: ${esc(value)}</option>`).join("")}
+              </select>` : ""}
+              ${features.length ? `<select id="exp-feature" class="select-input" aria-label="Filter feature" multiple size="2">
+                ${features.map((value) => `<option value="${esc(value)}" ${state.filters.feature.includes(value) ? "selected" : ""}>Feature: ${esc(value)}</option>`).join("")}
+              </select>` : ""}
+              ${tags.length ? `<select id="exp-tag" class="select-input" aria-label="Filter tags" multiple size="2">
+                ${tags.map((t) => `<option value="${esc(t)}" ${state.filters.tag.includes(t) ? "selected" : ""}>#${esc(t)}</option>`).join("")}
               </select>` : ""}
             </div>
             <div class="tree-scroll">${treeHtml}</div>
@@ -2293,11 +2349,15 @@
           return;
         }
 
-        if (state.tab === "overview") root.innerHTML = renderOverview(detail);
-        else if (state.tab === "explorer") root.innerHTML = renderExplorer(detail);
-        else if (state.tab === "timeline") root.innerHTML = renderTimelineAndTraces(detail);
-        else if (state.tab === "domains") root.innerHTML = renderDomainInsights(detail);
-        else if (state.tab === "diff") root.innerHTML = renderRunDiff();
+        const eventExport = detail && detail.event_export;
+        const boundedDetailsNote = eventExport && eventExport.truncated
+          ? `<div class="panel muted small" role="note">This offline export includes ${Number(eventExport.included_count || 0).toLocaleString()} of ${Number(eventExport.total_count || 0).toLocaleString()} events for this run. Run summaries use all events. Filters, event examples, and trace details use the included events. Export without <code>--event-limit</code> for full offline detail.</div>`
+          : "";
+        if (state.tab === "overview") root.innerHTML = boundedDetailsNote + renderOverview(detail);
+        else if (state.tab === "explorer") root.innerHTML = boundedDetailsNote + renderExplorer(detail);
+        else if (state.tab === "timeline") root.innerHTML = boundedDetailsNote + renderTimelineAndTraces(detail);
+        else if (state.tab === "domains") root.innerHTML = boundedDetailsNote + renderDomainInsights(detail);
+        else if (state.tab === "diff") root.innerHTML = boundedDetailsNote + renderRunDiff();
 
         bindDynamicHandlers();
       }
@@ -2340,6 +2400,7 @@
           el.addEventListener("click", () => {
             state.activeRunId = el.getAttribute("data-select-run");
             state.selectedEventId = null;
+            state.eventPage = 1;
             render();
           });
         });
@@ -2348,6 +2409,7 @@
           el.addEventListener("click", () => {
             const st = el.getAttribute("data-filter-status") || el.getAttribute("data-jump-status") || "all";
             state.filters.status = st;
+            state.eventPage = 1;
             state.tab = "explorer";
             render();
           });
@@ -2356,6 +2418,7 @@
         root.querySelectorAll("[data-jump-layer]").forEach((el) => {
           el.addEventListener("click", () => {
             state.filters.layer = el.getAttribute("data-jump-layer") || "all";
+            state.eventPage = 1;
             state.tab = "explorer";
             render();
           });
@@ -2365,6 +2428,7 @@
           el.addEventListener("click", () => {
             state.filters.query = el.getAttribute("data-jump-query") || "";
             state.filters.status = "all";
+            state.eventPage = 1;
             state.tab = "explorer";
             render();
           });
@@ -2373,7 +2437,10 @@
         root.querySelectorAll("[data-open-event]").forEach((el) => {
           el.addEventListener("click", () => {
             const rid = el.getAttribute("data-open-run");
-            if (rid) state.activeRunId = rid;
+            if (rid) {
+              state.activeRunId = rid;
+              state.eventPage = 1;
+            }
             state.selectedEventId = el.getAttribute("data-open-event");
             state.tab = "explorer";
             render();
@@ -2398,6 +2465,7 @@
         root.querySelectorAll("[data-status-pill]").forEach((el) => {
           el.addEventListener("click", () => {
             state.filters.status = el.getAttribute("data-status-pill") || "all";
+            state.eventPage = 1;
             render();
           });
         });
@@ -2427,6 +2495,7 @@
           searchEl.addEventListener("input", () => {
             const pos = searchEl.selectionStart;
             state.filters.query = searchEl.value;
+            state.eventPage = 1;
             render();
             const again = document.getElementById("exp-search");
             if (again) {
@@ -2440,7 +2509,10 @@
           const el = document.getElementById(id);
           if (!el) return;
           el.addEventListener("change", () => {
-            state.filters[key] = el.value;
+            state.filters[key] = el.multiple
+              ? Array.from(el.selectedOptions).map((option) => option.value)
+              : el.value;
+            state.eventPage = 1;
             render();
           });
         };
@@ -2449,11 +2521,34 @@
         bindSel("exp-engine", "engine");
         bindSel("exp-device", "device");
         bindSel("exp-tag", "tag");
+        bindSel("exp-owner", "owner");
+        bindSel("exp-priority", "priority");
+        bindSel("exp-module", "module");
+        bindSel("exp-feature", "feature");
 
         const resetBtn = document.getElementById("btn-reset-filters");
         if (resetBtn) {
           resetBtn.addEventListener("click", () => {
-            state.filters = { status: "all", layer: "all", engine: "all", tag: "all", device: "all", query: "", sort: "order" };
+            state.filters = {
+              status: "all", layer: "all", engine: "all", tag: [], owner: [], priority: [],
+              module: [], feature: [], device: "all", query: "", sort: "order"
+            };
+            state.eventPage = 1;
+            render();
+          });
+        }
+
+        const prevEvents = document.getElementById("btn-explorer-prev");
+        if (prevEvents) {
+          prevEvents.addEventListener("click", () => {
+            state.eventPage = Math.max(1, state.eventPage - 1);
+            render();
+          });
+        }
+        const nextEvents = document.getElementById("btn-explorer-next");
+        if (nextEvents) {
+          nextEvents.addEventListener("click", () => {
+            state.eventPage += 1;
             render();
           });
         }
@@ -2503,6 +2598,7 @@
       document.getElementById("run-selector")?.addEventListener("change", (e) => {
         state.activeRunId = e.target.value;
         state.selectedEventId = null;
+        state.eventPage = 1;
         render();
       });
       document.getElementById("btn-theme")?.addEventListener("click", toggleTheme);
@@ -2514,6 +2610,32 @@
         a.href = url;
         a.download = `qamesh-${state.activeRunId || "report"}.json`;
         a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      document.getElementById("btn-download-csv")?.addEventListener("click", () => {
+        const detail = DATA.run_details && DATA.run_details[state.activeRunId];
+        const events = detail ? getFilteredEvents(detail) : [];
+        const columns = REPORT_COLUMNS.length ? REPORT_COLUMNS : [
+          { label: "Status", source: "status" },
+          { label: "Test", source: "test_case" },
+          { label: "Duration (ms)", source: "duration_ms" },
+        ];
+        const valueFor = (event, source) => {
+          let value = event;
+          for (const part of String(source || "").split(".")) value = value == null ? "" : value[part];
+          return value == null ? "" : (typeof value === "object" ? JSON.stringify(value) : String(value));
+        };
+        const quote = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+        const csv = [
+          columns.map((column) => quote(column.label)).join(","),
+          ...events.map((event) => columns.map((column) => quote(valueFor(event, column.source))).join(",")),
+        ].join("\r\n");
+        const blob = new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `qamesh-${state.activeRunId || "report"}.csv`;
+        anchor.click();
         window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
       document.getElementById("btn-shortcuts")?.addEventListener("click", () => {
@@ -2555,6 +2677,7 @@
           const idx = list.findIndex((ev) => ev.event_id === state.selectedEventId);
           const next = e.key === "j" ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
           state.selectedEventId = list[next].event_id;
+          state.eventPage = Math.floor(next / 100) + 1;
           render();
         }
       });

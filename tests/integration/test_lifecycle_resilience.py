@@ -641,7 +641,16 @@ def test_sqlite_v2_migration_recover_stale_runs_thread_safety_and_dedup(
             ).fetchall()
         }
         raw_conn.close()
-        assert max_ver == CURRENT_SCHEMA_VERSION == 2
+        assert max_ver == CURRENT_SCHEMA_VERSION == 5
+        assert {
+            "idx_events_suite_name",
+            "idx_events_test_case",
+            "idx_events_test_id",
+            "idx_events_owner",
+            "idx_events_priority",
+            "idx_events_module",
+            "idx_events_feature",
+        }.issubset(indexes)
         assert {"idx_events_error_fingerprint", "idx_runs_status"}.issubset(indexes)
 
         dead_run = RunRecord(

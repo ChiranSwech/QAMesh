@@ -738,7 +738,7 @@ def test_compiler_png_trns_evals_trace_flakiness_and_html_parity(tmp_path: Path)
     )
     warn_ev2 = warn_ev.model_copy(update={"event_id": "w2", "status": EventStatus.WARN})
     flake = compute_flakiness_from_events([warn_ev, warn_ev2], runs_analyzed=2)
-    assert flake.insights[0].classification == "stable"
+    assert flake.insights[0].classification == "insufficient_history"
 
     escaped_fb = render_fallback_html("<script>x</script>", "<h1>head</h1>", "<p>ok</p>")
     assert "<script>x</script>" not in escaped_fb

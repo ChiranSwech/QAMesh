@@ -13,7 +13,7 @@ from typing import Any
 
 from qamesh import __version__
 from qamesh.core.config import QAMeshConfig, redact_secrets, redact_text
-from qamesh.core.events import resolve_evidence_file
+from qamesh.core.events import redact_event, resolve_evidence_file
 from qamesh.core.execution.context import compute_file_sha256
 from qamesh.core.http_security import (
     is_allowed_host,
@@ -27,6 +27,7 @@ from qamesh.core.reporting import (
     compute_quality_trends,
     inspect_failure_event,
 )
+from qamesh.core.reporting.reports import read_evidence_excerpt
 from qamesh.core.storage import SQLiteStore
 from qamesh.dashboard.exporter import (
     build_dashboard_overview,
@@ -256,14 +257,99 @@ def create_dashboard_server(
                     self._send_json(flakiness.model_dump(mode="json"))
                     return
 
+                if path.startswith("/api/runs/") and path.endswith("/events"):
+                    run_id = urllib.parse.unquote(
+                        path.removeprefix("/api/runs/").removesuffix("/events")
+                    ).strip("/")
+                    if store.get_run(run_id) is None:
+                        self._send_json(
+                            {"error": f"Run '{run_id}' not found"}, HTTPStatus.NOT_FOUND
+                        )
+                        return
+                    cursor = (query.get("cursor") or [None])[0]
+                    try:
+                        page = store.list_events_page(
+                            run_id,
+                            limit=limit,
+                            cursor=cursor,
+                            statuses=query.get("status", []),
+                            tags=query.get("tag", []),
+                            owners=query.get("owner", []),
+                            priorities=query.get("priority", []),
+                            modules=query.get("module", []),
+                            features=query.get("feature", []),
+                            layers=query.get("layer", []),
+                            engines=query.get("engine", []),
+                            query=(query.get("q") or [None])[0],
+                        )
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    excerpts: dict[str, Any] = {}
+                    urls: dict[str, str] = {}
+                    for event in page.items:
+                        for ref in event.evidence:
+                            excerpts[ref.evidence_id] = read_evidence_excerpt(
+                                ref,
+                                max_bytes=32768,
+                                root_dir=resolved_root,
+                                allowed_dirs=(resolved_artifacts, resolved_root),
+                            ).model_dump(mode="json")
+                            urls[ref.evidence_id] = f"/api/evidence/{ref.evidence_id}"
+                    self._send_json(
+                        {
+                            "events": [
+                                redact_event(event, sanitize_paths=True).model_dump(mode="json")
+                                for event in page.items
+                            ],
+                            "event_page": {
+                                "limit": limit,
+                                "total_count": page.total_count,
+                                "next_cursor": page.next_cursor,
+                                "cursor": cursor,
+                            },
+                            "evidence_excerpts": excerpts,
+                            "evidence_urls": urls,
+                        }
+                    )
+                    return
+
                 if path.startswith("/api/runs/"):
                     run_id = urllib.parse.unquote(path.removeprefix("/api/runs/")).strip("/")
-                    payload = build_run_detail_payload(
-                        store,
-                        run_id,
-                        root_dir=resolved_root,
-                        allowed_dirs=(resolved_artifacts, resolved_root),
-                    )
+                    try:
+                        event_limit = int((query.get("limit") or ["100"])[0])
+                        if not 1 <= event_limit <= 1000:
+                            raise ValueError
+                    except ValueError:
+                        self._send_json(
+                            {"error": "Event page limit must be between 1 and 1000"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    try:
+                        payload = build_run_detail_payload(
+                            store,
+                            run_id,
+                            root_dir=resolved_root,
+                            allowed_dirs=(resolved_artifacts, resolved_root),
+                            event_limit=event_limit,
+                            event_cursor=(query.get("cursor") or [None])[0],
+                            event_filters={
+                                "statuses": query.get("status", []),
+                                "tags": query.get("tag", []),
+                                "owners": query.get("owner", []),
+                                "priorities": query.get("priority", []),
+                                "modules": query.get("module", []),
+                                "features": query.get("feature", []),
+                                "layers": query.get("layer", []),
+                                "engines": query.get("engine", []),
+                                "event_id": (query.get("event_id") or [None])[0],
+                                "query": (query.get("q") or [None])[0],
+                            },
+                        )
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
                     if payload is None:
                         self._send_json(
                             {"error": f"Run '{run_id}' not found"},

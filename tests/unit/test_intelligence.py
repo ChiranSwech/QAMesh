@@ -139,3 +139,28 @@ def test_phase2_root_cause_retries_reliability_impact_and_recommendations() -> N
     assert "## Quality Intelligence" in md
     assert "### Root-Cause Correlation" in md
     assert "### Recommended Actions" in md
+
+
+def test_quality_intelligence_caps_detail_but_keeps_full_run_counts() -> None:
+    events = [
+        EventSchemaV1(
+            run_id="large-intelligence-run",
+            trace_id="11111111222222223333333344444444",
+            engine_name="dummy",
+            layer=LayerType.CORE,
+            suite_name="large-suite",
+            test_case=f"test_case_{index:03d}",
+            status=EventStatus.FAILED,
+        )
+        for index in range(250)
+    ]
+
+    report = build_quality_intelligence(events)
+
+    assert report.test_reliability_limit == 200
+    assert report.test_reliability_truncated is True
+    assert len(report.test_reliability) == 200
+    reliability_recommendation = next(
+        item for item in report.recommendations if item.category == "reliability"
+    )
+    assert "250 unreliable test(s)" in reliability_recommendation.title

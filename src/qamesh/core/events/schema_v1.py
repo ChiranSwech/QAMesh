@@ -42,6 +42,19 @@ class StrictSchemaModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
 
+class RunProvenance(StrictSchemaModel):
+    """Typed, versioned source identity for one execution run."""
+
+    provenance_version: Literal["1"] = "1"
+    ci_provider: str | None = None
+    commit_sha: str | None = None
+    branch: str | None = None
+    build_id: str | None = None
+    build_url: str | None = None
+    shard_id: str | None = None
+    run_attempt: int | None = Field(default=None, ge=1)
+
+
 class LayerType(StrEnum):
     """Supported testing categories within QAMesh."""
 
@@ -129,6 +142,8 @@ class EventSchemaV1(StrictSchemaModel):
     layer: LayerType
     suite_name: str = Field(min_length=1)
     test_case: str = Field(min_length=1)
+    test_id: str | None = Field(default=None, min_length=1)
+    retry_attempt: int | None = Field(default=None, ge=1)
     status: EventStatus
 
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -142,6 +157,10 @@ class EventSchemaV1(StrictSchemaModel):
     error: ExecutionError | None = None
     error_fingerprint: str | None = None
     tags: list[str] = Field(default_factory=list[str])
+    owner: str | None = Field(default=None, min_length=1)
+    priority: str | None = Field(default=None, min_length=1)
+    module: str | None = Field(default=None, min_length=1)
+    feature: str | None = Field(default=None, min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
 
     @model_validator(mode="after")
@@ -165,6 +184,40 @@ class EventSchemaV1(StrictSchemaModel):
                 ),
             )
 
+        if self.test_id is None:
+            source_id = self.metadata.get("test_id") or self.metadata.get("nodeid")
+            if isinstance(source_id, str) and source_id.strip():
+                object.__setattr__(self, "test_id", source_id.strip())
+        if self.retry_attempt is None:
+            attempt = self.metadata.get("retry_attempt", self.metadata.get("attempt"))
+            try:
+                attempt_number = int(attempt) if attempt is not None else None
+            except (TypeError, ValueError):
+                attempt_number = None
+            if attempt_number is not None and attempt_number >= 1:
+                object.__setattr__(self, "retry_attempt", attempt_number)
+
+        for field_name in ("owner", "priority", "module", "feature"):
+            raw_value = getattr(self, field_name)
+            if isinstance(raw_value, str) and raw_value.strip():
+                object.__setattr__(self, field_name, raw_value.strip())
+                continue
+            metadata_value = self.metadata.get(field_name)
+            if isinstance(metadata_value, str) and metadata_value.strip():
+                object.__setattr__(self, field_name, metadata_value.strip())
+                continue
+            prefix = f"{field_name}:"
+            tagged_value = next(
+                (
+                    tag.split(":", 1)[1].strip()
+                    for tag in self.tags
+                    if tag.casefold().startswith(prefix) and tag.split(":", 1)[1].strip()
+                ),
+                None,
+            )
+            if tagged_value:
+                object.__setattr__(self, field_name, tagged_value)
+
         return self
 
 
@@ -187,3 +240,4 @@ class RunRecord(StrictSchemaModel):
     skipped_events: int = Field(default=0, ge=0)
     error_events: int = Field(default=0, ge=0)
     metadata: dict[str, Any] = Field(default_factory=dict[str, Any])
+    provenance: RunProvenance | None = None

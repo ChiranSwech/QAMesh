@@ -5,6 +5,7 @@ import type {
   DashboardOverview,
   EventSchemaV1,
   RunDetailPayload,
+  RunEventFilters,
   ScreenshotGalleryItem,
   TraceDetailPayload,
 } from "./api/types";
@@ -57,25 +58,41 @@ export function App() {
     setCompareMode(false);
     setLightboxIndex(null);
     try {
-      const detail = await dashboardClient.loadRunDetail(runId);
+      const detail = await dashboardClient.loadRunDetail(runId, focusEventId);
       setSelectedRun(detail);
       const target = focusEventId
         ? detail.events.find((ev) => ev.event_id === focusEventId)
         : detail.events.find((ev) => ev.status === "failed" || ev.status === "error") ??
           detail.events[0];
       setSelectedEvent(target ?? null);
-
-      try {
-        const trace = await dashboardClient.loadTraceDetail(detail.report.run.trace_id);
-        setSelectedTrace(trace);
-      } catch {
-        setSelectedTrace(null);
-      }
+      setSelectedTrace(null);
       window.location.hash = `#/runs/${encodeURIComponent(runId)}`;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
+
+  const loadRunEventPage = useCallback(
+    async (cursor: string | null, filters: RunEventFilters) => {
+      const runId = selectedRun?.report.run.run_id;
+      if (!runId) return;
+      try {
+        const page = await dashboardClient.loadRunEventPage(runId, cursor, filters);
+        setSelectedRun((current) =>
+          current?.report.run.run_id === runId ? { ...current, ...page } : current
+        );
+        setSelectedEvent((current) => {
+          if (current && page.events.some((event) => event.event_id === current.event_id)) {
+            return current;
+          }
+          return page.events[0] ?? null;
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [selectedRun?.report.run.run_id]
+  );
 
   const openTrace = useCallback(async (traceId: string) => {
     setError(null);
@@ -228,9 +245,11 @@ export function App() {
           <div className="main-primary">
             <Suspense fallback={<div className="panel muted">Loading run timeline...</div>}>
               <RunTimelineView
+                  key={`${selectedRun.report.run.run_id}:${selectedRun.focus_event_id ?? ""}`}
                 detail={selectedRun}
                 selectedEventId={selectedEvent?.event_id ?? null}
                 onSelectEvent={setSelectedEvent}
+                  onLoadEventPage={dataMode === "live" ? loadRunEventPage : undefined}
                 onSelectTrace={(tid) => void openTrace(tid)}
                 onOpenShot={openShotInLightbox}
                 onBack={backToTrends}

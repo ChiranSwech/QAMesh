@@ -95,4 +95,6 @@ nav:
       - Extending with Plugins: en/reference/plugins.md
   - Architecture:
       - Hosted Multi-Team Portal: en/architecture/hosted-multi-team-portal.md
+  - Roadmap:
+      - Product Remediation Plan: en/roadmap/qamesh-remediation-plan.md
   - FAQ: en/faq.md

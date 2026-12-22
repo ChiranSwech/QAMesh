@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import Literal, cast
+from datetime import UTC, datetime
+from typing import Any, Literal, cast
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
@@ -16,6 +18,7 @@ from qamesh.core.events.schema_v1 import (
 )
 from qamesh.core.reporting.domain_intelligence import DomainIntelligenceReport
 from qamesh.core.reporting.intelligence import QualityIntelligenceReport
+from qamesh.core.reporting.requirements_inventory import RequirementInventory
 
 RequirementStatus = Literal["verified", "warning", "failing", "skipped", "uncovered"]
 ReleaseDecisionCode = Literal["GO", "GO_WITH_CONDITIONS", "NO_GO", "INCONCLUSIVE"]
@@ -34,6 +37,9 @@ class RequirementTraceEntry(StrictSchemaModel):
     passed_count: int = Field(default=0, ge=0)
     failed_count: int = Field(default=0, ge=0)
     skipped_count: int = Field(default=0, ge=0)
+    title: str = ""
+    external_status: str = ""
+    project: str = ""
 
 
 class RequirementsTraceability(StrictSchemaModel):
@@ -54,6 +60,11 @@ class RequirementsTraceability(StrictSchemaModel):
     linked_coverage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     verified_coverage_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     coverage_pct: float = Field(ge=0.0, le=100.0)
+    coverage_scope: Literal["linked_ids_only", "inventory"] = "linked_ids_only"
+    inventory_source: str | None = None
+    inventory_synced_at: datetime | None = None
+    inventory_snapshot_version: str | None = None
+    inventory_stale: bool | None = None
     entries: list[RequirementTraceEntry] = Field(default_factory=list[RequirementTraceEntry])
 
 
@@ -82,6 +93,7 @@ class ReleaseGatePolicy(StrictSchemaModel):
     execution and complete p95 evidence mandatory—returning ``INCONCLUSIVE`` if missing.
     """
 
+    profile: Literal["strict", "balanced", "smoke"] = "strict"
     min_executed_pass_rate: float = Field(default=1.0, ge=0.0, le=1.0)
     max_failures: int = Field(default=0, ge=0)
     max_critical_a11y: int = Field(default=0, ge=0)
@@ -92,6 +104,78 @@ class ReleaseGatePolicy(StrictSchemaModel):
     require_performance: bool = False
     require_reliability: bool = False
     min_reliability_index: float = Field(default=0.0, ge=0.0, le=100.0)
+    by_layer: dict[str, ScopedGatePolicy] = Field(default_factory=dict)
+    by_priority: dict[str, ScopedGatePolicy] = Field(default_factory=dict)
+    by_suite: dict[str, ScopedGatePolicy] = Field(default_factory=dict)
+    waivers: tuple[ReleaseGateWaiver, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_named_profile_defaults(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = cast(dict[str, Any], value.copy())
+        profile = data.get("profile", "strict")
+        profile_name = profile if isinstance(profile, str) else "strict"
+        profile_defaults = {
+            "balanced": {
+                "min_executed_pass_rate": 0.98,
+                "max_failures": 3,
+                "min_failure_evidence_pct": 80.0,
+                "max_skipped_ratio": 0.40,
+            },
+            "smoke": {
+                "min_executed_pass_rate": 0.90,
+                "max_failures": 5,
+                "min_failure_evidence_pct": 0.0,
+                "max_skipped_ratio": 0.50,
+            },
+        }
+        for name, default in profile_defaults.get(profile_name, {}).items():
+            data.setdefault(name, default)
+        return data
+
+    @classmethod
+    def named(cls, profile: Literal["strict", "balanced", "smoke"]) -> ReleaseGatePolicy:
+        """Build one of the documented release-gate profiles."""
+        return cls(profile=profile)
+
+
+class ScopedGatePolicy(StrictSchemaModel):
+    """Optional override values for one layer, priority, or suite scope."""
+
+    min_executed_pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_failures: int | None = Field(default=None, ge=0)
+
+
+class ReleaseGateWaiver(StrictSchemaModel):
+    """Auditable, expiring exception scoped to a test and/or gate."""
+
+    waiver_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1)
+    reason: str = Field(min_length=1)
+    issue_link: str | None = None
+    owner: str = Field(min_length=1)
+    approver: str = Field(min_length=1)
+    created_at: datetime
+    expires_at: datetime
+    test_id: str | None = None
+    suite: str | None = None
+    layer: str | None = None
+    priority: str | None = None
+    gate_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_scope_and_lifetime(self) -> ReleaseGateWaiver:
+        if not any((self.test_id, self.suite, self.layer, self.priority, self.gate_id)):
+            raise ValueError("A waiver must identify a test, suite, layer, priority, or gate")
+        if self.created_at.tzinfo is None or self.expires_at.tzinfo is None:
+            raise ValueError("Waiver timestamps must include a timezone")
+        if self.expires_at <= self.created_at:
+            raise ValueError("Waiver expiry must be after its creation time")
+        return self
+
+
+ReleaseGatePolicy.model_rebuild()
 
 
 class ReleaseGateResult(StrictSchemaModel):
@@ -104,6 +188,8 @@ class ReleaseGateResult(StrictSchemaModel):
     target: str
     blocking: bool
     explanation: str
+    waived_count: int = Field(default=0, ge=0)
+    waived_test_ids: list[str] = Field(default_factory=list[str])
 
 
 class ReleaseDecision(StrictSchemaModel):
@@ -113,6 +199,9 @@ class ReleaseDecision(StrictSchemaModel):
     summary: str
     blocking_failures: int = Field(ge=0)
     warnings: int = Field(ge=0)
+    policy_profile: Literal["strict", "balanced", "smoke"] = "strict"
+    active_waivers: int = Field(default=0, ge=0)
+    expired_waivers: int = Field(default=0, ge=0)
     gates: list[ReleaseGateResult] = Field(default_factory=list[ReleaseGateResult])
 
 
@@ -180,6 +269,7 @@ def build_requirements_traceability(
     events: Sequence[EventSchemaV1],
     *,
     expected_requirements: Sequence[str] | None = None,
+    inventory: RequirementInventory | None = None,
 ) -> RequirementsTraceability:
     """Map requirement IDs from tags/metadata to executed test cases."""
     buckets: dict[str, list[EventSchemaV1]] = defaultdict(list)
@@ -187,7 +277,9 @@ def build_requirements_traceability(
         for req_id in _extract_requirement_ids(ev):
             buckets[req_id].append(ev)
 
-    all_ids = sorted(set(buckets.keys()) | set(expected_requirements or ()))
+    inventory_ids: set[str] = set(inventory.requirement_ids) if inventory is not None else set()
+    all_ids = sorted(set(buckets.keys()) | set(expected_requirements or ()) | inventory_ids)
+    inventory_details = inventory.details if inventory is not None else {}
     entries: list[RequirementTraceEntry] = []
     linked = 0
     executed_reqs = 0
@@ -201,7 +293,16 @@ def build_requirements_traceability(
         evs = buckets.get(req_id, [])
         if not evs:
             uncovered += 1
-            entries.append(RequirementTraceEntry(requirement_id=req_id, status="uncovered"))
+            details = inventory_details.get(req_id, {})
+            entries.append(
+                RequirementTraceEntry(
+                    requirement_id=req_id,
+                    status="uncovered",
+                    title=details.get("title", ""),
+                    external_status=details.get("external_status", ""),
+                    project=details.get("project", ""),
+                )
+            )
             continue
         linked += 1
         passed = sum(1 for e in evs if e.status == EventStatus.PASSED)
@@ -222,6 +323,7 @@ def build_requirements_traceability(
         else:
             status = "skipped"
             skipped_only += 1
+        details = inventory_details.get(req_id, {})
         entries.append(
             RequirementTraceEntry(
                 requirement_id=req_id,
@@ -230,6 +332,9 @@ def build_requirements_traceability(
                 passed_count=passed,
                 failed_count=failed,
                 skipped_count=skipped,
+                title=details.get("title", ""),
+                external_status=details.get("external_status", ""),
+                project=details.get("project", ""),
             )
         )
 
@@ -248,6 +353,11 @@ def build_requirements_traceability(
         linked_coverage_pct=linked_pct,
         verified_coverage_pct=verified_pct,
         coverage_pct=verified_pct,
+        coverage_scope="inventory" if inventory is not None else "linked_ids_only",
+        inventory_source=inventory.source if inventory is not None else None,
+        inventory_synced_at=inventory.synced_at if inventory is not None else None,
+        inventory_snapshot_version=inventory.snapshot_version if inventory is not None else None,
+        inventory_stale=inventory.is_stale() if inventory is not None else None,
         entries=entries,
     )
 
@@ -316,22 +426,70 @@ def analyze_coverage_gaps(
     return CoverageGapReport(total_gaps=len(gaps), gaps=gaps)
 
 
+def _waiver_matches_event(
+    waiver: ReleaseGateWaiver,
+    event: EventSchemaV1,
+    gate_id: str,
+) -> bool:
+    if waiver.gate_id and not (
+        gate_id == waiver.gate_id or gate_id.startswith(f"{waiver.gate_id}:")
+    ):
+        return False
+    if waiver.test_id and waiver.test_id not in {
+        event.test_id,
+        event.test_case,
+        f"{event.engine_name}::{event.layer.value}::{event.suite_name}::{event.test_case}",
+    }:
+        return False
+    if waiver.suite and waiver.suite != event.suite_name:
+        return False
+    if waiver.layer and waiver.layer != event.layer.value:
+        return False
+    return not (waiver.priority and waiver.priority != event.priority)
+
+
+def _active_and_expired_waivers(
+    policy: ReleaseGatePolicy,
+    evaluated_at: datetime,
+) -> tuple[tuple[ReleaseGateWaiver, ...], tuple[ReleaseGateWaiver, ...]]:
+    active = tuple(
+        waiver for waiver in policy.waivers if waiver.created_at <= evaluated_at < waiver.expires_at
+    )
+    expired = tuple(waiver for waiver in policy.waivers if waiver.expires_at <= evaluated_at)
+    return active, expired
+
+
 def evaluate_release_gates(
     events: Sequence[EventSchemaV1],
     *,
     policy: ReleaseGatePolicy | None = None,
     quality_intelligence: QualityIntelligenceReport | None = None,
     domain_intelligence: DomainIntelligenceReport | None = None,
+    evaluated_at: datetime | None = None,
 ) -> ReleaseDecision:
     """Evaluate configurable go/no-go release quality gates."""
     pol = policy or ReleaseGatePolicy()
+    now = evaluated_at or datetime.now(UTC)
+    active_waivers, expired_waivers = _active_and_expired_waivers(pol, now)
     total = len(events)
     skipped = sum(1 for ev in events if ev.status == EventStatus.SKIPPED)
     executed = max(0, total - skipped)
     passed = sum(1 for ev in events if ev.status == EventStatus.PASSED)
     failed_evs = [ev for ev in events if ev.status in (EventStatus.FAILED, EventStatus.ERROR)]
-    failed_cnt = len(failed_evs)
-    exec_rate = (passed / executed) if executed > 0 else 0.0
+    waived_failures = [
+        ev
+        for ev in failed_evs
+        if any(_waiver_matches_event(waiver, ev, "max_failures") for waiver in active_waivers)
+    ]
+    waived_event_ids = {ev.event_id for ev in waived_failures}
+    failed_cnt = len(failed_evs) - len(waived_event_ids)
+    waived_rate_ids = {
+        ev.event_id
+        for ev in failed_evs
+        if any(_waiver_matches_event(waiver, ev, "executed_pass_rate") for waiver in active_waivers)
+    }
+    effective_executed = max(0, executed - len(waived_rate_ids))
+    exec_rate = (passed / effective_executed) if effective_executed > 0 else 0.0
     skip_ratio = (skipped / total) if total > 0 else 0.0
     ev_with_art = sum(1 for ev in failed_evs if ev.evidence)
     ev_pct = (ev_with_art / failed_cnt) * 100.0 if failed_cnt > 0 else 100.0
@@ -357,6 +515,8 @@ def evaluate_release_gates(
                     else f"{failed_cnt} failing/errored test(s) exceed policy limit."
                 )
             ),
+            waived_count=len(waived_event_ids),
+            waived_test_ids=sorted(ev.test_id or ev.test_case for ev in waived_failures),
         ),
         ReleaseGateResult(
             gate_id="executed_pass_rate",
@@ -377,6 +537,10 @@ def evaluate_release_gates(
                     if exec_rate >= pol.min_executed_pass_rate
                     else "Executed pass rate (excluding skipped) is below policy threshold."
                 )
+            ),
+            waived_count=len(waived_rate_ids),
+            waived_test_ids=sorted(
+                ev.test_id or ev.test_case for ev in failed_evs if ev.event_id in waived_rate_ids
             ),
         ),
         ReleaseGateResult(
@@ -406,6 +570,111 @@ def evaluate_release_gates(
             ),
         ),
     ]
+
+    def add_scoped_checks(scope_name: str, rules: dict[str, ScopedGatePolicy]) -> None:
+        for scope_value, override in sorted(rules.items()):
+            if scope_name == "layer":
+                scoped_events = [ev for ev in events if ev.layer.value == scope_value]
+            elif scope_name == "priority":
+                scoped_events = [ev for ev in events if ev.priority == scope_value]
+            else:
+                scoped_events = [ev for ev in events if ev.suite_name == scope_value]
+            if not scoped_events:
+                continue
+            scope_id = f"{scope_name}:{scope_value}"
+            scoped_executed = sum(1 for ev in scoped_events if ev.status != EventStatus.SKIPPED)
+            scoped_failed = [
+                ev for ev in scoped_events if ev.status in (EventStatus.FAILED, EventStatus.ERROR)
+            ]
+            for gate_name, limit, actual_value, threshold, _op in (
+                (
+                    "max_failures",
+                    override.max_failures,
+                    len(scoped_failed),
+                    override.max_failures,
+                    "<=",
+                ),
+                (
+                    "executed_pass_rate",
+                    override.min_executed_pass_rate,
+                    sum(1 for ev in scoped_events if ev.status == EventStatus.PASSED),
+                    override.min_executed_pass_rate,
+                    ">=",
+                ),
+            ):
+                if limit is None:
+                    continue
+                gate_id = f"{gate_name}:{scope_id}"
+                scoped_waived = [
+                    ev
+                    for ev in scoped_failed
+                    if any(_waiver_matches_event(waiver, ev, gate_id) for waiver in active_waivers)
+                ]
+                waived_ids = {ev.event_id for ev in scoped_waived}
+                if gate_name == "max_failures":
+                    actual = len(scoped_failed) - len(waived_ids)
+                    target_value = cast(int, threshold)
+                    passed_gate = actual <= target_value
+                    actual_text = str(actual)
+                    target_text = f"<= {target_value}"
+                else:
+                    effective_count = max(0, scoped_executed - len(waived_ids))
+                    actual = actual_value / effective_count if effective_count else 0.0
+                    target_value = cast(float, threshold)
+                    passed_gate = actual >= target_value
+                    actual_text = f"{round(actual * 100.0, 1)}%"
+                    target_text = f">= {round(target_value * 100.0, 1)}%"
+                gates.append(
+                    ReleaseGateResult(
+                        gate_id=gate_id,
+                        name=f"{scope_value} {gate_name.replace('_', ' ').title()}",
+                        status="pass" if passed_gate else "fail",
+                        actual=actual_text,
+                        target=target_text,
+                        blocking=True,
+                        explanation=(
+                            f"Scoped {scope_name} policy passed for '{scope_value}'."
+                            if passed_gate
+                            else f"Scoped {scope_name} policy failed for '{scope_value}'."
+                        ),
+                        waived_count=len(waived_ids),
+                        waived_test_ids=sorted(ev.test_id or ev.test_case for ev in scoped_waived),
+                    )
+                )
+
+    add_scoped_checks("layer", pol.by_layer)
+    add_scoped_checks("priority", pol.by_priority)
+    add_scoped_checks("suite", pol.by_suite)
+
+    if active_waivers:
+        gates.append(
+            ReleaseGateResult(
+                gate_id="active_waivers",
+                name="Active Known-Issue Waivers",
+                status="warn",
+                actual=str(len(active_waivers)),
+                target="reviewed before release",
+                blocking=False,
+                explanation="Active waivers remain visible and do not change stored test outcomes.",
+                waived_count=len(waived_event_ids),
+                waived_test_ids=sorted(ev.test_id or ev.test_case for ev in waived_failures),
+            )
+        )
+    for waiver in expired_waivers:
+        gates.append(
+            ReleaseGateResult(
+                gate_id=f"expired_waiver:{waiver.waiver_id}",
+                name="Expired Known-Issue Waiver",
+                status="warn",
+                actual=waiver.expires_at.isoformat(),
+                target="renew explicitly or remove",
+                blocking=False,
+                explanation=(
+                    f"Waiver for {waiver.test_id or waiver.suite or waiver.gate_id} expired; "
+                    "it no longer suppresses release-gate findings."
+                ),
+            )
+        )
 
     a11y_data = domain_intelligence.accessibility if domain_intelligence is not None else None
     if a11y_data is not None:
@@ -598,6 +867,9 @@ def evaluate_release_gates(
         summary=summary,
         blocking_failures=blocking_fails,
         warnings=warnings,
+        policy_profile=pol.profile,
+        active_waivers=len(active_waivers),
+        expired_waivers=len(expired_waivers),
         gates=gates,
     )
 
@@ -698,6 +970,7 @@ def build_decision_support(
     historical_run_count: int = 1,
     executed_pass_rate: float = 0.0,
     expected_requirements: Sequence[str] | None = None,
+    requirements_inventory: RequirementInventory | None = None,
     expected_layers: Sequence[LayerType] | None = None,
     release_policy: ReleaseGatePolicy | None = None,
     quality_intelligence: QualityIntelligenceReport | None = None,
@@ -707,6 +980,7 @@ def build_decision_support(
     traceability = build_requirements_traceability(
         events,
         expected_requirements=expected_requirements,
+        inventory=requirements_inventory,
     )
     gaps = analyze_coverage_gaps(events, traceability, expected_layers=expected_layers)
     decision = evaluate_release_gates(

@@ -48,6 +48,9 @@ dependencies = [
 web = [
     "playwright>=1.50.0,<2.0.0",
 ]
+pdf = [
+    "playwright>=1.50.0,<2.0.0",
+]
 api = [
     "httpx>=0.28.0,<1.0.0",
     "pytest>=8.3.0,<10.0.0",

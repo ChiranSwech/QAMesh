@@ -1,6 +1,8 @@
 # EventSchemaV1 Normalization Contract
 
-QAMesh normalizes results from built-in engines and importers into immutable `EventSchemaV1` records. This contract is additive and keeps `schema_version` at `1.0.0`. Framework-specific detail belongs in `metadata` or an `EvidenceRef`; the canonical status always describes the result of one test or check attempt.
+QAMesh normalizes results from built-in engines and importers into immutable `EventSchemaV1` records. This contract is additive and keeps `schema_version` at `1.0.0`. Framework-specific detail belongs in `metadata` or an `EvidenceRef`; the canonical status always describes the result of one test or check attempt. Optional typed `test_id` and `retry_attempt` fields preserve source identity and retry order when available.
+
+`RunRecord.provenance` is a separately versioned optional object. It records known CI provider, commit, branch, build, shard, and retry identity. GitHub Actions, GitLab CI, and Azure Pipelines variables are detected automatically; absent values remain unknown. SQLite migration 3 adds storage for this data and for optional test IDs and retry attempts without discarding older runs.
 
 ## Canonical statuses
 

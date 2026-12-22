@@ -13,7 +13,7 @@
 ![Version](https://img.shields.io/badge/version-0.7.0-6366f1.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 
-[**Documentation (EN)**](docs/en/index.md) · [**Quickstart**](docs/en/getting-started/existing-project.md) · [**Test Guides**](docs/en/guides/web-playwright.md) · [**Reports & CI**](docs/en/reports/generating-reports.md) · [**FAQ**](docs/en/faq.md)
+[**Documentation (EN)**](docs/en/index.md) · [**Quickstart**](docs/en/getting-started/existing-project.md) · [**Test Guides**](docs/en/guides/web-playwright.md) · [**Reports & CI**](docs/en/reports/generating-reports.md) · [**Product Roadmap**](docs/en/roadmap/qamesh-remediation-plan.md) · [**FAQ**](docs/en/faq.md)
 
 </div>
 
@@ -33,6 +33,8 @@ QAMesh is for QA and engineering teams that run two or more testing layers—web
 - **Opt-in capabilities:** The IDE MCP server (`qamesh[mcp]`), exploratory testing and healing, and third-party plugins are optional additions.
 
 Redaction has clear limits: QAMesh masks supported text and structured secrets, but it does not inspect screenshot pixels, opaque trace archives, or arbitrary application PII. Use failure-only or disabled capture where appropriate and set short CI artifact retention.
+
+The live dashboard pages run events from SQLite and keeps its event response bounded. Offline dashboard bundles retain full run data. Single-file reports do too by default, with an optional per-run event detail cap such as `qamesh report export --single-file --event-limit 1000`. Run summaries remain complete in bounded exports, and the report labels which event details were omitted.
 
 | Redacted automatically | Not redacted automatically |
 | :--- | :--- |
@@ -103,6 +105,7 @@ Full guides, configuration references, and examples live in our documentation si
 - **[Getting Started](docs/en/getting-started/overview.md)** — Language support, [existing project setup](docs/en/getting-started/existing-project.md), and [new project setup](docs/en/getting-started/new-project.md)
 - **[Test Guides](docs/en/guides/web-playwright.md)** — [Web](docs/en/guides/web-playwright.md) · [Mobile](docs/en/guides/mobile-mobilewright.md) · [API](docs/en/guides/api.md) · [Accessibility](docs/en/guides/accessibility.md) · [k6](docs/en/guides/performance-k6.md) · [AI Evals](docs/en/guides/ai-evals.md) · [Explore & Healing](docs/en/guides/explore-healing.md)
 - **[Reports & CI](docs/en/reports/generating-reports.md)** — [Generating reports](docs/en/reports/generating-reports.md), [customizing reports](docs/en/reports/customizing-reports.md), [flakiness & tracing](docs/en/reports/analytics-tracing.md), and [CI/CD & notifiers](docs/en/reports/ci-and-notifiers.md)
+- **[Product Remediation Roadmap](docs/en/roadmap/qamesh-remediation-plan.md)** — Staged work to improve analytics trust, team reporting, import coverage, scale, and hosted collaboration
 - **[Reference](docs/en/reference/configuration.md)** — [`qamesh.yaml`](docs/en/reference/configuration.md) · [CLI](docs/en/reference/cli.md) · [`pytest` fixtures](docs/en/reference/pytest-fixtures.md) · [MCP server](docs/en/reference/mcp.md) · [Plugins](docs/en/reference/plugins.md)
 - **[Simple QA FAQ](docs/en/faq.md)** — Plain-language answers to common QA questions
 

@@ -146,6 +146,8 @@ class TRXImporter:
                     layer=LayerType.CORE,
                     suite_name=context.suite_name,
                     test_case=f"{classname}::{name}",
+                    test_id=f"trx::{context.suite_name}::{classname}::{name}",
+                    retry_attempt=attempt,
                     status=status,
                     started_at=start,
                     ended_at=end,

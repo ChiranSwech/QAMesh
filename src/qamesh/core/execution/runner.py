@@ -23,6 +23,7 @@ from qamesh.core.contracts.engine import (
     ExecutionRequest,
 )
 from qamesh.core.contracts.notifier import NotificationPayload
+from qamesh.core.events.provenance import detect_run_provenance
 from qamesh.core.events.redaction import redact_event, redact_run
 from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
@@ -244,6 +245,7 @@ class ExecutionRunner:
             status=RunStatus.RUNNING,
             trace_id=resolved_trace_id,
             started_at=started_at,
+            provenance=detect_run_provenance(),
             metadata={
                 "pid": os.getpid(),
                 "hostname": socket.gethostname(),

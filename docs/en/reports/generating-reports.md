@@ -15,7 +15,15 @@ uv run qamesh runs report <run_id> --format html --output .qamesh/report.html
 
 # Export a multi-run snapshot (last 30 runs)
 uv run qamesh report export --single-file --limit 30 --out .qamesh/standalone-report.html
+
+# Keep complete run summaries while embedding at most 1,000 event details per run
+uv run qamesh report export --single-file --limit 30 --event-limit 1000 --out .qamesh/standalone-summary.html
 ```
+
+`--event-limit` applies only to single-file HTML and bounds event details per run. Run totals and
+quality summaries still use the full run. The report labels truncated event details, and its
+event-level filters and trace views cover the included subset. Omit the option when every event must
+be available offline. Multi-file bundles continue to include complete selected run data.
 
 ## 2. Interactive Live Dashboard
 

@@ -23,9 +23,11 @@ from qamesh.core.reporting.decision_support import (
     ReleaseDecisionCode,
     ReleaseGatePolicy,
     ReleaseGateResult,
+    ReleaseGateWaiver,
     RequirementStatus,
     RequirementsTraceability,
     RequirementTraceEntry,
+    ScopedGatePolicy,
     analyze_coverage_gaps,
     build_decision_support,
     build_investigation_brief,
@@ -55,6 +57,7 @@ from qamesh.core.reporting.html_report import (
     format_run_report_html,
     render_standalone_html_payload,
 )
+from qamesh.core.reporting.impact_map import ImpactMapRule, TestImpactMap, load_test_impact_map
 from qamesh.core.reporting.intelligence import (
     ChangeImpactItem,
     ConfidenceLevel,
@@ -73,6 +76,8 @@ from qamesh.core.reporting.intelligence import (
     generate_risk_recommendations,
 )
 from qamesh.core.reporting.interoperability import format_junit_xml, format_sarif
+from qamesh.core.reporting.jira_inventory import JiraRequirementClient
+from qamesh.core.reporting.pdf_export import render_html_pdf
 from qamesh.core.reporting.reports import (
     ClusterSeverity,
     CorrelatedEvidence,
@@ -109,6 +114,11 @@ from qamesh.core.reporting.reports import (
     inspect_failure_event,
     load_run_events,
 )
+from qamesh.core.reporting.requirements_inventory import (
+    RequirementInventory,
+    RequirementInventoryItem,
+    load_requirement_inventory,
+)
 
 __all__ = [
     "AIEvalDomainAnalytics",
@@ -135,8 +145,10 @@ __all__ = [
     "GateStatus",
     "HealthStatus",
     "HistoryConfidence",
+    "ImpactMapRule",
     "InvestigationBrief",
     "InvestigationCitation",
+    "JiraRequirementClient",
     "LayerSummary",
     "PerformanceDomainAnalytics",
     "PerformanceProfileSummary",
@@ -154,7 +166,10 @@ __all__ = [
     "ReleaseDecisionCode",
     "ReleaseGatePolicy",
     "ReleaseGateResult",
+    "ReleaseGateWaiver",
     "ReliabilityTier",
+    "RequirementInventory",
+    "RequirementInventoryItem",
     "RequirementStatus",
     "RequirementTraceEntry",
     "RequirementsTraceability",
@@ -165,6 +180,8 @@ __all__ = [
     "RootCauseCorrelation",
     "RunReport",
     "RunTrendPoint",
+    "ScopedGatePolicy",
+    "TestImpactMap",
     "TestReliabilityScore",
     "TraceReport",
     "TraceSpanSummary",
@@ -206,7 +223,10 @@ __all__ = [
     "format_trace_report_text",
     "generate_risk_recommendations",
     "inspect_failure_event",
+    "load_requirement_inventory",
     "load_run_events",
+    "load_test_impact_map",
+    "render_html_pdf",
     "render_standalone_html_payload",
     "select_risk_based_tests",
 ]

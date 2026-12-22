@@ -178,15 +178,14 @@ def test_flakiness_analytics_and_risk_based_test_selection(tmp_path: Path) -> No
 
         report = analyze_flakiness(store, limit=10)
         assert report.runs_analyzed == 4
-        assert report.flaky_tests == 1
-        assert report.consistently_failing_tests == 1
-        assert report.stable_tests == 1
+        assert report.flaky_tests == 0
+        assert report.insufficient_history_tests == 3
 
         by_case = {ins.test_case: ins for ins in report.insights}
-        assert by_case["test_flaky_login"].classification == "flaky"
+        assert by_case["test_flaky_login"].classification == "insufficient_history"
         assert by_case["test_flaky_login"].transitions == 3
-        assert by_case["test_flaky_login"].flake_rate == 1.0
-        assert by_case["test_broken_payment"].classification == "consistently_failing"
+        assert by_case["test_flaky_login"].flake_rate == 0.0
+        assert by_case["test_broken_payment"].classification == "insufficient_history"
 
         registry = PluginRegistry()
         registry.register_plugin(DummyEnginePlugin(), name="dummy")

@@ -1,12 +1,18 @@
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, GitBranch, Layers, Search } from "lucide-react";
-import type { EventSchemaV1, RunDetailPayload, ScreenshotGalleryItem } from "../api/types";
+import type {
+  EventSchemaV1,
+  RunDetailPayload,
+  RunEventFilters,
+  ScreenshotGalleryItem,
+} from "../api/types";
 import {
   buildStatusBreakdownOption,
   buildTimelineChartOption,
   computeDurationStats,
   formatDuration,
 } from "../utils/chartData";
+import { paginateItems } from "../utils/pagination";
 import { LazyEChartBox as EChartBox } from "./LazyEChartBox";
 
 const DomainInsightsView = lazy(() =>
@@ -20,6 +26,7 @@ interface RunTimelineViewProps {
   onSelectTrace: (traceId: string) => void;
   onOpenShot: (shot: ScreenshotGalleryItem) => void;
   onBack: () => void;
+  onLoadEventPage?: (cursor: string | null, filters: RunEventFilters) => Promise<void>;
 }
 
 export function RunTimelineView({
@@ -29,15 +36,64 @@ export function RunTimelineView({
   onSelectTrace,
   onOpenShot,
   onBack,
+  onLoadEventPage,
 }: RunTimelineViewProps) {
   const { report, events } = detail;
   const { run } = report;
+  const serverPaged = Boolean(detail.event_page && onLoadEventPage);
   const [runTab, setRunTab] = useState<"timeline" | "domains">("timeline");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [layerFilter, setLayerFilter] = useState<string>("all");
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const [ownerFilter, setOwnerFilter] = useState<string[]>([]);
+  const [priorityFilter, setPriorityFilter] = useState<string[]>([]);
+  const [moduleFilter, setModuleFilter] = useState<string[]>([]);
+  const [featureFilter, setFeatureFilter] = useState<string[]>([]);
   const [query, setQuery] = useState<string>("");
+  const [eventPage, setEventPage] = useState<number>(1);
+  const [serverPage, setServerPage] = useState<number>(1);
+  const cursorHistory = useRef<Array<string | null>>([]);
+  const lastServerFilterKey = useRef<string | null>(null);
+
+  const serverFilters = useMemo<RunEventFilters>(
+    () => ({
+      status: statusFilter === "all" ? [] : [statusFilter],
+      layer: layerFilter === "all" ? [] : [layerFilter],
+      tag: tagFilter,
+      owner: ownerFilter,
+      priority: priorityFilter,
+      module: moduleFilter,
+      feature: featureFilter,
+      q: query.trim(),
+    }),
+    [statusFilter, layerFilter, tagFilter, ownerFilter, priorityFilter, moduleFilter, featureFilter, query]
+  );
+  const serverFilterKey = JSON.stringify(serverFilters);
+
+  const tagsFromPage = useMemo(
+    () => [...new Set(events.flatMap((ev) => ev.tags ?? []))].sort(),
+    [events]
+  );
+  const tags = detail.event_facets?.tags ?? tagsFromPage;
+  const owners = useMemo(
+    () => detail.event_facets?.owners ?? [...new Set(events.map((ev) => ev.owner).filter((value): value is string => Boolean(value)))].sort(),
+    [events, detail.event_facets?.owners],
+  );
+  const priorities = useMemo(
+    () => detail.event_facets?.priorities ?? [...new Set(events.map((ev) => ev.priority).filter((value): value is string => Boolean(value)))].sort(),
+    [events, detail.event_facets?.priorities],
+  );
+  const modules = useMemo(
+    () => detail.event_facets?.modules ?? [...new Set(events.map((ev) => ev.module).filter((value): value is string => Boolean(value)))].sort(),
+    [events, detail.event_facets?.modules],
+  );
+  const features = useMemo(
+    () => detail.event_facets?.features ?? [...new Set(events.map((ev) => ev.feature).filter((value): value is string => Boolean(value)))].sort(),
+    [events, detail.event_facets?.features],
+  );
 
   const filteredEvents = useMemo(() => {
+    if (serverPaged) return events;
     const q = query.trim().toLowerCase();
     return events.filter((ev) => {
       if (statusFilter === "missing_evidence") {
@@ -51,6 +107,21 @@ export function RunTimelineView({
       if (layerFilter !== "all" && ev.layer !== layerFilter) {
         return false;
       }
+      if (tagFilter.length && !tagFilter.some((tag) => ev.tags.includes(tag))) {
+        return false;
+      }
+      if (ownerFilter.length && !ownerFilter.includes(ev.owner ?? "")) {
+        return false;
+      }
+      if (priorityFilter.length && !priorityFilter.includes(ev.priority ?? "")) {
+        return false;
+      }
+      if (moduleFilter.length && !moduleFilter.includes(ev.module ?? "")) {
+        return false;
+      }
+      if (featureFilter.length && !featureFilter.includes(ev.feature ?? "")) {
+        return false;
+      }
       if (
         q &&
         !ev.test_case.toLowerCase().includes(q) &&
@@ -61,7 +132,68 @@ export function RunTimelineView({
       }
       return true;
     });
-  }, [events, statusFilter, layerFilter, query]);
+  }, [
+    events,
+    serverPaged,
+    statusFilter,
+    layerFilter,
+    tagFilter,
+    ownerFilter,
+    priorityFilter,
+    moduleFilter,
+    featureFilter,
+    query,
+  ]);
+
+  const eventPageSlice = useMemo(
+    () => paginateItems(filteredEvents, eventPage, 100),
+    [filteredEvents, eventPage],
+  );
+  const pageEvents = serverPaged ? events : eventPageSlice.items;
+  const visiblePage = serverPaged ? serverPage : eventPageSlice.page;
+  const pageCount = serverPaged
+    ? Math.max(1, Math.ceil((detail.event_page?.total_count ?? 0) / (detail.event_page?.limit ?? 100)))
+    : eventPageSlice.page_count;
+  const displayedTotal = serverPaged ? detail.event_page?.total_count ?? 0 : eventPageSlice.total_count;
+  const pageSize = detail.event_page?.limit ?? 100;
+  const displayedFirst = displayedTotal === 0 ? 0 : (visiblePage - 1) * pageSize + 1;
+  const displayedLast = displayedTotal === 0 ? 0 : displayedFirst + pageEvents.length - 1;
+
+  useEffect(() => {
+    if (serverPaged) return;
+    setEventPage(1);
+  }, [serverPaged, events, statusFilter, layerFilter, tagFilter, ownerFilter, priorityFilter, moduleFilter, featureFilter, query]);
+
+  useEffect(() => {
+    if (!serverPaged || !onLoadEventPage) return;
+    if (lastServerFilterKey.current === null) {
+      lastServerFilterKey.current = serverFilterKey;
+      return;
+    }
+    if (lastServerFilterKey.current === serverFilterKey) return;
+    lastServerFilterKey.current = serverFilterKey;
+    cursorHistory.current = [];
+    setServerPage(1);
+    const timeout = window.setTimeout(() => {
+      void onLoadEventPage(null, serverFilters);
+    }, 250);
+    return () => window.clearTimeout(timeout);
+  }, [serverPaged, serverFilterKey, onLoadEventPage, serverFilters]);
+
+  const goToNextServerPage = () => {
+    const nextCursor = detail.event_page?.next_cursor;
+    if (!serverPaged || !nextCursor || !onLoadEventPage) return;
+    cursorHistory.current.push(detail.event_page?.cursor ?? null);
+    setServerPage((page) => page + 1);
+    void onLoadEventPage(nextCursor, serverFilters);
+  };
+
+  const goToPreviousServerPage = () => {
+    if (!serverPaged || !cursorHistory.current.length || !onLoadEventPage) return;
+    const previousCursor = cursorHistory.current.pop() ?? null;
+    setServerPage((page) => Math.max(1, page - 1));
+    void onLoadEventPage(previousCursor, serverFilters);
+  };
 
   const execSum = report.executive_summary ?? null;
   const readiness = report.quality_readiness ?? null;
@@ -127,14 +259,27 @@ export function RunTimelineView({
         </div>
       </div>
 
+      {detail.report_scope === "aggregate" && (
+        <div className="panel muted small">
+          This run has {run.total_events.toLocaleString()} events. Run totals and layer counts are aggregated in SQLite. Event pages and filters remain available below. Cross-event intelligence cards are omitted in this fast view.
+        </div>
+      )}
+
       {runTab === "domains" ? (
-        <Suspense fallback={<div className="panel muted">Loading domain insights...</div>}>
-          <DomainInsightsView
-            detail={detail}
-            onSelectEvent={onSelectEvent}
-            onOpenShot={onOpenShot}
-          />
-        </Suspense>
+        <>
+          {serverPaged && (
+            <div className="panel muted small">
+              Run-wide quality totals are shown above. Event-level examples and evidence below use the currently loaded page ({events.length} events).
+            </div>
+          )}
+          <Suspense fallback={<div className="panel muted">Loading domain insights...</div>}>
+            <DomainInsightsView
+              detail={detail}
+              onSelectEvent={onSelectEvent}
+              onOpenShot={onOpenShot}
+            />
+          </Suspense>
+        </>
       ) : (
         <>
           {execSum && (
@@ -282,6 +427,11 @@ export function RunTimelineView({
                 Passed on Retry:{" "}
                 <strong className="mono">{qi.retry_analytics.passed_on_retry}</strong>
               </div>
+              {qi.test_reliability_truncated && (
+                <div className="muted small" style={{ marginBottom: 8 }}>
+                  Reliability totals cover the full run. The detailed list is limited to the {qi.test_reliability_limit ?? 200} lowest-scoring tests.
+                </div>
+              )}
               {qi.root_causes.length > 0 && (
                 <div className="table-wrap" style={{ marginBottom: 8 }}>
                   <table>
@@ -528,6 +678,24 @@ export function RunTimelineView({
                 <strong className="mono">{ds.project_health.score}/100</strong> (
                 <span className="mono">{ds.project_health.status}</span>)
               </div>
+              <div className="muted small" style={{ marginBottom: 8 }}>
+                Policy: <strong>{ds.release_decision.policy_profile ?? "strict"}</strong> ·{" "}
+                {ds.release_decision.active_waivers ?? 0} active waiver(s) ·{" "}
+                {ds.release_decision.expired_waivers ?? 0} expired waiver(s)
+              </div>
+              {ds.release_decision.gates?.length ? (
+                <div className="stack" style={{ marginBottom: 10 }}>
+                  {ds.release_decision.gates.map((gate) => (
+                    <div className="small" key={gate.gate_id}>
+                      <span className={`badge ${gate.status === "pass" ? "badge-passed" : gate.status === "fail" ? "badge-failed" : "badge-neutral"}`}>
+                        {gate.status}
+                      </span>{" "}
+                      <strong>{gate.name}</strong>: {gate.actual} (target {gate.target})
+                      {gate.waived_count ? ` · ${gate.waived_count} waived` : ""}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
               {ds.requirements_traceability.total_requirements > 0 && (
                 <div style={{ marginBottom: 6 }}>
                   <strong>Requirements Traceability:</strong> verified{" "}
@@ -589,7 +757,9 @@ export function RunTimelineView({
             <div className="panel">
               <div className="panel-header">
                 <h3>Execution & Span Timeline</h3>
-                <span className="muted">Click a span bar to inspect evidence & W3C traceparent</span>
+                <span className="muted">
+                  {serverPaged ? "Loaded event page · click a span to inspect evidence and trace context" : "Click a span bar to inspect evidence & W3C traceparent"}
+                </span>
               </div>
               {filteredEvents.length === 0 ? (
                 <p className="muted">No events match the active filters.</p>
@@ -611,7 +781,9 @@ export function RunTimelineView({
             <div className="panel">
               <div className="panel-header">
                 <h3>Execution Breakdown</h3>
-                <span className="muted">P95: {formatDuration(durStats.p95Ms)} · Max: {formatDuration(durStats.maxMs)}</span>
+                <span className="muted">
+                  {serverPaged ? "Loaded page · " : ""}P95: {formatDuration(durStats.p95Ms)} · Max: {formatDuration(durStats.maxMs)}
+                </span>
               </div>
               <EChartBox option={buildStatusBreakdownOption(events)} height={timelineHeight} />
             </div>
@@ -619,22 +791,43 @@ export function RunTimelineView({
 
           <section className="panel">
             <div className="panel-header wrap-gap">
-              <h3>Execution Events ({filteredEvents.length})</h3>
+              <h3>Execution Events ({displayedTotal})</h3>
+              <div className="filters-row" aria-label="Execution event pages">
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => serverPaged ? goToPreviousServerPage() : setEventPage((page) => Math.max(1, page - 1))}
+                  disabled={visiblePage <= 1}
+                >
+                  Previous
+                </button>
+                <span className="muted small" aria-live="polite">
+                  Page {visiblePage} of {pageCount} · {displayedFirst === 0 ? "0" : `${displayedFirst}–${displayedLast}`} of {displayedTotal}
+                </span>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  onClick={() => serverPaged ? goToNextServerPage() : setEventPage((page) => Math.min(pageCount, page + 1))}
+                  disabled={serverPaged ? !detail.event_page?.next_cursor : visiblePage >= pageCount}
+                >
+                  Next
+                </button>
+              </div>
               <div className="filters-row">
                 <div className="search-box">
                   <Search size={14} />
                   <input
                     type="text"
-                    placeholder="Filter test or engine..."
+                    placeholder="Filter test, suite, or engine..."
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
                 </div>
                 <select value={layerFilter} onChange={(e) => setLayerFilter(e.target.value)}>
                   <option value="all">All Layers</option>
-                  {report.layers.map((l) => (
-                    <option key={l.layer} value={l.layer}>
-                      {l.layer}
+                  {(detail.event_facets?.layers ?? report.layers.map((layer) => layer.layer)).map((layer) => (
+                    <option key={layer} value={layer}>
+                      {layer}
                     </option>
                   ))}
                 </select>
@@ -645,9 +838,70 @@ export function RunTimelineView({
                   <option value="error">error</option>
                   <option value="warn">warn</option>
                   <option value="skipped">skipped</option>
+                  <option value="missing_evidence">failed without evidence</option>
                 </select>
+                {owners.length > 0 && (
+                  <select
+                    aria-label="Filter owner"
+                    multiple
+                    size={2}
+                    value={ownerFilter}
+                    onChange={(e) => setOwnerFilter(Array.from(e.target.selectedOptions, (o) => o.value))}
+                  >
+                    {owners.map((owner) => <option key={owner} value={owner}>{owner}</option>)}
+                  </select>
+                )}
+                {priorities.length > 0 && (
+                  <select
+                    aria-label="Filter priority"
+                    multiple
+                    size={2}
+                    value={priorityFilter}
+                    onChange={(e) => setPriorityFilter(Array.from(e.target.selectedOptions, (o) => o.value))}
+                  >
+                    {priorities.map((priority) => <option key={priority} value={priority}>{priority}</option>)}
+                  </select>
+                )}
+                {modules.length > 0 && (
+                  <select
+                    aria-label="Filter module"
+                    multiple
+                    size={2}
+                    value={moduleFilter}
+                    onChange={(e) => setModuleFilter(Array.from(e.target.selectedOptions, (o) => o.value))}
+                  >
+                    {modules.map((module) => <option key={module} value={module}>{module}</option>)}
+                  </select>
+                )}
+                {features.length > 0 && (
+                  <select
+                    aria-label="Filter feature"
+                    multiple
+                    size={2}
+                    value={featureFilter}
+                    onChange={(e) => setFeatureFilter(Array.from(e.target.selectedOptions, (o) => o.value))}
+                  >
+                    {features.map((feature) => <option key={feature} value={feature}>{feature}</option>)}
+                  </select>
+                )}
+                {tags.length > 0 && (
+                  <select
+                    aria-label="Filter tags"
+                    multiple
+                    size={2}
+                    value={tagFilter}
+                    onChange={(e) => setTagFilter(Array.from(e.target.selectedOptions, (o) => o.value))}
+                  >
+                    {tags.map((tag) => <option key={tag} value={tag}>{tag}</option>)}
+                  </select>
+                )}
               </div>
             </div>
+            {detail.focus_event_id && (
+              <p className="muted small">
+                Showing the event selected from another view. Clear or change a filter to browse the full run.
+              </p>
+            )}
             <div className="table-wrap">
               <table>
                 <thead>
@@ -655,13 +909,15 @@ export function RunTimelineView({
                     <th>Status</th>
                     <th>Layer / Engine</th>
                     <th>Test Case</th>
+                    <th>Owner / Priority</th>
+                    <th>Module / Feature</th>
                     <th>Span ID</th>
                     <th>Duration</th>
                     <th>Evidence</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredEvents.map((ev) => (
+                  {pageEvents.map((ev) => (
                     <tr
                       key={ev.event_id}
                       className={ev.event_id === selectedEventId ? "row-selected" : "row-clickable"}
@@ -677,6 +933,8 @@ export function RunTimelineView({
                         <div>{ev.test_case}</div>
                         {ev.error && <div className="muted small-err">{ev.error.message}</div>}
                       </td>
+                      <td>{[ev.owner, ev.priority].filter(Boolean).join(" · ") || "—"}</td>
+                      <td>{[ev.module, ev.feature].filter(Boolean).join(" · ") || "—"}</td>
                       <td className="mono">{ev.span_id}</td>
                       <td className="mono">{formatDuration(ev.duration_ms)}</td>
                       <td className="mono">{ev.evidence.length}</td>

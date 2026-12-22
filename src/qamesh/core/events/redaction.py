@@ -13,6 +13,7 @@ from qamesh.core.events.schema_v1 import (
     EventSchemaV1,
     EvidenceRef,
     ExecutionError,
+    RunProvenance,
     RunRecord,
 )
 
@@ -123,6 +124,11 @@ def redact_event(event: EventSchemaV1, *, sanitize_paths: bool = False) -> Event
     """Return an immutable copy of *event* with secrets masked and fingerprint preserved."""
     sanitized_device = redact_secrets(event.device_info)
     sanitized_meta = redact_secrets(event.metadata)
+    sanitized_dimensions = {
+        field_name: (redact_text(value) if isinstance(value, str) else value)
+        for field_name in ("owner", "priority", "module", "feature", "test_id")
+        if (value := getattr(event, field_name)) is not None
+    }
     return event.model_copy(
         update={
             "device_info": _as_str_dict(sanitized_device),
@@ -131,6 +137,7 @@ def redact_event(event: EventSchemaV1, *, sanitize_paths: bool = False) -> Event
             ],
             "error": redact_execution_error(event.error) if event.error is not None else None,
             "metadata": _as_str_dict(sanitized_meta),
+            **sanitized_dimensions,
         }
     )
 
@@ -323,8 +330,14 @@ def resolve_evidence_file(
 def redact_run(run: RunRecord) -> RunRecord:
     """Return an immutable copy of *run* with secrets masked in metadata."""
     sanitized_meta = redact_secrets(run.metadata)
+    sanitized_provenance = run.provenance
+    if sanitized_provenance is not None:
+        sanitized_provenance = RunProvenance.model_validate(
+            redact_secrets(sanitized_provenance.model_dump(mode="json"))
+        )
     return run.model_copy(
         update={
             "metadata": _as_str_dict(sanitized_meta),
+            "provenance": sanitized_provenance,
         }
     )

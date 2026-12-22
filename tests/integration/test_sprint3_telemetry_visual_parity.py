@@ -23,6 +23,7 @@ from qamesh.core.events import (
     EventSchemaV1,
     EventStatus,
     LayerType,
+    RunProvenance,
     RunRecord,
     RunStatus,
     extract_traceparent,
@@ -319,6 +320,7 @@ def test_flakiness_parity_across_core_dashboard_api_and_standalone_html(tmp_path
                 started_at=started,
                 ended_at=started + timedelta(seconds=5),
                 total_events=4,
+                provenance=RunProvenance(ci_provider="test", commit_sha="same-revision"),
             )
             store.create_run(run)
             store.save_events(
@@ -372,7 +374,8 @@ def test_flakiness_parity_across_core_dashboard_api_and_standalone_html(tmp_path
 
         core_flake = analyze_flakiness(store, limit=30)
         assert core_flake.total_unique_tests == 4
-        assert core_flake.flaky_tests == 2  # web shared_login & accessibility shared_login
+        assert core_flake.flaky_tests == 0
+        assert core_flake.inconsistent_same_revision_tests == 2
         assert core_flake.consistently_failing_tests == 1  # FAILED/ERROR mix
         assert core_flake.stable_tests == 1  # SKIPPED doesn't cause transition!
 
@@ -380,6 +383,10 @@ def test_flakiness_parity_across_core_dashboard_api_and_standalone_html(tmp_path
         assert "playwright::web::auth::shared_login" in by_key
         assert "accessibility::accessibility::auth::shared_login" in by_key
         assert by_key["playwright::web::nav::skip_preserves_stability"].classification == "stable"
+        assert (
+            by_key["playwright::web::auth::shared_login"].classification
+            == "inconsistent_same_revision"
+        )
         assert (
             by_key["playwright::web::checkout::failed_and_errored"].classification
             == "consistently_failing"
@@ -429,9 +436,11 @@ def test_flakiness_parity_across_core_dashboard_api_and_standalone_html(tmp_path
         s_start = single_html.index(start_marker) + len(start_marker)
         s_end = single_html.index("</script>", s_start)
         single_flake = json.loads(single_html[s_start:s_end].replace("<\\/", "</"))["flakiness"]
-        expected_single = compute_flakiness_from_events(r1_evs, runs_analyzed=1).model_dump(
-            mode="json"
-        )
+        expected_single = compute_flakiness_from_events(
+            r1_evs,
+            runs_analyzed=1,
+            run_provenance={r1.run_id: r1.provenance},
+        ).model_dump(mode="json")
         assert single_flake == expected_single
     finally:
         store.close()

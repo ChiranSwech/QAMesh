@@ -55,6 +55,8 @@ from qamesh.core.importers.base import ImportErrorBase
 from qamesh.core.logging import configure_logging
 from qamesh.core.plugins import PluginRegistry, PluginRegistryError, build_default_registry
 from qamesh.core.reporting import (
+    JiraRequirementClient,
+    ReleaseGatePolicy,
     analyze_flakiness,
     build_run_report,
     build_standalone_html_from_store,
@@ -63,7 +65,10 @@ from qamesh.core.reporting import (
     format_run_report_markdown,
     format_run_report_text,
     format_trace_report_text,
+    load_requirement_inventory,
     load_run_events,
+    load_test_impact_map,
+    render_html_pdf,
     select_risk_based_tests,
 )
 from qamesh.core.reporting.interoperability import format_junit_xml, format_sarif
@@ -95,8 +100,16 @@ report_app = typer.Typer(
     help="Serve the interactive web dashboard or export a static report bundle.",
     no_args_is_help=True,
 )
+cloud_app = typer.Typer(
+    help="Synchronize local QAMesh runs with an authorized hosted service.",
+    no_args_is_help=True,
+)
 explore_app = typer.Typer(
     help="Review, approve, or apply exploration self-healing proposals.",
+    no_args_is_help=True,
+)
+requirements_app = typer.Typer(
+    help="Import and refresh offline requirements inventory snapshots.",
     no_args_is_help=True,
 )
 app.add_typer(engines_app, name="engines")
@@ -108,8 +121,47 @@ app.add_typer(plugin_app, name="plugin")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(report_app, name="report")
 app.add_typer(explore_app, name="explore")
+app.add_typer(requirements_app, name="requirements")
+app.add_typer(cloud_app, name="cloud")
 
-_REPORT_FORMATS: frozenset[str] = frozenset({"text", "markdown", "json", "html", "junit", "sarif"})
+_REPORT_FORMATS: frozenset[str] = frozenset(
+    {"text", "markdown", "json", "html", "junit", "sarif", "pdf"}
+)
+
+
+@cloud_app.command("push")
+def cloud_push_cmd(
+    run_id: Annotated[str, typer.Argument(help="Completed local run ID to upload.")],
+    endpoint: Annotated[
+        str | None,
+        typer.Option("--endpoint", help="Hosted QAMesh base URL (defaults to QAMESH_CLOUD_URL)."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+) -> None:
+    """Upload one completed, redacted run as metadata only."""
+    try:
+        from qamesh_cloud.client import push_run
+    except ImportError as exc:
+        typer.echo("Install services/qamesh-cloud[client] to use cloud push.", err=True)
+        raise typer.Exit(code=2) from exc
+    target = endpoint or os.environ.get("QAMESH_CLOUD_URL", "").strip()
+    token = os.environ.get("QAMESH_CLOUD_TOKEN", "").strip()
+    if not target or not token:
+        typer.echo("Set QAMESH_CLOUD_URL and QAMESH_CLOUD_TOKEN before cloud push.", err=True)
+        raise typer.Exit(code=2)
+    try:
+        replayed = push_run(run_id, endpoint=target, token=token, config_path=config)
+    except (RuntimeError, ValueError, ConfigError, StorageError) as exc:
+        typer.echo(f"Cloud push failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(
+        f"Run {run_id} was already received by QAMesh Cloud."
+        if replayed
+        else f"Run {run_id} uploaded to QAMesh Cloud."
+    )
 
 
 def _print_json(payload: Any) -> None:
@@ -582,6 +634,7 @@ def _render_report(
     store: SQLiteStore | None = None,
     root_dir: Path | None = None,
     junit_warn_as: Literal["failure", "skipped"] | None = None,
+    requirements_inventory: Any = None,
 ) -> str:
     fmt = report_format.lower()
     if fmt not in _REPORT_FORMATS:
@@ -608,6 +661,7 @@ def _render_report(
                 run_id=run_report.run.run_id,
                 artifacts_dir=cfg.execution.artifacts_dir,
                 root_dir=root_dir,
+                requirements_inventory=requirements_inventory,
             )
         redacted_cfg = redact_secrets(cfg.model_dump(mode="json")) if cfg is not None else None
         return format_run_report_html(
@@ -1156,7 +1210,8 @@ def run(
             engine_options_override=overrides,
             trace_id=trace_id,
         )
-        run_report = build_run_report(run_record, events)
+        release_policy = ReleaseGatePolicy.model_validate(cfg.release_policy)
+        run_report = build_run_report(run_record, events, release_policy=release_policy)
         if report_out is not None:
             root_dir = config.resolve().parent if config is not None else Path.cwd()
             rendered_report = _render_report(
@@ -1216,7 +1271,10 @@ def run(
 def import_results_cmd(
     format_name: Annotated[
         str,
-        typer.Option("--format", help="Result format: junit or trx."),
+        typer.Option(
+            "--format",
+            help="Result format: junit, trx, playwright, allure, or cucumber.",
+        ),
     ],
     inputs: Annotated[
         list[str],
@@ -1229,7 +1287,7 @@ def import_results_cmd(
     ] = None,
     max_file_size_mb: Annotated[
         int,
-        typer.Option("--max-file-size-mb", min=1, max=500, help="Maximum XML file size."),
+        typer.Option("--max-file-size-mb", min=1, max=500, help="Maximum input file size."),
     ] = 50,
     attach_source: Annotated[
         bool,
@@ -1251,7 +1309,7 @@ def import_results_cmd(
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
     ] = None,
 ) -> None:
-    """Import JUnit XML or .NET TRX results into the QAMesh SQLite history."""
+    """Import JUnit, TRX, Playwright, Allure, or Cucumber results into SQLite history."""
     store: SQLiteStore | None = None
     try:
         if not inputs:
@@ -1261,9 +1319,12 @@ def import_results_cmd(
         matched: list[Path] = []
         for pattern in inputs:
             raw_path = Path(pattern)
-            candidates = (
-                [str(raw_path)] if raw_path.is_file() else glob.glob(pattern, recursive=True)
-            )
+            if raw_path.is_dir() and format_name.lower() == "allure":
+                candidates = [str(item) for item in raw_path.rglob("*-result.json")]
+            else:
+                candidates = (
+                    [str(raw_path)] if raw_path.is_file() else glob.glob(pattern, recursive=True)
+                )
             matched.extend(Path(item) for item in candidates if Path(item).is_file())
         source_files = sorted({item.resolve() for item in matched}, key=lambda item: str(item))
         if not source_files:
@@ -1299,6 +1360,8 @@ def import_results_cmd(
                     "application/xml"
                     if format_name.lower() == "junit"
                     else "application/vnd.microsoft.visualstudio.testresults.trx"
+                    if format_name.lower() == "trx"
+                    else "application/json"
                 )
                 parsed_events = [
                     event.model_copy(
@@ -1385,6 +1448,56 @@ def import_results_cmd(
             store.close()
     if not dry_run and not no_fail_on_test_failure and (failures or errors):
         raise typer.Exit(code=1)
+
+
+@requirements_app.command("sync-jira")
+def sync_jira_requirements_cmd(
+    project: Annotated[str, typer.Option("--project", help="Jira project key, such as QAM.")],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Inventory snapshot output path (.json)."),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
+    ] = None,
+) -> None:
+    """Read a complete Jira project inventory and save it as an offline snapshot."""
+    jira_url = os.environ.get("QAMESH_JIRA_URL", "").strip()
+    jira_token = os.environ.get("QAMESH_JIRA_TOKEN", "").strip()
+    jira_email = os.environ.get("QAMESH_JIRA_EMAIL", "").strip() or None
+    if not jira_url or not jira_token:
+        typer.echo(
+            "Set QAMESH_JIRA_URL and QAMESH_JIRA_TOKEN before syncing Jira requirements.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    client: JiraRequirementClient | None = None
+    try:
+        cfg = load_config(config_path=config)
+        target = (
+            output
+            or cfg.requirements_inventory
+            or Path(f".qamesh/requirements-{project.strip().lower()}.json")
+        )
+        if target.suffix.lower() != ".json":
+            raise ValueError("Jira inventory snapshots must use a .json file")
+        client = JiraRequirementClient(jira_url, jira_token, email=jira_email)
+        inventory = client.fetch_inventory(project)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(inventory.model_dump(mode="json"), indent=2),
+            encoding="utf-8",
+        )
+    except (ConfigError, RuntimeError, ValueError, OSError) as exc:
+        typer.echo(f"Jira requirements sync failed: {redact_text(str(exc))}", err=True)
+        raise typer.Exit(code=2) from exc
+    finally:
+        if client is not None:
+            client.close()
+    typer.echo(
+        f"Saved {len(inventory.items)} Jira requirements from {inventory.project} to {target}."
+    )
 
 
 @runs_app.command("list")
@@ -1656,7 +1769,7 @@ def report_run_cmd(
         typer.Option(
             "--format",
             "-f",
-            help="Report format: text, markdown, json, html, junit, or sarif.",
+            help="Report format: text, markdown, json, html, pdf, junit, or sarif.",
         ),
     ] = "text",
     junit_warn_as: Annotated[
@@ -1681,13 +1794,20 @@ def report_run_cmd(
 ) -> None:
     """Generate a deterministic report with layer summaries, failure clusters, and trace spans."""
     store: SQLiteStore | None = None
-    rendered: str = ""
+    rendered: str | bytes = ""
     try:
         fmt = "json" if json_output else report_format.lower()
         if fmt not in _REPORT_FORMATS:
             allowed = ", ".join(sorted(_REPORT_FORMATS))
             raise ValueError(f"Unsupported report format '{fmt}'. Choose from: {allowed}")
+        if fmt == "pdf" and output is None:
+            raise ValueError("PDF reports require --output path.pdf.")
         cfg = load_config(config_path=config)
+        inventory = (
+            load_requirement_inventory(cfg.requirements_inventory)
+            if cfg.requirements_inventory is not None
+            else None
+        )
         store = SQLiteStore(cfg.storage.sqlite_path)
         store.initialize()
         store.recover_stale_runs()
@@ -1696,18 +1816,39 @@ def report_run_cmd(
             typer.echo(f"Run '{run_id}' not found.", err=True)
             raise typer.Exit(code=2)
         events = load_run_events(store, run_record)
-        run_report = build_run_report(run_record, events)
-        root_dir = config.resolve().parent if config is not None else Path.cwd()
-        rendered = _render_report(
-            report_format=fmt,
-            run_report=run_report,
-            events=events,
-            cfg=cfg,
-            store=store,
-            root_dir=root_dir,
-            junit_warn_as=junit_warn_as,
+        release_policy = ReleaseGatePolicy.model_validate(cfg.release_policy)
+        run_report = build_run_report(
+            run_record,
+            events,
+            release_policy=release_policy,
+            requirements_inventory=inventory,
         )
-    except (ConfigError, StorageError, ValueError) as exc:
+        root_dir = config.resolve().parent if config is not None else Path.cwd()
+        rendered = (
+            render_html_pdf(
+                _render_report(
+                    report_format="html",
+                    run_report=run_report,
+                    events=events,
+                    cfg=cfg,
+                    store=store,
+                    root_dir=root_dir,
+                    requirements_inventory=inventory,
+                )
+            )
+            if fmt == "pdf"
+            else _render_report(
+                report_format=fmt,
+                run_report=run_report,
+                events=events,
+                cfg=cfg,
+                store=store,
+                root_dir=root_dir,
+                junit_warn_as=junit_warn_as,
+                requirements_inventory=inventory,
+            )
+        )
+    except (ConfigError, StorageError, ValueError, RuntimeError) as exc:
         typer.echo(f"Failed to generate report for '{run_id}': {exc}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
@@ -1715,6 +1856,10 @@ def report_run_cmd(
             store.close()
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(rendered, bytes):
+            output.write_bytes(rendered)
+            typer.echo(f"Searchable PDF report written to {output}")
+            return
         output.write_text(rendered, encoding="utf-8")
         if not json_output:
             typer.echo(f"Report written to {output}")
@@ -1802,14 +1947,17 @@ def runs_flakes_cmd(
         return
 
     typer.echo(
-        f"Flakiness Summary (runs={report.runs_analyzed}, flaky={report.flaky_tests}, "
-        f"failing={report.consistently_failing_tests}, stable={report.stable_tests})"
+        f"Stability Summary (runs={report.runs_analyzed}, flaky={report.flaky_tests}, "
+        f"regressed={report.regressed_tests}, fixed={report.fixed_tests}, "
+        f"failing={report.consistently_failing_tests}, "
+        f"insufficient_history={report.insufficient_history_tests})"
     )
     for ins in report.insights:
         typer.echo(
             f"  [{ins.classification}] {ins.test_key} "
             f"(rate={ins.flake_rate:.2f}, flips={ins.transitions}, "
-            f"pass={ins.passed_count}/total={ins.total_executions})"
+            f"pass={ins.passed_count}/total={ins.total_executions}, "
+            f"revision={'known' if ins.provenance_available else 'unknown'})"
         )
 
 
@@ -1825,8 +1973,20 @@ def plan_risk_cmd(
     ] = None,
     min_score: Annotated[
         float,
-        typer.Option("--min-score", min=0.0, max=100.0, help="Minimum risk score threshold."),
+        typer.Option(
+            "--min-score",
+            min=0.0,
+            max=100.0,
+            help="Minimum uncalibrated ranking score (not a probability).",
+        ),
     ] = 0.0,
+    impact_map_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--impact-map",
+            help="Optional local JSON/YAML changed-path to stable test-ID mapping.",
+        ),
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Optional path to qamesh.yaml."),
@@ -1843,6 +2003,7 @@ def plan_risk_cmd(
         store.initialize()
         store.recover_stale_runs()
         root_dir = config.resolve().parent if config is not None else Path.cwd()
+        impact_map = load_test_impact_map(impact_map_path) if impact_map_path else None
         plan = select_risk_based_tests(
             config=cfg,
             registry=registry,
@@ -1851,8 +2012,9 @@ def plan_risk_cmd(
             changed_files=changed or [],
             max_tests=max_tests,
             min_risk_score=min_score,
+            impact_map=impact_map,
         )
-    except (ConfigError, PluginRegistryError, StorageError) as exc:
+    except (ConfigError, PluginRegistryError, StorageError, ValueError) as exc:
         typer.echo(f"Failed to compute risk plan: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     finally:
@@ -1865,11 +2027,11 @@ def plan_risk_cmd(
 
     typer.echo(
         f"Risk Selection Plan for {plan.project_name} "
-        f"({plan.selected_count}/{plan.total_candidates} selected)"
+        f"({plan.selected_count}/{plan.total_candidates} selected; mode={plan.selection_mode})"
     )
     for item in plan.selected[:20]:
         typer.echo(
-            f"  [{item.priority.upper():8s} {item.risk_score:5.1f}] "
+            f"  [{item.priority.upper():8s} rank={item.risk_score:5.1f}] "
             f"{item.test_key} — {', '.join(item.reasons) or 'baseline'}"
         )
 
@@ -2157,6 +2319,18 @@ def report_export_cmd(
             help="Write a single self-contained HTML report file runnable directly over file://.",
         ),
     ] = False,
+    event_limit: Annotated[
+        int | None,
+        typer.Option(
+            "--event-limit",
+            min=1,
+            max=10_000,
+            help=(
+                "Bound embedded event details per run in single-file reports. Run summaries "
+                "remain complete. Omit for full offline detail."
+            ),
+        ),
+    ] = None,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit export summary as JSON."),
@@ -2171,6 +2345,8 @@ def report_export_cmd(
         store.initialize()
         store.recover_stale_runs()
         root_dir = config.resolve().parent if config is not None else Path.cwd()
+        if event_limit is not None and not single_file:
+            raise ValueError("--event-limit requires --single-file")
         if single_file:
             target_file = (
                 out if out.suffix.lower() in {".html", ".htm"} else (out / "report.html")
@@ -2184,6 +2360,12 @@ def report_export_cmd(
                 run_id=run_id,
                 artifacts_dir=cfg.execution.artifacts_dir,
                 root_dir=root_dir,
+                requirements_inventory=(
+                    load_requirement_inventory(cfg.requirements_inventory)
+                    if cfg.requirements_inventory is not None
+                    else None
+                ),
+                event_limit=event_limit,
             )
             target_file.parent.mkdir(parents=True, exist_ok=True)
             target_file.write_text(html_content, encoding="utf-8")
@@ -2193,6 +2375,8 @@ def report_export_cmd(
                 "output_file": str(target_file),
                 "runs_exported": runs_count,
                 "size_bytes": len(html_content.encode("utf-8")),
+                "event_detail_scope": "bounded" if event_limit is not None else "full",
+                "event_limit_per_run": event_limit,
             }
         else:
             summary = export_static_bundle(

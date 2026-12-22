@@ -31,8 +31,11 @@ from qamesh.core.reporting import (
     inspect_failure_event,
     load_run_events,
 )
-from qamesh.core.reporting.reports import read_evidence_excerpt
+from qamesh.core.reporting.reports import LayerSummary, RunReport, read_evidence_excerpt
 from qamesh.core.storage import RunStore
+from qamesh.core.storage.base import RunEventFacets
+
+LARGE_RUN_AGGREGATE_THRESHOLD = 10_000
 
 
 def _safe_filename(name: str) -> str:
@@ -109,14 +112,72 @@ def build_run_detail_payload(
     evidence_url_map: dict[str, str] | None = None,
     root_dir: Path | None = None,
     allowed_dirs: tuple[Path, ...] | None = None,
+    event_limit: int | None = None,
+    event_cursor: str | None = None,
+    event_filters: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Assemble RunReport, full EventSchemaV1 list, and redacted evidence excerpts."""
+    """Assemble a run report with full or cursor-paged events and redacted evidence."""
     run = store.get_run(run_id)
     if run is None:
         return None
 
-    events = load_run_events(store, run)
-    report = build_run_report(run, events)
+    page_payload: dict[str, Any] | None = None
+    event_facets: RunEventFacets | None = None
+    report_scope = "full"
+    if event_limit is not None and run.total_events >= LARGE_RUN_AGGREGATE_THRESHOLD:
+        aggregate = store.get_run_aggregate_summary(run_id)
+        page = store.list_events_page(
+            run_id,
+            limit=event_limit,
+            cursor=event_cursor,
+            **(event_filters or {}),
+        )
+        events = list(page.items)
+        report = RunReport(
+            run=redact_run(run),
+            layers=[LayerSummary.model_validate(layer) for layer in aggregate["layers"]],
+            failure_clusters=[],
+            spans=[],
+            evidence_count=int(aggregate["evidence_count"]),
+            evidence_by_kind=dict(aggregate["evidence_by_kind"]),
+        )
+        page_payload = {
+            "limit": event_limit,
+            "total_count": page.total_count,
+            "next_cursor": page.next_cursor,
+            "cursor": event_cursor,
+        }
+        event_facets = aggregate["event_facets"]
+        report_scope = "aggregate"
+    elif event_limit is None:
+        all_events = load_run_events(store, run)
+        report = build_run_report(run, all_events)
+        events = all_events
+    else:
+        all_events = load_run_events(store, run)
+        report = build_run_report(run, all_events)
+        page = store.list_events_page(
+            run_id,
+            limit=event_limit,
+            cursor=event_cursor,
+            **(event_filters or {}),
+        )
+        events = list(page.items)
+        page_payload = {
+            "limit": event_limit,
+            "total_count": page.total_count,
+            "next_cursor": page.next_cursor,
+            "cursor": event_cursor,
+        }
+        event_facets = {
+            "tags": sorted({tag for event in all_events for tag in event.tags}),
+            "owners": sorted({event.owner for event in all_events if event.owner}),
+            "priorities": sorted({event.priority for event in all_events if event.priority}),
+            "modules": sorted({event.module for event in all_events if event.module}),
+            "features": sorted({event.feature for event in all_events if event.feature}),
+            "layers": sorted({event.layer.value for event in all_events}),
+            "engines": sorted({event.engine_name for event in all_events}),
+        }
     excerpts: dict[str, Any] = {}
     urls: dict[str, str] = {}
 
@@ -135,12 +196,26 @@ def build_run_detail_payload(
             else:
                 urls[ref.evidence_id] = f"/api/evidence/{ref.evidence_id}"
 
-    return {
-        "report": report.model_dump(mode="json"),
+    report_payload = report.model_dump(
+        mode="json",
+        exclude={"spans"} if page_payload is not None else None,
+    )
+    if page_payload is not None:
+        report_payload["spans"] = []
+    payload = {
+        "report": report_payload,
         "events": [redact_event(ev, sanitize_paths=True).model_dump(mode="json") for ev in events],
         "evidence_excerpts": excerpts,
         "evidence_urls": urls,
+        "report_scope": report_scope,
     }
+    if page_payload is not None:
+        payload["event_page"] = page_payload
+        payload["event_facets"] = event_facets
+        focus_event_id = (event_filters or {}).get("event_id")
+        if focus_event_id:
+            payload["focus_event_id"] = str(focus_event_id)
+    return payload
 
 
 def build_trace_detail_payload(

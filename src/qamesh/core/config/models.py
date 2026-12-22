@@ -6,7 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StorageConfig(BaseModel):
@@ -92,6 +92,32 @@ class MCPConfig(BaseModel):
     allowed_hosts: list[str] = Field(default_factory=list)
 
 
+class ReportBrandingConfig(BaseModel):
+    """Safe portable report identity and visual theme settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(default="QAMesh Quality Report", min_length=1, max_length=120)
+    subtitle: str = Field(default="Standalone Hybrid Execution & Evidence Report", max_length=200)
+    logo_text: str = Field(default="QM", min_length=1, max_length=4)
+    logo_path: Path | None = None
+    accent_color: str = Field(default="#6366f1", pattern=r"^#[0-9A-Fa-f]{6}$")
+
+
+class ReportColumnConfig(BaseModel):
+    """One CSV export column sourced from an allowlisted event field or metadata key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=80)
+    source: str = Field(
+        pattern=(
+            r"^(status|test_case|test_id|owner|priority|module|feature|engine_name|layer|"
+            r"suite_name|environment|duration_ms|error_fingerprint|metadata\.[A-Za-z0-9_.-]+)$"
+        )
+    )
+
+
 class QAMeshConfig(BaseModel):
     """Root validated configuration model for a QAMesh workspace."""
 
@@ -104,6 +130,30 @@ class QAMeshConfig(BaseModel):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    release_policy: dict[str, Any] = Field(default_factory=dict[str, Any])
+    requirements_inventory: Path | None = None
+    report_branding: ReportBrandingConfig = Field(default_factory=ReportBrandingConfig)
+    report_columns: list[ReportColumnConfig] = Field(
+        default_factory=lambda: [
+            ReportColumnConfig(label="Status", source="status"),
+            ReportColumnConfig(label="Test", source="test_case"),
+            ReportColumnConfig(label="Owner", source="owner"),
+            ReportColumnConfig(label="Priority", source="priority"),
+            ReportColumnConfig(label="Module", source="module"),
+            ReportColumnConfig(label="Feature", source="feature"),
+            ReportColumnConfig(label="Engine", source="engine_name"),
+            ReportColumnConfig(label="Duration (ms)", source="duration_ms"),
+        ]
+    )
     engines: dict[str, EngineInstanceConfig] = Field(default_factory=dict)
     notifiers: dict[str, NotifierInstanceConfig] = Field(default_factory=dict)
     providers: dict[str, ProviderInstanceConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _unique_report_columns(self) -> QAMeshConfig:
+        sources = [column.source for column in self.report_columns]
+        if len(sources) != len(set(sources)):
+            raise ValueError("Report column sources must be unique")
+        if len(self.report_columns) > 32:
+            raise ValueError("At most 32 report columns can be configured")
+        return self

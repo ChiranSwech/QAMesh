@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -228,9 +229,15 @@ def test_junit_import_is_secure_redacted_and_idempotent(tmp_path: Path, monkeypa
             "--single-file",
             "--out",
             str(tmp_path / "release.html"),
+            "--event-limit",
+            "1",
+            "--json",
         ],
     )
     assert export.exit_code == 0, export.output
+    export_summary = json.loads(export.output)
+    assert export_summary["event_detail_scope"] == "bounded"
+    assert export_summary["event_limit_per_run"] == 1
     html = (tmp_path / "release.html").read_text(encoding="utf-8")
     for panel in ("Requirements Traceability", "Cross-Layer", "Accessibility", "Performance"):
         assert panel in html
