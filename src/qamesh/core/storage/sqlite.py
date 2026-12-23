@@ -798,6 +798,7 @@ class SQLiteStore:
         cursor_clause = ""
         page_params = list(params)
         if after is not None:
+            cursor_time, cursor_attempt, cursor_event_id = after
             if order_retries:
                 attempt_expression = (
                     "COALESCE(retry_attempt, "
@@ -809,10 +810,19 @@ class SQLiteStore:
                     f"{attempt_expression} > ?) OR (started_at = ? AND "
                     f"{attempt_expression} = ? AND event_id > ?))"
                 )
-                page_params.extend((after[0], after[0], after[1], after[0], after[1], after[2]))
+                page_params.extend(
+                    (
+                        cursor_time,
+                        cursor_time,
+                        cursor_attempt,
+                        cursor_time,
+                        cursor_attempt,
+                        cursor_event_id,
+                    )
+                )
             else:
                 cursor_clause = " AND (started_at > ? OR (started_at = ? AND event_id > ?))"
-                page_params.extend((after[0], after[0], after[1]))
+                page_params.extend((cursor_time, cursor_time, cursor_event_id))
 
         with self._lock:
             try:
