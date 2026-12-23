@@ -811,6 +811,9 @@ api = [
 mcp = [
     { name = "mcp" },
 ]
+pdf = [
+    { name = "playwright" },
+]
 web = [
     { name = "playwright" },
 ]
@@ -826,6 +829,7 @@ dev = [
 requires-dist = [
     { name = "httpx", marker = "extra == 'api'", specifier = ">=0.28.0,<1.0.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0.0,<3.0.0" },
+    { name = "playwright", marker = "extra == 'pdf'", specifier = ">=1.50.0,<2.0.0" },
     { name = "playwright", marker = "extra == 'web'", specifier = ">=1.50.0,<2.0.0" },
     { name = "pluggy", specifier = ">=1.5.0,<2.0.0" },
     { name = "pydantic", specifier = ">=2.10.0,<3.0.0" },
@@ -836,7 +840,7 @@ requires-dist = [
     { name = "qamesh", extras = ["web", "evals"], marker = "extra == 'ai'" },
     { name = "typer", specifier = ">=0.15.0,<1.0.0" },
 ]
-provides-extras = ["web", "api", "mcp", "mobile", "accessibility", "perf", "evals", "ai", "all"]
+provides-extras = ["web", "pdf", "api", "mcp", "mobile", "accessibility", "perf", "evals", "ai", "all"]
 
 [package.metadata.requires-dev]
 dev = [
